@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""VTQ 1.0 Clean-Room Reference Encoder, Bitstream Packer/Decoder & Verification Suite.
+"""VTQ 1.0 Clean-Room Reference Encoder, Bitstream Packer/Decoder, LDLQ & Verification Suite.
 
-Implements all 6 Pre-Swizzled Volta Quadpair formats (GGUF band 64..69: VTQ_T2 .. VTQ_T5):
-  - Half-warp R_64 orthonormal Walsh-Hadamard transform (exact match to include/vtq/vtq.h)
-  - 4-State Coupled Companded-E8 (CCE8) O(8) closed-form Conway-Sloane Viterbi encoder
-  - Optional Block-8 Cholesky LDLQ Hessian error feedback for low-bit activation-aware conversion
+Implements both layers of the VTQ 1.0 specification (GGUF band 64..69: VTQ_T2 .. VTQ_T5):
+  - Layer 1: Canonical 128-element row-major GGUF disk blocks (34..82 B, all-topology sliceable)
+  - Layer 2: Pre-Swizzled [M=8 x K=128] Volta Quadpair Super-Tiles (272..656 B, 16B/64B aligned)
+  - Multi-scale grid + 2-pass monotonic least-squares FP16 scale solver
+  - Block-8 Cholesky LDLQ Hessian error-feedback encoder for activation-aware conversion
   - 0x6000 exact Direct-HMMA FP16 byte reconstruction (zero centre residual)
 
 Copyright 2026 VTQ Contributors
@@ -26,14 +27,18 @@ VTQ_T3P5 = 67
 VTQ_T4   = 68
 VTQ_T5   = 69
 
-TILE_BYTES = {
-    VTQ_T2:   272,  # 2.125 bpw
-    VTQ_T2P5: 336,  # 2.625 bpw
-    VTQ_T3:   400,  # 3.125 bpw
-    VTQ_T3P5: 464,  # 3.625 bpw
-    VTQ_T4:   528,  # 4.125 bpw
-    VTQ_T5:   656,  # 5.125 bpw
+ALL_TYPES = (VTQ_T2, VTQ_T2P5, VTQ_T3, VTQ_T3P5, VTQ_T4, VTQ_T5)
+
+BLOCK_BYTES = {
+    VTQ_T2:   34,   # 2.125 bpw
+    VTQ_T2P5: 42,   # 2.625 bpw
+    VTQ_T3:   50,   # 3.125 bpw
+    VTQ_T3P5: 58,   # 3.625 bpw
+    VTQ_T4:   66,   # 4.125 bpw
+    VTQ_T5:   82,   # 5.125 bpw
 }
+
+TILE_BYTES = {k: 8 * v for k, v in BLOCK_BYTES.items()}
 
 FORMAT_NAMES = {
     VTQ_T2:   "VTQ_T2",
@@ -42,6 +47,15 @@ FORMAT_NAMES = {
     VTQ_T3P5: "VTQ_T3P5",
     VTQ_T4:   "VTQ_T4",
     VTQ_T5:   "VTQ_T5",
+}
+
+TIER_VMAX = {
+    VTQ_T2:   40.5,
+    VTQ_T2P5: 45.5,
+    VTQ_T3:   51.0,
+    VTQ_T3P5: 56.0,
+    VTQ_T4:   58.0,
+    VTQ_T5:   61.5,
 }
 
 # Normative 0x6000 byte tables (exact match to include/vtq/vtq.h): v = 0.5 * (m - 128)
@@ -94,6 +108,15 @@ SIGN64 = np.array(
     [-1.0 if ((w >> b) & 1) else 1.0 for w in (0xD4B26E19, 0x71E8A34D) for b in range(32)],
     dtype=np.float32,
 )
+SIGN64_F64 = SIGN64.astype(np.float64)
+
+# Column permutation inside a 128-element block for sequential slices q=0..3, steps st=0..3:
+STEP_COLS_128 = np.array(
+    [(16 * q + 8 * st) if st < 2 else (64 + 16 * q + 8 * (st - 2)) for q in range(4) for st in range(4)],
+    dtype=np.int32,
+)  # shape (16,), each is base col of 8 weights
+PERM_128 = np.concatenate([np.arange(c, c + 8, dtype=np.int32) for c in STEP_COLS_128])
+INV_PERM_128 = np.argsort(PERM_128).astype(np.int32)
 
 
 def lane_row(lane: int) -> int:
@@ -102,6 +125,10 @@ def lane_row(lane: int) -> int:
 
 def lane_qp(lane: int) -> int:
     return (lane >> 2) & 3
+
+
+def make_lane(row_j: int, qp_q: int) -> int:
+    return ((row_j >> 2) << 4) | (qp_q << 2) | (row_j & 3)
 
 
 def rot64_fwd(x: np.ndarray) -> np.ndarray:
@@ -116,6 +143,20 @@ def rot64_fwd(x: np.ndarray) -> np.ndarray:
         y[:, :, 1, :] = a - b
         h *= 2
     return (y.reshape(orig) * 0.125).astype(np.float32)
+
+
+def rot64_fwd_f64(x: np.ndarray) -> np.ndarray:
+    orig = x.shape
+    y = (np.asarray(x, dtype=np.float64).reshape(-1, 64) * SIGN64_F64[None, :]).copy()
+    h = 1
+    while h < 64:
+        y = y.reshape(-1, 64 // (2 * h), 2, h)
+        a = y[:, :, 0, :].copy()
+        b = y[:, :, 1, :].copy()
+        y[:, :, 0, :] = a + b
+        y[:, :, 1, :] = a - b
+        h *= 2
+    return y.reshape(orig) * 0.125
 
 
 def rot64_inv(x: np.ndarray) -> np.ndarray:
@@ -142,11 +183,27 @@ def tier_bits(vtype: int) -> tuple[int, int]:
     raise ValueError(f"Unknown VTQ type {vtype}")
 
 
-def _step_4out_closed_form(x8: np.ndarray, L_hi: np.ndarray, L_lo: np.ndarray):
+def f32_to_f16_subnormal_safe(v: np.ndarray) -> np.ndarray:
+    arr = np.asarray(v, dtype=np.float32).copy()
+    nz = (arr != 0.0) & np.isfinite(arr)
+    min_sub = np.float32(5.9604644775390625e-8)
+    small = nz & (np.abs(arr) < min_sub)
+    arr[small] = np.copysign(min_sub, arr[small])
+    arr = np.clip(arr, -65504.0, 65504.0)
+    arr[~np.isfinite(arr)] = 0.0
+    return arr.astype(np.float16)
+
+
+def _step_4out_closed_form(
+    x8: np.ndarray, L_hi: np.ndarray, L_lo: np.ndarray, w8: np.ndarray | None = None
+):
     """Exact Conway-Sloane closed-form solver for all 4 outgoing states (u0&1) + 2*(u1&1)."""
     n = x8.shape[0]
     e_hi = (x8[:, :4, None] - L_hi[None, None, :]) ** 2
     e_lo = (x8[:, 4:, None] - L_lo[None, None, :]) ** 2
+    if w8 is not None:
+        e_hi = e_hi * w8[:, :4, None]
+        e_lo = e_lo * w8[:, 4:, None]
 
     ie_h = np.argmin(e_hi[:, :, 0::2], axis=2) * 2
     io_h = np.argmin(e_hi[:, :, 1::2], axis=2) * 2 + 1
@@ -194,7 +251,9 @@ def _step_4out_closed_form(x8: np.ndarray, L_hi: np.ndarray, L_lo: np.ndarray):
     return errs, us, ys
 
 
-def _viterbi4_lanes(x_lanes: np.ndarray, b_hi: int, b_lo: int):
+def _viterbi4_lanes(
+    x_lanes: np.ndarray, b_hi: int, b_lo: int, w_lanes: np.ndarray | None = None
+):
     """Exact 4-step, 4-state Viterbi over (N_lanes, 4, 8) scaled lane slices."""
     n = x_lanes.shape[0]
     T_hi = TABLES_F32[b_hi]
@@ -209,14 +268,15 @@ def _viterbi4_lanes(x_lanes: np.ndarray, b_hi: int, b_lo: int):
 
     for st in range(4):
         xt = x_lanes[:, st, :]
+        wt = w_lanes[:, st, :] if w_lanes is not None else None
         cand_cost = np.full((n, 4, 4), 1e30, dtype=np.float32)
         cand_c    = np.zeros((n, 4, 4), dtype=np.uint8)
         cand_u    = np.zeros((n, 4, 4, 8), dtype=np.uint8)
         cand_y    = np.zeros((n, 4, 4, 8), dtype=np.float32)
 
         for s in range(4):
-            e0, u0, y0 = _step_4out_closed_form(xt, T_hi[2 * s + 0], T_lo[2 * s + 0])
-            e1, u1, y1 = _step_4out_closed_form(xt, T_hi[2 * s + 1], T_lo[2 * s + 1])
+            e0, u0, y0 = _step_4out_closed_form(xt, T_hi[2 * s + 0], T_lo[2 * s + 0], wt)
+            e1, u1, y1 = _step_4out_closed_form(xt, T_hi[2 * s + 1], T_lo[2 * s + 1], wt)
             win1 = e1 < e0
             cand_cost[:, s, :] = dp[:, s][:, None] + np.where(win1, e1, e0)
             cand_c[:, s, :]    = win1.astype(np.uint8)
@@ -227,10 +287,10 @@ def _viterbi4_lanes(x_lanes: np.ndarray, b_hi: int, b_lo: int):
         nn = np.arange(n)[:, None]
         oo = np.arange(4)[None, :]
         dp = cand_cost[nn, best_in, oo]
-        bp_prev[:, st, :]    = best_in
-        bp_c[:, st, :]       = cand_c[nn, best_in, oo]
-        bp_u[:, st, :, :]    = cand_u[nn, best_in, oo, :]
-        bp_y[:, st, :, :]    = cand_y[nn, best_in, oo, :]
+        bp_prev[:, st, :] = best_in
+        bp_c[:, st, :]    = cand_c[nn, best_in, oo]
+        bp_u[:, st, :, :] = cand_u[nn, best_in, oo, :]
+        bp_y[:, st, :, :] = cand_y[nn, best_in, oo, :]
 
     cur_s = np.argmin(dp, axis=1)
     c_out = np.zeros((n, 4), dtype=np.uint8)
@@ -245,198 +305,308 @@ def _viterbi4_lanes(x_lanes: np.ndarray, b_hi: int, b_lo: int):
     return c_out, u_out, y_out
 
 
-def _pack_tile_bytes(vtype: int, d_f16: np.ndarray, c_32x4: np.ndarray, u_32x4x8: np.ndarray) -> bytes:
-    """Pack one [M=8 x K=128] super-tile into exact FORMAT.md binary layout."""
-    out = bytearray(TILE_BYTES[vtype])
-    out[0:16] = d_f16.astype("<f2").tobytes()
-    pay = memoryview(out)[16:]
+def _pack_canonical_block(vtype: int, d_f16: np.float16, c_4x4: np.ndarray, u_4x4x8: np.ndarray) -> bytes:
+    """Pack one canonical 128-element GGUF block (34..82 B, exact match to include/vtq/vtq.h Layer 1)."""
+    bb = BLOCK_BYTES[vtype]
+    out = bytearray(bb)
+    out[0:2] = np.asarray(d_f16, dtype="<f2").tobytes()
+    pay = memoryview(out)[2:]
 
-    if vtype == VTQ_T2:
-        for lane in range(32):
+    for q in range(4):
+        if vtype == VTQ_T2:
             for st in range(4):
-                c = int(c_32x4[lane, st]) & 1
-                u = [int(x) & 3 for x in u_32x4x8[lane, st]]
-                w16 = c | (u[0] << 1) | (u[1] << 3) | (u[2] << 5) | (u[3] << 7) | (u[4] << 9) | (u[5] << 11) | (u[6] << 13) | ((u[7] >> 1) << 15)
-                struct.pack_into("<H", pay, lane * 8 + 2 * st, w16)
-    elif vtype == VTQ_T2P5:
-        for lane in range(32):
+                c = int(c_4x4[q, st]) & 1
+                u = [int(x) & 3 for x in u_4x4x8[q, st]]
+                w16 = (c | (u[0] << 1) | (u[1] << 3) | (u[2] << 5) | (u[3] << 7)
+                       | (u[4] << 9) | (u[5] << 11) | (u[6] << 13) | (((u[7] >> 1) & 1) << 15))
+                struct.pack_into("<H", pay, q * 8 + 2 * st, w16)
+        elif vtype == VTQ_T2P5:
             hi16 = 0
             for st in range(4):
-                c = int(c_32x4[lane, st]) & 1
-                u = [int(x) for x in u_32x4x8[lane, st]]
+                c = int(c_4x4[q, st]) & 1
+                u = [int(x) for x in u_4x4x8[q, st]]
                 w16 = (c | ((u[0] & 3) << 1) | ((u[1] & 3) << 3) | ((u[2] & 3) << 5) | ((u[3] & 3) << 7)
                        | ((u[4] & 3) << 9) | ((u[5] & 3) << 11) | ((u[6] & 3) << 13) | (((u[7] >> 1) & 1) << 15))
-                struct.pack_into("<H", pay, lane * 8 + 2 * st, w16)
+                struct.pack_into("<H", pay, q * 8 + 2 * st, w16)
                 nib = ((u[0] >> 2) & 1) | (((u[1] >> 2) & 1) << 1) | (((u[2] >> 2) & 1) << 2) | (((u[3] >> 2) & 1) << 3)
                 hi16 |= (nib << (4 * st))
-            struct.pack_into("<H", pay, 256 + lane * 2, hi16)
-    elif vtype == VTQ_T3:
-        for lane in range(32):
+            struct.pack_into("<H", pay, 32 + q * 2, hi16)
+        elif vtype == VTQ_T3:
             hi32 = 0
             for st in range(4):
-                c = int(c_32x4[lane, st]) & 1
-                u = [int(x) & 7 for x in u_32x4x8[lane, st]]
+                c = int(c_4x4[q, st]) & 1
+                u = [int(x) & 7 for x in u_4x4x8[q, st]]
                 w24 = (c | (u[0] << 1) | (u[1] << 4) | (u[2] << 7) | (u[3] << 10)
                        | (u[4] << 13) | (u[5] << 16) | (u[6] << 19) | (((u[7] >> 1) & 3) << 22))
-                struct.pack_into("<H", pay, lane * 8 + 2 * st, w24 & 0xFFFF)
+                struct.pack_into("<H", pay, q * 8 + 2 * st, w24 & 0xFFFF)
                 hi32 |= ((w24 >> 16) & 0xFF) << (8 * st)
-            struct.pack_into("<I", pay, 256 + lane * 4, hi32)
-    elif vtype == VTQ_T3P5:
-        for lane in range(32):
+            struct.pack_into("<I", pay, 32 + q * 4, hi32)
+        elif vtype == VTQ_T3P5:
             mid32 = 0
             hi16 = 0
             for st in range(4):
-                c = int(c_32x4[lane, st]) & 1
-                u = [int(x) for x in u_32x4x8[lane, st]]
+                c = int(c_4x4[q, st]) & 1
+                u = [int(x) for x in u_4x4x8[q, st]]
                 w24 = (c | ((u[0] & 7) << 1) | ((u[1] & 7) << 4) | ((u[2] & 7) << 7) | ((u[3] & 7) << 10)
                        | ((u[4] & 7) << 13) | ((u[5] & 7) << 16) | ((u[6] & 7) << 19) | (((u[7] >> 1) & 3) << 22))
-                struct.pack_into("<H", pay, lane * 8 + 2 * st, w24 & 0xFFFF)
+                struct.pack_into("<H", pay, q * 8 + 2 * st, w24 & 0xFFFF)
                 mid32 |= ((w24 >> 16) & 0xFF) << (8 * st)
                 nib = ((u[0] >> 3) & 1) | (((u[1] >> 3) & 1) << 1) | (((u[2] >> 3) & 1) << 2) | (((u[3] >> 3) & 1) << 3)
                 hi16 |= (nib << (4 * st))
-            struct.pack_into("<I", pay, 256 + lane * 4, mid32)
-            struct.pack_into("<H", pay, 384 + lane * 2, hi16)
-    elif vtype == VTQ_T4:
-        for lane in range(32):
+            struct.pack_into("<I", pay, 32 + q * 4, mid32)
+            struct.pack_into("<H", pay, 48 + q * 2, hi16)
+        elif vtype == VTQ_T4:
             for st in range(4):
-                c = int(c_32x4[lane, st]) & 1
-                u = [int(x) & 15 for x in u_32x4x8[lane, st]]
+                c = int(c_4x4[q, st]) & 1
+                u = [int(x) & 15 for x in u_4x4x8[q, st]]
                 w32 = (c | (u[0] << 1) | (u[1] << 5) | (u[2] << 9) | (u[3] << 13)
                        | (u[4] << 17) | (u[5] << 21) | (u[6] << 25) | (((u[7] >> 1) & 7) << 29))
-                struct.pack_into("<I", pay, lane * 16 + 4 * st, w32 & 0xFFFFFFFF)
-    elif vtype == VTQ_T5:
-        for lane in range(32):
+                struct.pack_into("<I", pay, q * 16 + 4 * st, w32 & 0xFFFFFFFF)
+        elif vtype == VTQ_T5:
             hi32 = 0
             for st in range(4):
-                c = int(c_32x4[lane, st]) & 1
-                u = [int(x) & 31 for x in u_32x4x8[lane, st]]
+                c = int(c_4x4[q, st]) & 1
+                u = [int(x) & 31 for x in u_4x4x8[q, st]]
                 w40 = (c | (u[0] << 1) | (u[1] << 6) | (u[2] << 11) | (u[3] << 16)
                        | (u[4] << 21) | (u[5] << 26) | (u[6] << 31) | (((u[7] >> 1) & 15) << 36))
-                struct.pack_into("<I", pay, lane * 16 + 4 * st, w40 & 0xFFFFFFFF)
+                struct.pack_into("<I", pay, q * 16 + 4 * st, w40 & 0xFFFFFFFF)
                 hi32 |= ((w40 >> 32) & 0xFF) << (8 * st)
-            struct.pack_into("<I", pay, 512 + lane * 4, hi32)
-    else:
-        raise ValueError(vtype)
+            struct.pack_into("<I", pay, 64 + q * 4, hi32)
+        else:
+            raise ValueError(vtype)
     return bytes(out)
 
 
-def encode_matrix_vtq(w_mat: np.ndarray, vtype: int) -> tuple[bytes, np.ndarray]:
-    """Encode an [M, K] float32 matrix (M % 8 == 0, K % 128 == 0) into VTQ super-tiles."""
+def pack_canonical_to_qp(blob: bytes, m_rows: int, k_cols: int, vtype: int) -> bytes:
+    """O(1) pure-memcpy swizzle from Layer-1 Canonical GGUF blocks to Layer-2 Quadpair Super-Tiles
+    (exact match to pack_vtq_matrix_qp in include/vtq/vtq.h, including M % 8 != 0 tail rows)."""
+    assert k_cols % 128 == 0
+    nb = k_cols // 128
+    bb = BLOCK_BYTES[vtype]
+    tb = TILE_BYTES[vtype]
+    row_stride = nb * bb
+    assert len(blob) == m_rows * row_stride
+
+    src = memoryview(blob)
+    out = bytearray(len(blob))
+    dst = memoryview(out)
+    m_tiles = m_rows >> 3
+    tile_row_bytes = nb * tb
+
+    for mt in range(m_tiles):
+        for b in range(nb):
+            td_off = mt * tile_row_bytes + b * tb
+            for j in range(8):
+                sb_off = (mt * 8 + j) * row_stride + b * bb
+                dst[td_off + 2 * j : td_off + 2 * j + 2] = src[sb_off : sb_off + 2]
+            pay_d = td_off + 16
+            for lane in range(32):
+                j = lane_row(lane)
+                q = lane_qp(lane)
+                pay_s = (mt * 8 + j) * row_stride + b * bb + 2
+                if vtype == VTQ_T2:
+                    dst[pay_d + lane * 8 : pay_d + lane * 8 + 8] = src[pay_s + q * 8 : pay_s + q * 8 + 8]
+                elif vtype == VTQ_T2P5:
+                    dst[pay_d + lane * 8 : pay_d + lane * 8 + 8] = src[pay_s + q * 8 : pay_s + q * 8 + 8]
+                    dst[pay_d + 256 + lane * 2 : pay_d + 256 + lane * 2 + 2] = src[pay_s + 32 + q * 2 : pay_s + 32 + q * 2 + 2]
+                elif vtype == VTQ_T3:
+                    dst[pay_d + lane * 8 : pay_d + lane * 8 + 8] = src[pay_s + q * 8 : pay_s + q * 8 + 8]
+                    dst[pay_d + 256 + lane * 4 : pay_d + 256 + lane * 4 + 4] = src[pay_s + 32 + q * 4 : pay_s + 32 + q * 4 + 4]
+                elif vtype == VTQ_T3P5:
+                    dst[pay_d + lane * 8 : pay_d + lane * 8 + 8] = src[pay_s + q * 8 : pay_s + q * 8 + 8]
+                    dst[pay_d + 256 + lane * 4 : pay_d + 256 + lane * 4 + 4] = src[pay_s + 32 + q * 4 : pay_s + 32 + q * 4 + 4]
+                    dst[pay_d + 384 + lane * 2 : pay_d + 384 + lane * 2 + 2] = src[pay_s + 48 + q * 2 : pay_s + 48 + q * 2 + 2]
+                elif vtype == VTQ_T4:
+                    dst[pay_d + lane * 16 : pay_d + lane * 16 + 16] = src[pay_s + q * 16 : pay_s + q * 16 + 16]
+                elif vtype == VTQ_T5:
+                    dst[pay_d + lane * 16 : pay_d + lane * 16 + 16] = src[pay_s + q * 16 : pay_s + q * 16 + 16]
+                    dst[pay_d + 512 + lane * 4 : pay_d + 512 + lane * 4 + 4] = src[pay_s + 64 + q * 4 : pay_s + 64 + q * 4 + 4]
+                else:
+                    raise ValueError(vtype)
+
+    r_tail = m_tiles * 8
+    if r_tail < m_rows:
+        tail_off = m_tiles * tile_row_bytes
+        dst[tail_off:] = src[r_tail * row_stride :]
+    return bytes(out)
+
+
+def unpack_qp_to_canonical(qp_blob: bytes, m_rows: int, k_cols: int, vtype: int) -> bytes:
+    """Inverse swizzle from Layer-2 Quadpair Super-Tiles back to Layer-1 Canonical GGUF blocks
+    (exact match to unpack_vtq_row_qp in include/vtq/vtq.h)."""
+    assert k_cols % 128 == 0
+    nb = k_cols // 128
+    bb = BLOCK_BYTES[vtype]
+    tb = TILE_BYTES[vtype]
+    row_stride = nb * bb
+    assert len(qp_blob) == m_rows * row_stride
+
+    src = memoryview(qp_blob)
+    out = bytearray(len(qp_blob))
+    dst = memoryview(out)
+    m_tiles = m_rows >> 3
+    tile_row_bytes = nb * tb
+
+    for r in range(m_rows):
+        if r >= m_tiles * 8:
+            tail_src = m_tiles * tile_row_bytes + (r - m_tiles * 8) * row_stride
+            dst[r * row_stride : (r + 1) * row_stride] = src[tail_src : tail_src + row_stride]
+            continue
+        mt = r >> 3
+        j = r & 7
+        for b in range(nb):
+            ts_off = mt * tile_row_bytes + b * tb
+            db_off = r * row_stride + b * bb
+            dst[db_off : db_off + 2] = src[ts_off + 2 * j : ts_off + 2 * j + 2]
+            pay_s = ts_off + 16
+            pay_d = db_off + 2
+            for q in range(4):
+                lane = make_lane(j, q)
+                if vtype == VTQ_T2:
+                    dst[pay_d + q * 8 : pay_d + q * 8 + 8] = src[pay_s + lane * 8 : pay_s + lane * 8 + 8]
+                elif vtype == VTQ_T2P5:
+                    dst[pay_d + q * 8 : pay_d + q * 8 + 8] = src[pay_s + lane * 8 : pay_s + lane * 8 + 8]
+                    dst[pay_d + 32 + q * 2 : pay_d + 32 + q * 2 + 2] = src[pay_s + 256 + lane * 2 : pay_s + 256 + lane * 2 + 2]
+                elif vtype == VTQ_T3:
+                    dst[pay_d + q * 8 : pay_d + q * 8 + 8] = src[pay_s + lane * 8 : pay_s + lane * 8 + 8]
+                    dst[pay_d + 32 + q * 4 : pay_d + 32 + q * 4 + 4] = src[pay_s + 256 + lane * 4 : pay_s + 256 + lane * 4 + 4]
+                elif vtype == VTQ_T3P5:
+                    dst[pay_d + q * 8 : pay_d + q * 8 + 8] = src[pay_s + lane * 8 : pay_s + lane * 8 + 8]
+                    dst[pay_d + 32 + q * 4 : pay_d + 32 + q * 4 + 4] = src[pay_s + 256 + lane * 4 : pay_s + 256 + lane * 4 + 4]
+                    dst[pay_d + 48 + q * 2 : pay_d + 48 + q * 2 + 2] = src[pay_s + 384 + lane * 2 : pay_s + 384 + lane * 2 + 2]
+                elif vtype == VTQ_T4:
+                    dst[pay_d + q * 16 : pay_d + q * 16 + 16] = src[pay_s + lane * 16 : pay_s + lane * 16 + 16]
+                elif vtype == VTQ_T5:
+                    dst[pay_d + q * 16 : pay_d + q * 16 + 16] = src[pay_s + lane * 16 : pay_s + lane * 16 + 16]
+                    dst[pay_d + 64 + q * 4 : pay_d + 64 + q * 4 + 4] = src[pay_s + 512 + lane * 4 : pay_s + 512 + lane * 4 + 4]
+                else:
+                    raise ValueError(vtype)
+    return bytes(out)
+
+
+def encode_canonical_vtq(w_mat: np.ndarray, vtype: int) -> tuple[bytes, np.ndarray]:
+    """Encode an [M, K] float32 matrix (any M >= 1, K % 128 == 0) into Layer-1 Canonical GGUF blocks
+    using multi-scale candidate grid + 2-pass monotonic least-squares FP16 scale selection."""
     m_rows, k_cols = w_mat.shape
-    assert m_rows % 8 == 0 and k_cols % 128 == 0, f"Shape {w_mat.shape} must be multiple of (8, 128)"
+    assert m_rows >= 1 and k_cols % 128 == 0, f"K={k_cols} must be divisible by 128"
+    if not np.all(np.isfinite(w_mat)):
+        raise ValueError("encode_canonical_vtq requires finite input weights")
     b_hi, b_lo = tier_bits(vtype)
+    vmax = float(TIER_VMAX[vtype])
 
-    # Forward R_64 rotation on every 64-element block
-    w_rot = rot64_fwd(w_mat.reshape(-1, 64)).reshape(m_rows // 8, 8, k_cols // 128, 128)
-    # Transpose to super-tiles: (n_tiles, 8, 128) where n_tiles = (M/8) * (K/128)
-    tiles_rot = w_rot.transpose(0, 2, 1, 3).reshape(-1, 8, 128)
-    n_tiles = tiles_rot.shape[0]
+    n_blocks = m_rows * (k_cols // 128)
+    blks_rot = rot64_fwd(w_mat.reshape(-1, 64)).reshape(n_blocks, 128)
+    # Reorder each 128-elem block into [4 slices q, 4 steps st, 8 elems]:
+    slices_x = blks_rot[:, PERM_128].reshape(n_blocks, 4, 4, 8)
 
-    # Map each tile's [8, 128] into [32 lanes, 4 steps, 8 elems] matching include/vtq/vtq.h
-    lanes_x = np.zeros((n_tiles, 32, 4, 8), dtype=np.float32)
-    for lane in range(32):
-        j = lane_row(lane)
-        q = lane_qp(lane)
-        lanes_x[:, lane, 0, :] = tiles_rot[:, j, 16 * q + 0 : 16 * q + 8]
-        lanes_x[:, lane, 1, :] = tiles_rot[:, j, 16 * q + 8 : 16 * q + 16]
-        lanes_x[:, lane, 2, :] = tiles_rot[:, j, 64 + 16 * q + 0 : 64 + 16 * q + 8]
-        lanes_x[:, lane, 3, :] = tiles_rot[:, j, 64 + 16 * q + 8 : 64 + 16 * q + 16]
+    rms = np.sqrt(np.mean(blks_rot ** 2, axis=1))
+    amax = np.max(np.abs(blks_rot), axis=1)
 
-    # Initial FP16 row scale d[tile, j] (nominal unit = 16.0 codes per 1.0 sigma)
-    rms = np.sqrt(np.mean(tiles_rot ** 2, axis=2))  # (n_tiles, 8)
-    d_cur = (rms / 16.0 * 0.96).astype(np.float16).astype(np.float32)
+    # 6-point candidate initial scale grid (5 RMS multipliers + 1 outlier-unclipped anchor):
+    cand_list = [f32_to_f16_subnormal_safe(rms * (alpha / 16.0)).astype(np.float32)
+                 for alpha in (0.82, 0.90, 0.96, 1.04, 1.16)]
+    cand_list.append(f32_to_f16_subnormal_safe(amax / vmax).astype(np.float32))
 
-    lane_j = np.array([lane_row(l) for l in range(32)], dtype=np.int32)
+    best_err = np.full(n_blocks, np.inf, dtype=np.float32)
+    best_d = np.zeros(n_blocks, dtype=np.float16)
+    best_c = np.zeros((n_blocks, 4, 4), dtype=np.uint8)
+    best_u = np.zeros((n_blocks, 4, 4, 8), dtype=np.uint8)
+    best_y = np.zeros((n_blocks, 4, 4, 8), dtype=np.float32)
 
-    # 2-pass Alternating Exact Viterbi + Least-Squares FP16 Scale Refit
-    for _ in range(2):
-        d_lane = np.maximum(d_cur[:, lane_j], 1e-12)  # (n_tiles, 32)
-        scaled = (lanes_x / d_lane[:, :, None, None]).reshape(-1, 4, 8)
-        c_out, u_out, y_out = _viterbi4_lanes(scaled, b_hi, b_lo)
-        y_tiles = y_out.reshape(n_tiles, 32, 4, 8)
+    x_flat = slices_x.reshape(n_blocks, 128)
 
-        # Reassemble y_rot [n_tiles, 8, 128] to compute exact LS FP16 row scale d
-        q_rot = np.zeros_like(tiles_rot)
-        for lane in range(32):
-            j = lane_row(lane)
-            q = lane_qp(lane)
-            q_rot[:, j, 16 * q + 0 : 16 * q + 8]         = y_tiles[:, lane, 0, :]
-            q_rot[:, j, 16 * q + 8 : 16 * q + 16]        = y_tiles[:, lane, 1, :]
-            q_rot[:, j, 64 + 16 * q + 0 : 64 + 16 * q + 8]  = y_tiles[:, lane, 2, :]
-            q_rot[:, j, 64 + 16 * q + 8 : 64 + 16 * q + 16] = y_tiles[:, lane, 3, :]
+    for d_init in cand_list:
+        d_cur = d_init.copy()
+        for _ in range(2):
+            inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
+            scaled = (slices_x * inv_d[:, None, None, None]).reshape(-1, 4, 8)
+            c_out, u_out, y_out = _viterbi4_lanes(scaled, b_hi, b_lo)
+            y_blk = y_out.reshape(n_blocks, 128)
+            num = np.sum(x_flat * y_blk, axis=1)
+            den = np.sum(y_blk * y_blk, axis=1)
+            d_refit_f16 = f32_to_f16_subnormal_safe(np.where(den > 0.0, num / den, 0.0))
+            d_refit = d_refit_f16.astype(np.float32)
 
-        num = np.sum(tiles_rot * q_rot, axis=2)
-        den = np.sum(q_rot * q_rot, axis=2)
-        d_cur = np.where(den > 0, num / den, 0.0).astype(np.float16).astype(np.float32)
+            err = np.sum((x_flat - y_blk * d_refit[:, None]) ** 2, axis=1)
+            imp = err < best_err
+            if np.any(imp):
+                best_err[imp] = err[imp]
+                best_d[imp] = d_refit_f16[imp]
+                best_c[imp] = c_out.reshape(n_blocks, 4, 4)[imp]
+                best_u[imp] = u_out.reshape(n_blocks, 4, 4, 8)[imp]
+                best_y[imp] = y_out.reshape(n_blocks, 4, 4, 8)[imp]
+            d_cur = d_refit
 
-    c_tiles = c_out.reshape(n_tiles, 32, 4)
-    u_tiles = u_out.reshape(n_tiles, 32, 4, 8)
-    d_f16   = d_cur.astype(np.float16)
+    # Zero-input block exact handling:
+    zero_mask = (amax == 0.0)
+    if np.any(zero_mask):
+        best_d[zero_mask] = np.float16(0.0)
 
-    chunks = [_pack_tile_bytes(vtype, d_f16[t], c_tiles[t], u_tiles[t]) for t in range(n_tiles)]
-    rec_rot = q_rot * d_f16.astype(np.float32)[:, :, None]
-    rec_mat = rot64_inv(rec_rot.reshape(m_rows // 8, k_cols // 128, 8, 128).transpose(0, 2, 1, 3).reshape(-1, 64)).reshape(m_rows, k_cols)
+    chunks = [_pack_canonical_block(vtype, best_d[b], best_c[b], best_u[b]) for b in range(n_blocks)]
+    rec_perm = best_y.reshape(n_blocks, 128) * best_d.astype(np.float32)[:, None]
+    rec_rot = rec_perm[:, INV_PERM_128]
+    rec_mat = rot64_inv(rec_rot.reshape(-1, 64)).reshape(m_rows, k_cols)
     return b"".join(chunks), rec_mat
 
 
-def decode_matrix_vtq(blob: bytes, m_rows: int, k_cols: int, vtype: int) -> np.ndarray:
-    """Bit-exact binary decoder matching vtq::dequant_supertile_8x128 in include/vtq/vtq.h."""
-    tb = TILE_BYTES[vtype]
-    n_tiles = (m_rows // 8) * (k_cols // 128)
-    assert len(blob) == n_tiles * tb
+def decode_canonical_vtq(blob: bytes, m_rows: int, k_cols: int, vtype: int) -> np.ndarray:
+    """Bit-exact Layer-1 Canonical GGUF decoder matching dequant_block_vtq_t* in include/vtq/vtq.h."""
+    assert k_cols % 128 == 0
+    nb = k_cols // 128
+    bb = BLOCK_BYTES[vtype]
+    n_blocks = m_rows * nb
+    assert len(blob) == n_blocks * bb
     b_hi, b_lo = tier_bits(vtype)
     M_hi = TABLES_U8[b_hi]
     M_lo = TABLES_U8[b_lo]
 
-    tiles_rot = np.zeros((n_tiles, 8, 128), dtype=np.float32)
+    blks_rot = np.zeros((n_blocks, 128), dtype=np.float32)
     mv = memoryview(blob)
+    bias_576 = np.uint16(0x6080).view(np.float16)
 
-    for t in range(n_tiles):
-        tile = mv[t * tb : (t + 1) * tb]
-        d_row = np.frombuffer(tile[0:16], dtype="<f2").astype(np.float32)
-        pay = tile[16:]
-
-        for lane in range(32):
-            j = lane_row(lane)
-            q = lane_qp(lane)
+    for b in range(n_blocks):
+        blk = mv[b * bb : (b + 1) * bb]
+        d = float(np.frombuffer(blk[0:2], dtype="<f2")[0])
+        pay = blk[2:]
+        for q in range(4):
             state = 0
             for st in range(4):
                 if vtype == VTQ_T2:
-                    w16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
+                    w16 = struct.unpack_from("<H", pay, q * 8 + 2 * st)[0]
                     c = w16 & 1
                     u = [(w16 >> (1 + 2 * i)) & 3 for i in range(7)]
                     u7_hi = (w16 >> 15) & 1
                 elif vtype == VTQ_T2P5:
-                    w16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
-                    hi4 = (struct.unpack_from("<H", pay, 256 + lane * 2)[0] >> (4 * st)) & 0xF
+                    w16 = struct.unpack_from("<H", pay, q * 8 + 2 * st)[0]
+                    hi4 = (struct.unpack_from("<H", pay, 32 + q * 2)[0] >> (4 * st)) & 0xF
                     c = w16 & 1
                     u = [((w16 >> (1 + 2 * i)) & 3) | (((hi4 >> i) & 1) << 2) for i in range(4)]
                     u += [(w16 >> (9 + 2 * i)) & 3 for i in range(3)]
                     u7_hi = (w16 >> 15) & 1
                 elif vtype == VTQ_T3:
-                    lo16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
-                    hi8 = (struct.unpack_from("<I", pay, 256 + lane * 4)[0] >> (8 * st)) & 0xFF
+                    lo16 = struct.unpack_from("<H", pay, q * 8 + 2 * st)[0]
+                    hi8 = (struct.unpack_from("<I", pay, 32 + q * 4)[0] >> (8 * st)) & 0xFF
                     w24 = lo16 | (hi8 << 16)
                     c = w24 & 1
                     u = [(w24 >> (1 + 3 * i)) & 7 for i in range(7)]
                     u7_hi = (w24 >> 22) & 3
                 elif vtype == VTQ_T3P5:
-                    lo16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
-                    mid8 = (struct.unpack_from("<I", pay, 256 + lane * 4)[0] >> (8 * st)) & 0xFF
-                    hi4 = (struct.unpack_from("<H", pay, 384 + lane * 2)[0] >> (4 * st)) & 0xF
+                    lo16 = struct.unpack_from("<H", pay, q * 8 + 2 * st)[0]
+                    mid8 = (struct.unpack_from("<I", pay, 32 + q * 4)[0] >> (8 * st)) & 0xFF
+                    hi4 = (struct.unpack_from("<H", pay, 48 + q * 2)[0] >> (4 * st)) & 0xF
                     w24 = lo16 | (mid8 << 16)
                     c = w24 & 1
                     u = [((w24 >> (1 + 3 * i)) & 7) | (((hi4 >> i) & 1) << 3) for i in range(4)]
                     u += [(w24 >> (13 + 3 * i)) & 7 for i in range(3)]
                     u7_hi = (w24 >> 22) & 3
                 elif vtype == VTQ_T4:
-                    w32 = struct.unpack_from("<I", pay, lane * 16 + 4 * st)[0]
+                    w32 = struct.unpack_from("<I", pay, q * 16 + 4 * st)[0]
                     c = w32 & 1
                     u = [(w32 >> (1 + 4 * i)) & 15 for i in range(7)]
                     u7_hi = (w32 >> 29) & 7
                 elif vtype == VTQ_T5:
-                    lo32 = struct.unpack_from("<I", pay, lane * 16 + 4 * st)[0]
-                    hi8 = (struct.unpack_from("<I", pay, 512 + lane * 4)[0] >> (8 * st)) & 0xFF
+                    lo32 = struct.unpack_from("<I", pay, q * 16 + 4 * st)[0]
+                    hi8 = (struct.unpack_from("<I", pay, 64 + q * 4)[0] >> (8 * st)) & 0xFF
                     w40 = lo32 | (hi8 << 32)
                     c = w40 & 1
                     u = [(w40 >> (1 + 5 * i)) & 31 for i in range(7)]
@@ -447,27 +617,286 @@ def decode_matrix_vtq(blob: bytes, m_rows: int, k_cols: int, vtype: int) -> np.n
                 par = (u[0] ^ u[1] ^ u[2] ^ u[3] ^ u[4] ^ u[5] ^ u[6]) & 1
                 u.append((u7_hi << 1) | par)
                 bank = (state << 1) | c
-
-                # Exact 0x6000 IEEE-754 binary16 hardware equivalence check:
                 m_bytes = [int(M_hi[bank, u[i]]) for i in range(4)] + [int(M_lo[bank, u[i]]) for i in range(4, 8)]
                 fp16_raw = np.array([0x6000 | m for m in m_bytes], dtype=np.uint16).view(np.float16)
-                bias_576 = np.uint16(0x6080).view(np.float16)
-                vals = (fp16_raw - bias_576).astype(np.float32) * d_row[j]
-
+                vals = (fp16_raw - bias_576).astype(np.float32) * d
                 col_base = (16 * q + 8 * st) if st < 2 else (64 + 16 * q + 8 * (st - 2))
-                tiles_rot[t, j, col_base : col_base + 8] = vals
+                blks_rot[b, col_base : col_base + 8] = vals
                 state = (u[0] & 1) | ((u[1] & 1) << 1)
 
-    w_rot = tiles_rot.reshape(m_rows // 8, k_cols // 128, 8, 128).transpose(0, 2, 1, 3).reshape(-1, 64)
-    return rot64_inv(w_rot).reshape(m_rows, k_cols)
+    return rot64_inv(blks_rot.reshape(-1, 64)).reshape(m_rows, k_cols)
+
+
+def prepare_ldlq_factors(hessian: np.ndarray, damping: float = 1e-2) -> tuple[np.ndarray, np.ndarray]:
+    """Compute rotated causal Cholesky LDLQ feedback matrix U (unit lower-triangular) and diagonal
+    metric weights D in VTQ's slice-step order so (w - w_hat) H_perm (w - w_hat)^T = || D^{1/2} U (w - w_hat) ||_2^2."""
+    k_cols = hessian.shape[0]
+    assert hessian.shape == (k_cols, k_cols) and k_cols % 128 == 0
+    if not np.isfinite(damping) or damping < 0.0 or not np.all(np.isfinite(hessian)):
+        raise ValueError("prepare_ldlq_factors requires finite Hessian and non-negative finite damping")
+    nb = k_cols // 128
+
+    # 1. Rotate H -> R H R^T blockwise in FP64 using R_64 along rows and columns:
+    h_f64 = 0.5 * (hessian.astype(np.float64) + hessian.astype(np.float64).T)
+    diag_mean = float(np.mean(np.diag(h_f64)))
+    h_reg = h_f64 + max(damping * diag_mean, 1e-8) * np.eye(k_cols, dtype=np.float64)
+
+    # Apply R_64 in FP64 to rows and columns of H so small positive eigenvalues are preserved:
+    hr = rot64_fwd_f64(h_reg.reshape(-1, 64)).reshape(k_cols, k_cols)
+    h_rot = rot64_fwd_f64(hr.T.reshape(-1, 64)).reshape(k_cols, k_cols).T
+    h_rot = 0.5 * (h_rot + h_rot.T)
+
+    # 2. Permute into causal block-slice-step order [b = 0..nb-1, q = 0..3, st = 0..3, i = 0..7]:
+    full_perm = np.concatenate([b * 128 + PERM_128 for b in range(nb)])
+    h_perm = h_rot[np.ix_(full_perm, full_perm)]
+
+    # 3. Reverse-order FP64 Cholesky: P H_perm P = L0 L0^T => H_perm = U^T D U with U unit lower-triangular!
+    h_rev = h_perm[::-1, ::-1]
+    l_chol = np.linalg.cholesky(h_rev)  # lower-triangular: h_rev = l_chol @ l_chol.T
+    d_rev = np.diag(l_chol) ** 2
+    l0 = l_chol / np.diag(l_chol)[None, :]  # unit lower-triangular: h_rev = l0 @ diag(d_rev) @ l0.T
+    u_low = l0.T[::-1, ::-1].astype(np.float32)  # unit lower-triangular!
+    d_diag = np.maximum(d_rev[::-1], np.finfo(np.float32).tiny).astype(np.float32)
+    if not (np.all(np.isfinite(u_low)) and np.all(np.isfinite(d_diag))):
+        raise ValueError("LDLQ factor overflow after FP32 conversion")
+    return u_low, d_diag
+
+
+def compute_slice32_ldlq_feedback(u_low: np.ndarray) -> np.ndarray:
+    """Solve `U_SS @ B_SP = U_SP` in FP64 for each 32-weight Viterbi slice `S = [s0 : s0+32)` (`P = [0 : s0)`)."""
+    k_cols = u_low.shape[0]
+    assert u_low.shape == (k_cols, k_cols) and k_cols % 32 == 0
+    u64 = u_low.astype(np.float64, copy=True)
+    fb = np.zeros((k_cols, k_cols), dtype=np.float32)
+    for s0 in range(32, k_cols, 32):
+        s1 = s0 + 32
+        solved = np.linalg.solve(u64[s0:s1, s0:s1], u64[s0:s1, :s0])
+        if not np.all(np.isfinite(solved)):
+            raise ValueError("Non-finite slice-32 LDLQ feedback factor")
+        fb32 = solved.astype(np.float32)
+        if not np.all(np.isfinite(fb32)):
+            raise ValueError("Slice-32 LDLQ feedback factor overflow in FP32")
+        fb[s0:s1, :s0] = fb32
+    return fb
+
+
+def encode_canonical_vtq_ldlq(
+    w_mat: np.ndarray, vtype: int, hessian: np.ndarray, damping: float = 1e-2
+) -> tuple[bytes, np.ndarray]:
+    """Activation-aware Block-32 / Block-128 Cholesky LDLQ VTQ encoder (Layer-1 Canonical GGUF output).
+    Propagates exact block-solved (`U_SS^{-1} U_SP`) causal Hessian error feedback across 128-element superblocks and
+    32-weight slices while using D-weighted closed-form Conway-Sloane 4-state Viterbi inside every 32-weight slice."""
+    m_rows, k_cols = w_mat.shape
+    assert m_rows >= 1 and k_cols % 128 == 0
+    if hessian.ndim != 2 or hessian.shape != (k_cols, k_cols):
+        raise ValueError(f"Expected Hessian shape ({k_cols}, {k_cols}), got {hessian.shape}")
+    if not np.all(np.isfinite(w_mat)):
+        raise ValueError("encode_canonical_vtq_ldlq requires finite input weights")
+    nb = k_cols // 128
+    b_hi, b_lo = tier_bits(vtype)
+    vmax = float(TIER_VMAX[vtype])
+
+    u_low, d_diag = prepare_ldlq_factors(hessian, damping=damping)
+    # Inter-slice block-solved feedback matrix B[S, P] = U_SS^{-1} U_SP:
+    f_low = compute_slice32_ldlq_feedback(u_low)
+
+    # Rotate W rows -> [M, K] and permute into causal [M, nb, 4, 4, 8] order:
+    full_perm = np.concatenate([b * 128 + PERM_128 for b in range(nb)])
+    inv_full_perm = np.argsort(full_perm).astype(np.int32)
+    w_rot_orig = rot64_fwd(w_mat.reshape(-1, 64)).reshape(m_rows, k_cols)
+    w_perm_orig = w_rot_orig[:, full_perm]  # (M, K)
+
+    err_perm = np.zeros((m_rows, k_cols), dtype=np.float32)
+    q_perm_rec = np.zeros((m_rows, k_cols), dtype=np.float32)
+
+    all_d = np.zeros((m_rows, nb), dtype=np.float16)
+    all_c = np.zeros((m_rows, nb, 4, 4), dtype=np.uint8)
+    all_u = np.zeros((m_rows, nb, 4, 4, 8), dtype=np.uint8)
+
+    for b in range(nb):
+        c0 = b * 128
+        c1 = c0 + 128
+        # 1. Propagate cross-block causal feedback from all prior blocks 0..c0-1 into block b:
+        if c0 > 0:
+            fb_blk = err_perm[:, :c0] @ f_low[c0:c1, :c0].T
+        else:
+            fb_blk = np.zeros((m_rows, 128), dtype=np.float32)
+
+        target_blk = w_perm_orig[:, c0:c1] + fb_blk
+        w_metric_blk = d_diag[c0:c1]  # (128,)
+        w_metric_norm = (w_metric_blk / max(float(np.mean(w_metric_blk)), 1e-20))[None, :]  # (1, 128)
+        w_slices = np.broadcast_to(w_metric_norm.reshape(1, 4, 4, 8), (m_rows, 4, 4, 8)).reshape(-1, 4, 8)
+
+        # 2. Choose optimal FP16 block scale d[r, b] with D-weighted multi-scale grid + LS refit:
+        rms = np.sqrt(np.mean(target_blk ** 2, axis=1))
+        amax = np.max(np.abs(target_blk), axis=1)
+        cands = [f32_to_f16_subnormal_safe(rms * (a / 16.0)).astype(np.float32) for a in (0.84, 0.96, 1.08, 1.22)]
+        cands.append(f32_to_f16_subnormal_safe(amax / vmax).astype(np.float32))
+
+        best_e = np.full(m_rows, np.inf, dtype=np.float32)
+        best_db = np.zeros(m_rows, dtype=np.float16)
+
+        for d_init in cands:
+            d_cur = d_init.copy()
+            for _ in range(2):
+                inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
+                sc_x = (target_blk.reshape(m_rows, 4, 4, 8) * inv_d[:, None, None, None]).reshape(-1, 4, 8)
+                _, _, y_out = _viterbi4_lanes(sc_x, b_hi, b_lo, w_slices)
+                y_b = y_out.reshape(m_rows, 128)
+                num = np.sum(w_metric_norm * target_blk * y_b, axis=1)
+                den = np.sum(w_metric_norm * y_b * y_b, axis=1)
+                d_f16 = f32_to_f16_subnormal_safe(np.where(den > 0.0, num / den, 0.0))
+                d_f32 = d_f16.astype(np.float32)
+                e = np.sum(w_metric_norm * ((target_blk - y_b * d_f32[:, None]) ** 2), axis=1)
+                imp = e < best_e
+                if np.any(imp):
+                    best_e[imp] = e[imp]
+                    best_db[imp] = d_f16[imp]
+                d_cur = d_f32
+
+        best_db[amax == 0.0] = np.float16(0.0)
+        all_d[:, b] = best_db
+        d_b_f32 = best_db.astype(np.float32)
+        inv_db = np.where(d_b_f32 > 0.0, 1.0 / np.maximum(d_b_f32, 1e-20), 0.0)
+
+        # 3. Sequential slice-by-slice (q = 0..3, 32 weights each) intra-block causal LDLQ feedback!
+        for q in range(4):
+            s0 = c0 + q * 32
+            s1 = s0 + 32
+            if s0 > 0:
+                fb_sl = err_perm[:, :s0] @ f_low[s0:s1, :s0].T
+            else:
+                fb_sl = np.zeros((m_rows, 32), dtype=np.float32)
+            x_sl = ((w_perm_orig[:, s0:s1] + fb_sl) * inv_db[:, None]).reshape(m_rows, 4, 8)
+            w_sl = np.broadcast_to(w_metric_norm[:, q * 32 : (q + 1) * 32].reshape(1, 4, 8), (m_rows, 4, 8))
+            c_q, u_q, y_q = _viterbi4_lanes(x_sl, b_hi, b_lo, w_sl)
+            rec_sl = y_q.reshape(m_rows, 32) * d_b_f32[:, None]
+            q_perm_rec[:, s0:s1] = rec_sl
+            err_perm[:, s0:s1] = w_perm_orig[:, s0:s1] - rec_sl
+            all_c[:, b, q, :] = c_q
+            all_u[:, b, q, :, :] = u_q
+
+    chunks = [
+        _pack_canonical_block(vtype, all_d[r, b], all_c[r, b], all_u[r, b])
+        for r in range(m_rows)
+        for b in range(nb)
+    ]
+    rec_rot = q_perm_rec[:, inv_full_perm]
+    rec_mat = rot64_inv(rec_rot.reshape(-1, 64)).reshape(m_rows, k_cols)
+    return b"".join(chunks), rec_mat
+
+
+def encode_matrix_vtq(w_mat: np.ndarray, vtype: int) -> tuple[bytes, np.ndarray]:
+    """Encode an [M, K] float32 matrix (M % 8 == 0, K % 128 == 0) into Layer-2 VTQ Quadpair Super-Tiles."""
+    m_rows, k_cols = w_mat.shape
+    assert m_rows % 8 == 0 and k_cols % 128 == 0, f"Shape {w_mat.shape} must be multiple of (8, 128)"
+    canon_blob, rec_mat = encode_canonical_vtq(w_mat, vtype)
+    qp_blob = pack_canonical_to_qp(canon_blob, m_rows, k_cols, vtype)
+    return qp_blob, rec_mat
+
+
+def decode_matrix_vtq(blob: bytes, m_rows: int, k_cols: int, vtype: int) -> np.ndarray:
+    """Bit-exact Layer-2 Quadpair Super-Tile decoder matching include/vtq/vtq.h (including M % 8 != 0 canonical tail rows)."""
+    assert m_rows >= 1 and k_cols % 128 == 0, f"Invalid shape ({m_rows}, {k_cols}); require M >= 1 and K % 128 == 0"
+    nb = k_cols // 128
+    bb = BLOCK_BYTES[vtype]
+    tb = TILE_BYTES[vtype]
+    assert len(blob) == m_rows * nb * bb, f"Expected {m_rows * nb * bb} bytes, got {len(blob)}"
+    m_tiles = m_rows >> 3
+    n_tiles = m_tiles * nb
+    b_hi, b_lo = tier_bits(vtype)
+    M_hi = TABLES_U8[b_hi]
+    M_lo = TABLES_U8[b_lo]
+
+    mv = memoryview(blob)
+    parts: list[np.ndarray] = []
+
+    if n_tiles > 0:
+        tiles_rot = np.zeros((n_tiles, 8, 128), dtype=np.float32)
+        bias_576 = np.uint16(0x6080).view(np.float16)
+
+        for t in range(n_tiles):
+            tile = mv[t * tb : (t + 1) * tb]
+            d_row = np.frombuffer(tile[0:16], dtype="<f2").astype(np.float32)
+            pay = tile[16:]
+
+            for lane in range(32):
+                j = lane_row(lane)
+                q = lane_qp(lane)
+                state = 0
+                for st in range(4):
+                    if vtype == VTQ_T2:
+                        w16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
+                        c = w16 & 1
+                        u = [(w16 >> (1 + 2 * i)) & 3 for i in range(7)]
+                        u7_hi = (w16 >> 15) & 1
+                    elif vtype == VTQ_T2P5:
+                        w16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
+                        hi4 = (struct.unpack_from("<H", pay, 256 + lane * 2)[0] >> (4 * st)) & 0xF
+                        c = w16 & 1
+                        u = [((w16 >> (1 + 2 * i)) & 3) | (((hi4 >> i) & 1) << 2) for i in range(4)]
+                        u += [(w16 >> (9 + 2 * i)) & 3 for i in range(3)]
+                        u7_hi = (w16 >> 15) & 1
+                    elif vtype == VTQ_T3:
+                        lo16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
+                        hi8 = (struct.unpack_from("<I", pay, 256 + lane * 4)[0] >> (8 * st)) & 0xFF
+                        w24 = lo16 | (hi8 << 16)
+                        c = w24 & 1
+                        u = [(w24 >> (1 + 3 * i)) & 7 for i in range(7)]
+                        u7_hi = (w24 >> 22) & 3
+                    elif vtype == VTQ_T3P5:
+                        lo16 = struct.unpack_from("<H", pay, lane * 8 + 2 * st)[0]
+                        mid8 = (struct.unpack_from("<I", pay, 256 + lane * 4)[0] >> (8 * st)) & 0xFF
+                        hi4 = (struct.unpack_from("<H", pay, 384 + lane * 2)[0] >> (4 * st)) & 0xF
+                        w24 = lo16 | (mid8 << 16)
+                        c = w24 & 1
+                        u = [((w24 >> (1 + 3 * i)) & 7) | (((hi4 >> i) & 1) << 3) for i in range(4)]
+                        u += [(w24 >> (13 + 3 * i)) & 7 for i in range(3)]
+                        u7_hi = (w24 >> 22) & 3
+                    elif vtype == VTQ_T4:
+                        w32 = struct.unpack_from("<I", pay, lane * 16 + 4 * st)[0]
+                        c = w32 & 1
+                        u = [(w32 >> (1 + 4 * i)) & 15 for i in range(7)]
+                        u7_hi = (w32 >> 29) & 7
+                    elif vtype == VTQ_T5:
+                        lo32 = struct.unpack_from("<I", pay, lane * 16 + 4 * st)[0]
+                        hi8 = (struct.unpack_from("<I", pay, 512 + lane * 4)[0] >> (8 * st)) & 0xFF
+                        w40 = lo32 | (hi8 << 32)
+                        c = w40 & 1
+                        u = [(w40 >> (1 + 5 * i)) & 31 for i in range(7)]
+                        u7_hi = (w40 >> 36) & 15
+                    else:
+                        raise ValueError(vtype)
+
+                    par = (u[0] ^ u[1] ^ u[2] ^ u[3] ^ u[4] ^ u[5] ^ u[6]) & 1
+                    u.append((u7_hi << 1) | par)
+                    bank = (state << 1) | c
+
+                    # Exact 0x6000 IEEE-754 binary16 hardware equivalence check:
+                    m_bytes = [int(M_hi[bank, u[i]]) for i in range(4)] + [int(M_lo[bank, u[i]]) for i in range(4, 8)]
+                    fp16_raw = np.array([0x6000 | m for m in m_bytes], dtype=np.uint16).view(np.float16)
+                    vals = (fp16_raw - bias_576).astype(np.float32) * d_row[j]
+
+                    col_base = (16 * q + 8 * st) if st < 2 else (64 + 16 * q + 8 * (st - 2))
+                    tiles_rot[t, j, col_base : col_base + 8] = vals
+                    state = (u[0] & 1) | ((u[1] & 1) << 1)
+
+        w_rot = tiles_rot.reshape(m_tiles, nb, 8, 128).transpose(0, 2, 1, 3).reshape(-1, 64)
+        parts.append(rot64_inv(w_rot).reshape(m_tiles * 8, k_cols))
+
+    m_tail = m_rows - m_tiles * 8
+    if m_tail > 0:
+        parts.append(decode_canonical_vtq(bytes(mv[n_tiles * tb :]), m_tail, k_cols, vtype))
+
+    return parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
 
 
 def sqnr_db(ref: np.ndarray, rec: np.ndarray) -> float:
-    return float(10.0 * np.log10(np.sum(ref ** 2) / max(float(np.sum((ref - rec) ** 2)), 1e-30)))
+    return float(10.0 * np.log10(np.sum(ref.astype(np.float64) ** 2) / max(float(np.sum((ref.astype(np.float64) - rec.astype(np.float64)) ** 2)), 1e-30)))
 
 
 def run_self_test(safetensors_path: str = "", tensor_name: str = "layers.0.mlp.gate_proj.weight") -> int:
-    print("=== VTQ 1.0 Clean-Room Codec Self-Test (All 6 Tiers: Types 64..69) ===")
+    print("=== VTQ 1.0 Clean-Room Codec Self-Test (Layer-1 Canonical + Layer-2 QP + LDLQ, Types 64..69) ===")
     st_sample = Path(safetensors_path) if safetensors_path else None
     if st_sample is not None and st_sample.is_file():
         with st_sample.open("rb") as f:
@@ -484,36 +913,114 @@ def run_self_test(safetensors_path: str = "", tensor_name: str = "layers.0.mlp.g
         src_desc = "Synthetic Gaussian weights [16, 2048]"
 
     print(f"Source: {src_desc}\n")
-    expected_min_db = {VTQ_T2: 9.8, VTQ_T2P5: 12.5, VTQ_T3: 15.6, VTQ_T3P5: 18.4, VTQ_T4: 21.8, VTQ_T5: 27.5}
+    expected_min_db = {VTQ_T2: 10.1, VTQ_T2P5: 12.7, VTQ_T3: 15.9, VTQ_T3P5: 18.5, VTQ_T4: 21.8, VTQ_T5: 27.7}
 
-    for vt in (VTQ_T2, VTQ_T2P5, VTQ_T3, VTQ_T3P5, VTQ_T4, VTQ_T5):
+    rng_tail = np.random.default_rng(123)
+    w_tail = rng_tail.normal(0.0, 0.05, size=(19, 384)).astype(np.float32)
+
+    for vt in ALL_TYPES:
         t0 = time.time()
-        blob, rec_enc = encode_matrix_vtq(w_test, vt)
-        rec_dec = decode_matrix_vtq(blob, w_test.shape[0], w_test.shape[1], vt)
+        canon_blob, rec_enc = encode_canonical_vtq(w_test, vt)
+        rec_canon_dec = decode_canonical_vtq(canon_blob, w_test.shape[0], w_test.shape[1], vt)
+        qp_blob = pack_canonical_to_qp(canon_blob, w_test.shape[0], w_test.shape[1], vt)
+        rec_qp_dec = decode_matrix_vtq(qp_blob, w_test.shape[0], w_test.shape[1], vt)
+        unpacked_canon = unpack_qp_to_canonical(qp_blob, w_test.shape[0], w_test.shape[1], vt)
         dt_ms = (time.time() - t0) * 1000.0
 
-        max_diff = float(np.max(np.abs(rec_enc - rec_dec)))
-        db = sqnr_db(w_test, rec_dec)
-        bpw = (len(blob) * 8.0) / w_test.size
-        tb = TILE_BYTES[vt]
-        assert tb % 16 == 0 and (tb - 16) % 64 == 0, f"Alignment violation on {vt}"
-        assert max_diff == 0.0, f"Bit-exactness mismatch on {FORMAT_NAMES[vt]}: max_diff={max_diff}"
-        assert db >= expected_min_db[vt], f"SQNR regression on {FORMAT_NAMES[vt]}: {db:.3f} < {expected_min_db[vt]}"
-        print(
-            f"  [PASS] {FORMAT_NAMES[vt]:8s} (id={vt}, tile={tb:3d} B, {bpw:.3f} bpw) | "
-            f"SQNR = {db:6.3f} dB | enc==dec diff = {max_diff:.1e} | {dt_ms:6.1f} ms"
+        # Non-multiple-of-8 tail swizzle + decode check (M=19 -> 2 tiles + 3 tail rows, and M=3 -> 0 tiles + 3 tail rows):
+        c_tail, rec_tail = encode_canonical_vtq(w_tail, vt)
+        qp_tail = pack_canonical_to_qp(c_tail, 19, 384, vt)
+        assert unpack_qp_to_canonical(qp_tail, 19, 384, vt) == c_tail, f"Tail swizzle mismatch on {FORMAT_NAMES[vt]}"
+        assert float(np.max(np.abs(decode_matrix_vtq(qp_tail, 19, 384, vt) - rec_tail))) == 0.0, (
+            f"Tail decode_matrix_vtq mismatch on {FORMAT_NAMES[vt]}"
+        )
+        c_sub8, rec_sub8 = encode_canonical_vtq(w_tail[:3], vt)
+        qp_sub8 = pack_canonical_to_qp(c_sub8, 3, 384, vt)
+        assert float(np.max(np.abs(decode_matrix_vtq(qp_sub8, 3, 384, vt) - rec_sub8))) == 0.0, (
+            f"Sub-8 decode_matrix_vtq mismatch on {FORMAT_NAMES[vt]}"
         )
 
-    print("\nALL 6 VTQ 1.0 TIERS PASSED (100% 16B/64B aligned, 0x6000 exact bit-identical roundtrip).")
+        diff_canon = float(np.max(np.abs(rec_enc - rec_canon_dec)))
+        diff_qp = float(np.max(np.abs(rec_canon_dec - rec_qp_dec)))
+        db = sqnr_db(w_test, rec_qp_dec)
+        bpw = (len(qp_blob) * 8.0) / w_test.size
+        tb = TILE_BYTES[vt]
+        assert tb % 16 == 0 and (tb - 16) % 64 == 0, f"Alignment violation on {vt}"
+        assert unpacked_canon == canon_blob, f"Canonical<->QP byte roundtrip mismatch on {FORMAT_NAMES[vt]}"
+        assert diff_canon == 0.0 and diff_qp == 0.0, f"Bit-exactness mismatch on {FORMAT_NAMES[vt]}"
+        assert db >= expected_min_db[vt], f"SQNR regression on {FORMAT_NAMES[vt]}: {db:.3f} < {expected_min_db[vt]}"
+        print(
+            f"  [PASS] {FORMAT_NAMES[vt]:8s} (id={vt}, blk={BLOCK_BYTES[vt]:2d} B, tile={tb:3d} B, {bpw:.3f} bpw) | "
+            f"SQNR = {db:6.3f} dB | canon==qp diff = {max(diff_canon, diff_qp):.1e} | {dt_ms:6.1f} ms"
+        )
+
+    # Verify Block-8/32 Cholesky LDLQ activation-aware output SQNR gain on correlated activations:
+    rng_h = np.random.default_rng(7)
+    w_small = rng_h.normal(0.0, 0.04, size=(16, 256)).astype(np.float32)
+    # Correlated calibration activations X [512, 256] (AR(1) + channel scale anisotropy):
+    z = rng_h.normal(0.0, 1.0, size=(512, 256)).astype(np.float32)
+    for col in range(1, 256):
+        z[:, col] = 0.82 * z[:, col - 1] + np.sqrt(1.0 - 0.82 ** 2) * z[:, col]
+    ch_gain = np.exp(np.linspace(-1.2, 1.8, 256)).astype(np.float32)
+    x_cal = z * ch_gain[None, :]
+    hess = (x_cal.T @ x_cal) / float(x_cal.shape[0])
+    y_ref = w_small @ x_cal.T
+
+    _, w_plain = encode_canonical_vtq(w_small, VTQ_T2)
+    blob_ldlq, w_ldlq = encode_canonical_vtq_ldlq(w_small, VTQ_T2, hess, damping=1e-2)
+    w_ldlq_dec = decode_canonical_vtq(blob_ldlq, 16, 256, VTQ_T2)
+    assert float(np.max(np.abs(w_ldlq - w_ldlq_dec))) == 0.0
+    out_db_plain = sqnr_db(y_ref, w_plain @ x_cal.T)
+    out_db_ldlq = sqnr_db(y_ref, w_ldlq_dec @ x_cal.T)
+    gain_db = out_db_ldlq - out_db_plain
+    print(
+        f"\n  [PASS] LDLQ Hessian Feedback Check (VTQ_T2 2.125 bpw, correlated X): "
+        f"Output WX SQNR {out_db_plain:.2f} dB -> {out_db_ldlq:.2f} dB (+{gain_db:.2f} dB)"
+    )
+    assert gain_db >= 1.5, f"Expected LDLQ output SQNR gain >= 1.5 dB, got {gain_db:.2f} dB"
+
+    # Verify ill-conditioned rank-deficient + 1e-7*I PD Hessian with damping=0 succeeds in FP64 rotation:
+    rng_pd = np.random.default_rng(7)
+    x_pd = rng_pd.standard_normal((64, 128))
+    h_pd = (x_pd.T @ x_pd) / 64.0 + 1e-7 * np.eye(128, dtype=np.float64)
+    u_pd, d_pd = prepare_ldlq_factors(h_pd, damping=0.0)
+    assert u_pd.shape == (128, 128) and d_pd.shape == (128,) and float(np.min(d_pd)) > 0.0
+
+    print("\nALL 6 VTQ 1.0 TIERS + CANONICAL<->QP SWIZZLE + CHOLESKY LDLQ PASSED.")
     return 0
 
 
 if __name__ == "__main__":
-    ap = argparse.ArgumentParser(description="VTQ 1.0 Reference Codec & Verifier")
-    ap.add_argument("--self-test", action="store_true", help="Run full 6-tier bit-exactness & SQNR verification")
+    ap = argparse.ArgumentParser(description="VTQ 1.0 Reference Codec, LDLQ & Verifier")
+    ap.add_argument("--self-test", action="store_true", help="Run full 6-tier bit-exactness, swizzle & LDLQ verification")
     ap.add_argument("--safetensors", default="", help="Optional BF16 .safetensors file to sample [16, 2048] weights from")
     ap.add_argument("--tensor", default="layers.0.mlp.gate_proj.weight", help="Tensor key inside --safetensors")
+    ap.add_argument("--dump-test-vectors", default="", help="Optional path to dump canonical binary test vectors for C++ cross-check")
     args = ap.parse_args()
+    if args.dump_test_vectors:
+        out_p = Path(args.dump_test_vectors)
+        rng = np.random.default_rng(2026)
+        w = rng.normal(0.0, 0.05, size=(3, 256)).astype(np.float32)
+        if out_p.suffix == ".bin":
+            parts = [struct.pack("<4sii", b"VTQV", 3, 256)]
+            for vt in ALL_TYPES:
+                c_blob, rec = encode_canonical_vtq(w, vt)
+                rec_bytes = np.ascontiguousarray(rec, dtype="<f4").tobytes()
+                parts.append(struct.pack("<ii", int(vt), len(c_blob)))
+                parts.append(c_blob)
+                parts.append(rec_bytes)
+            out_p.write_bytes(b"".join(parts))
+        else:
+            payload = {"m": 3, "k": 256, "tiers": {}}
+            for vt in ALL_TYPES:
+                c_blob, rec = encode_canonical_vtq(w, vt)
+                payload["tiers"][str(vt)] = {
+                    "hex": c_blob.hex(),
+                    "rec_f32": rec.reshape(-1).tolist(),
+                }
+            out_p.write_text(json.dumps(payload), encoding="utf-8")
+        print(f"Wrote VTQ cross-language test vectors to {out_p}")
+        raise SystemExit(0)
     if args.self_test:
         raise SystemExit(run_self_test(args.safetensors, args.tensor))
     ap.print_help()

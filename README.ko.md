@@ -31,8 +31,8 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 4. **`0x6000` Half-ULP Direct-HMMA 무잔차 복원 (`중심 잔차 0.0f`, `xsum 0 B`)**
    - 모든 반정수 양자화 레벨 $v \in [-63.0, +63.5]$를 부호 없는 바이트 $m = 2(v + 64) \in [2..254]$로 인코딩합니다.
    - IEEE-754 binary16의 `[512, 1024)` 지수 구간(`0x6000`)에서 `1 ULP = 0.5`인 성질을 활용해, `__byte_perm(m4, 0x60006000u, sel)` + `__hsub2(..., 0x60806080u)`(`576.0`) 단 두 단계로 레지스터에서 중심 잔차가 **정확히 `0.0f`**인 `half2` HMMA 프래그먼트를 직접 복원합니다.
-5. **닫힌 형식(Closed-Form) Conway-Sloane $O(8)$ 비터비 + Block-8 Cholesky LDLQ 인코더**
-   - 휴리스틱 빔 서치 대신 정확한 닫힌 형식 4-상태 Conway-Sloane CUDA 솔버(`src/vtq_encoder_sm70.cu`)를 사용해 4× V100 기준 35B MoE 모델을 수 초 내에 변환하며, 저비트 구간을 위한 활성값 헤시안 기반 Block-8 Cholesky LDLQ 오차 피드백 API를 함께 제공합니다.
+5. **멀티스케일 닫힌 형식(Closed-Form) Conway-Sloane $O(8)$ 비터비 + 인과적 Cholesky LDLQ 인코더**
+   - 6점 멀티스케일 후보 탐색 및 2-패스 단조 최소제곱 FP16 스케일 보정이 결합된 닫힌 형식 4-상태 Conway-Sloane CUDA 솔버(`src/vtq_encoder_sm70.cu`)를 통해 `BF16`, `FP16`, `FP32`, `Q8_0` 원본을 직접 초고속 인코딩하며, 활성값 헤시안 기반 Cholesky `LDLQ` 오차 피드백(`vtq128_encode_f32_ldlq`)을 지원합니다.
 
 ---
 
@@ -40,12 +40,32 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 
 | GGUF ID | 포맷명 | 디스크 블록 (`128`원소) | 슈퍼타일 (`8×128`) | 유효 BPW | 가우시안 SQNR | 레인당 페이로드 (`32`가중치 = `4 × E8`) |
 | :---: | :--- | :---: | :---: | :---: | :---: | :--- |
-| `64` | `VTQ_T2` | `34 B` | `272 B` (`16B d + 256B`) | `2.125` | `~10.1 dB` | `64 bits` (`1× LDG.64`: `4 × 16b` `CCE8-B2`) |
-| `65` | `VTQ_T2P5` | `42 B` | `336 B` (`16B d + 320B`) | `2.625` | `~12.7 dB` | `80 bits` (`LDG.64 + u16`: `4 × 20b` `CCE8-B3/B2`) |
-| `66` | `VTQ_T3` | `50 B` | `400 B` (`16B d + 384B`) | `3.125` | `~15.9 dB` | `96 bits` (`LDG.64 + LDG.32`: `4 × 24b` `CCE8-B3`) |
-| `67` | `VTQ_T3P5` | `58 B` | `464 B` (`16B d + 448B`) | `3.625` | `~18.6 dB` | `112 bits` (`LDG.64 + LDG.32 + u16`: `4 × 28b` `CCE8-B4/B3`) |
-| `68` | `VTQ_T4` | `66 B` | `528 B` (`16B d + 512B`) | `4.125` | `~21.8 dB` | `128 bits` (`1× LDG.128`: `4 × 32b` `CCE8-B4`) |
-| `69` | `VTQ_T5` | `82 B` | `656 B` (`16B d + 640B`) | `5.125` | `~27.7 dB` | `160 bits` (`LDG.128 + LDG.32`: `4 × 40b` `CCE8-B5`) |
+| `64` | `VTQ_T2` | `34 B` | `272 B` (`16B d + 256B`) | `2.125` | `~10.2 dB` | `64 bits` (`1× LDG.64`: `4 × 16b` `CCE8-B2`) |
+| `65` | `VTQ_T2P5` | `42 B` | `336 B` (`16B d + 320B`) | `2.625` | `~12.8 dB` | `80 bits` (`LDG.64 + u16`: `4 × 20b` `CCE8-B3/B2`) |
+| `66` | `VTQ_T3` | `50 B` | `400 B` (`16B d + 384B`) | `3.125` | `~16.2 dB` | `96 bits` (`LDG.64 + LDG.32`: `4 × 24b` `CCE8-B3`) |
+| `67` | `VTQ_T3P5` | `58 B` | `464 B` (`16B d + 448B`) | `3.625` | `~18.9 dB` | `112 bits` (`LDG.64 + LDG.32 + u16`: `4 × 28b` `CCE8-B4/B3`) |
+| `68` | `VTQ_T4` | `66 B` | `528 B` (`16B d + 512B`) | `4.125` | `~22.3 dB` | `128 bits` (`1× LDG.128`: `4 × 32b` `CCE8-B4`) |
+| `69` | `VTQ_T5` | `82 B` | `656 B` (`16B d + 640B`) | `5.125` | `~28.4 dB` | `160 bits` (`LDG.128 + LDG.32`: `4 × 40b` `CCE8-B5`) |
+
+---
+
+## 용량 대비 품질 우위: 표준 GGUF (`Q2_K` ~ `Q8_0`) 등급 대응표
+
+**VTQ**는 Volta에서의 추론 속도 가속뿐만 아니라, **동일하거나 더 적은 용량으로 표준 GGUF 대비 `1 ~ 1.5단계` 상위 등급의 복원 품질**을 달성합니다.
+1. **최소 스케일 오버헤드 (`0.125 bpw`)**: 128원소 블록당 단일 FP16 스케일만 저장하므로(`0.125 bpw` — 표준 `Q*_0` / `Q*_K`의 서브블록 스케일·오프셋 오버헤드 `0.44 ~ 1.56 bpw` 대비 대폭 절감), 전체 용량의 `94% ~ 98%`를 순수 가중치 정보에 투입합니다.
+2. **정규직교 `R_64` 이상치 평탄화**: 부호화 월시-아다마르 회전이 LLM 특유의 고첨도 채널 이상치(`kurtosis > 90`)를 가우시안 분포로 고르게 분산시켜, `Q4_0` 등 균일 스칼라 양자화에서 발생하는 이상치 블록 동적 범위 붕괴를 원천 차단합니다.
+3. **결합 압신-$E_8$ 격자 + `LDLQ` 헤시안 피드백**: 8차원 고셋 격자 구 채우기 이득과 비균일 가우시안 Lloyd-Max 코드북을 결합하며, 보정 데이터 헤시안(`LDLQ`) 적용 시 레이어 출력 보존율(`WX SQNR`)이 `+2.0 ~ +3.4 dB` 추가 상승합니다.
+
+실제 고첨도 LLM MoE 가중치(`kurtosis = 92.8`, 상관 채널 활성값 기준 — 표준 GGUF 참조 `WX SQNR`: `Q2_K 7.39 dB` @ `2.625 bpw`, `Q3_K_M 15.25 dB` @ `3.438 bpw`, `Q4_0 15.56 dB` @ `4.50 bpw`, `Q4_K_M 20.08 dB` @ `4.50 bpw`, `Q5_0 21.97 dB` @ `5.50 bpw`, `Q5_K_M 25.99 dB` @ `5.50 bpw`, `Q6_K 30.53 dB` @ `6.563 bpw`, `Q8_0 40.19 dB` @ `8.50 bpw`)와 직접 대조한 등급 대응표입니다:
+
+| VTQ 티어 | 유효 비트율 (`bpw`) | 기본 출력 품질 (`WX SQNR`) | `+LDLQ` 적용 시 (`WX SQNR`) | 표준 GGUF 대응 품질 등급 및 용량 절감률 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`VTQ_T5`** | **`5.125`** | **`28.47 dB`** | **`31.81 dB`** | **`Q6_K` ~ `Q8_0` 구간 (`Q5_K_M` 초과 ~ `Q6_K` 이상 실질 무손실 등급)**<br>기본도 `Q5_K_M`(`25.99 dB`)을 `+2.5 dB` 상회하며, `LDLQ` 시 **`Q6_K`(`30.53 dB`)마저 상회** (`Q6_K` 대비 용량 **`-21.9%`**, `Q8_0` 대비 **`-39.7%`**; `DFlash2-B16` 투기 수락 길이 $\mathbb{E}[\tau] = 9.00\text{–}9.22$ 포화) |
+| **`VTQ_T4`** | **`4.125`** | **`22.41 dB`** | **`25.65 dB`** | **`Q5_0` 이상 ~ `Q5_K_M`급**<br>`Q4_K_M`(`4.50 bpw`, `20.08 dB`)보다 **`-8.3%` 더 작으면서** 기본도 `Q5_0`(`21.97 dB`) 상회, `LDLQ` 시 **`Q5_K_M` 동급 (`-25.0%` 용량 절감)** |
+| **`VTQ_T3P5`** | **`3.625`** | **`19.25 dB`** | **`22.51 dB`** | **`Q4_K_M` 근접 ~ `Q5_0` 상회**<br>`Q4_0`(`4.50 bpw`, `15.56 dB`) 대비 기본 `+3.7 dB` 우위, `LDLQ` 시 **`Q5_0` 상회 (`-34.1%` 용량 절감)** |
+| **`VTQ_T3`** | **`3.125`** | **`16.56 dB`** | **`19.87 dB`** | **`Q3_K_M` / `Q4_0` 상회 ~ `Q4_K_M`급**<br>`Q3_K_M`(`3.44 bpw`)보다 `-9.1%` 작으면서 기본 품질 우위, `LDLQ` 시 **`Q4_K_M` 동급 (`-30.6%` 용량 절감)** |
+| **`VTQ_T2P5`** | **`2.625`** | **`13.15 dB`** | **`16.55 dB`** | **`Q2_K`와 동일 용량에서 `Q3_K_M` ~ `Q4_0`급**<br>동일 `2.625 bpw`인 `Q2_K`(`7.39 dB`) 대비 **`+5.8 ~ +9.2 dB`** 출력 품질 우위 |
+| **`VTQ_T2`** | **`2.125`** | **`10.53 dB`** | **`14.13 dB`** | **`Q2_K` 대비 `-19.0%` 더 작은 용량으로 `Q2_K` 크게 상회 (`LDLQ` 시 `Q3_K_M` 근접)** |
 
 ---
 
@@ -97,10 +117,10 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 ```text
 vtq/
 ├── include/vtq/vtq.h          # 헤더 온리 C++17 호스트 및 CUDA sm_70 VTQ 1.0 코덱 + Quadpair 스위즐러
-├── src/vtq_encoder_sm70.cu    # 멀티 GPU Volta CUDA 닫힌 형식 Conway-Sloane 인코더 및 C ABI
-├── python/vtq_codec.py        # 클린룸 NumPy 레퍼런스 인코더/디코더 및 6개 티어 비트 일치 검증 스위트
-├── tools/convert_qwen4_vtq.py # 멀티 GPU Q8_0 GGUF -> 분할 VTQ 1.0 GGUF v3 변환기
-├── tests/vtq_host_test.cpp    # 순수 C++17 호스트 헤더 검증 테스트 (정렬, R_64, Quadpair 왕복 검증)
+├── src/vtq_encoder_sm70.cu    # 멀티 GPU Volta CUDA 인코더 (BF16/FP16/FP32/Q8_0 + Cholesky LDLQ) 및 C ABI
+├── python/vtq_codec.py        # 클린룸 NumPy 레퍼런스 인코더/디코더 (Layer-1/Layer-2 + LDLQ 검증)
+├── tools/convert_qwen4_vtq.py # 저메모리 스트리밍 BF16/FP16/FP32/Q8_0 GGUF -> 분할 VTQ 1.0 GGUF v3 변환기
+├── tests/vtq_host_test.cpp    # 순수 C++17 호스트 검증 및 Python<->C++ 바이너리 벡터 일치 테스트
 ├── FORMAT.md / FORMAT.ko.md   # 바이너리 포맷 정규 명세서 (영문 / 국문)
 ├── CMakeLists.txt / Makefile  # CMake 및 Make 빌드 구성 (CUDA sm_70 + 호스트 전용 모드 지원)
 └── LICENSE                    # Apache-2.0 라이선스
@@ -122,6 +142,8 @@ ctest --test-dir build --output-on-failure
 
 ### 2. Volta `sm_70` CUDA 인코더 라이브러리 및 GPU 셀프 테스트 빌드
 
+`libvtq_enc.so`는 `extern "C"` ABI로 `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_f32_ldlq`를 모두 제공합니다.
+
 ```bash
 # Make 사용 시:
 make all
@@ -133,16 +155,27 @@ cmake --build build --parallel
 ./build/vtq_enc_test 0
 ```
 
-### 3. `Q8_0` GGUF 마스터 모델을 `VTQ 1.0` GGUF v3로 멀티 GPU 변환
+### 3. `BF16` / `FP16` / `Q8_0` GGUF 마스터 모델을 `VTQ 1.0` GGUF v3로 멀티 GPU 변환
+
+첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 코어 샤드를 자동 탐색하며, 출력 샤드 단위로 스트리밍 변환해 호스트 RAM 점유율을 낮게 유지합니다.
 
 ```bash
 python3 tools/convert_qwen4_vtq.py \
-  --src /path/to/model-Q8_0-00001-of-00002.gguf \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
   --lib ./libvtq_enc.so \
   --out-dir /path/to/output-VTQ-5.1bpw \
   --tier 5.1bpw \
   --gpus 0,1,2,3
+
+# 공유 `.reader.lock` 임대를 유지한 채 서빙 엔진 실행 (`{}` 자리에 버전 고유 첫 번째 샤드 경로를
+# 치환하며, 다중 샤드 적재 및 서빙 중 `--keep-versions` 정리가 해당 버전을 삭제하지 않도록 보호):
+python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
+
+# 또는 현재 활성 버전의 첫 번째 샤드 경로만 조회 (Python 로더에서는 `with hold_serving_version(out_dir):` 사용):
+python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
 ```
+
+> **구형 평면(비버전) 체크포인트 전환 안내:** 루트 디렉터리에 `.gguf` 샤드가 직접 놓인 구형 비버전 출력 디렉터리는 기존 서빙 스크립트가 구버전 루트 샤드를 계속 여는 문제를 방지하기 위해 인플레이스 덮어쓰기를 거부합니다. 새 `--out-dir`에 버전형 체크포인트를 게시한 뒤 서빙 진입점을 `--exec-serving`(또는 `--resolve-serving-path`)으로 전환해 주세요.
 
 ---
 

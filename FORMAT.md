@@ -52,7 +52,7 @@ Because the 4-state trellis starts at `state = 0` at `step = 0` and evolves pure
 
 At each `step` $\in \{0..3\}$ with incoming trellis state `s` $\in \{0, 1, 2, 3\}$ (`s = 0` at `step = 0`):
 
-1. Extract 1 coset bit `c` $\in \{0, 1\}$, 7 coordinate indices $u_0, \dots, u_6$, and the upper $(B_{\text{lo}} - 1)$ bits $u_{7,\text{hi}}$ of coordinate 7 (applying bitwise inversion when coset reflection encoding is active in canonical blocks).
+1. Extract 1 coset bit `c` $\in \{0, 1\}$, 7 coordinate indices $u_0, \dots, u_6$, and the upper $(B_{\text{lo}} - 1)$ bits $u_{7,\text{hi}}$ of coordinate 7.
 2. Recover the LSB of $u_7$ from the Gosset $E_8$ even-parity invariant $\sum_{i=0}^7 u_i \equiv 0 \pmod 2$:
    $$u_{7,\text{lsb}} = (u_0 \oplus u_1 \oplus u_2 \oplus u_3 \oplus u_4 \oplus u_5 \oplus u_6) \& 1, \qquad u_7 = (u_{7,\text{hi}} \ll 1) \mid u_{7,\text{lsb}}$$
 3. Select codebook bank $\text{bank} = 2s + c \in \{0..7\}$:

@@ -4,15 +4,98 @@
 
 #include "vtq/vtq.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <random>
+#include <string>
 #include <vector>
 
-int main() {
+namespace {
+
+int verify_cross_lang_vectors(const char* bin_path) {
   using namespace vx::quant::vtq;
+  std::ifstream in(bin_path, std::ios::binary);
+  if (!in) {
+    std::fprintf(stderr, "FAIL: could not open vector file %s\n", bin_path);
+    return 1;
+  }
+  char magic[4] = {};
+  int32_t m = 0, k = 0;
+  in.read(magic, 4);
+  in.read(reinterpret_cast<char*>(&m), 4);
+  in.read(reinterpret_cast<char*>(&k), 4);
+  if (!in || std::memcmp(magic, "VTQV", 4) != 0 || m <= 0 || k <= 0 || (k % 128) != 0) {
+    std::fprintf(stderr, "FAIL: invalid VTQV header in %s\n", bin_path);
+    return 1;
+  }
+  const int64_t nb = k / 128;
+  const int64_t n_blocks = static_cast<int64_t>(m) * nb;
+
+  for (int ti = 0; ti < 6; ++ti) {
+    int32_t vt = 0, blob_len = 0;
+    in.read(reinterpret_cast<char*>(&vt), 4);
+    in.read(reinterpret_cast<char*>(&blob_len), 4);
+    const int bb = block_bytes(vt);
+    if (!in || !is_vtq(vt) || static_cast<int64_t>(blob_len) != n_blocks * bb) {
+      std::fprintf(stderr, "FAIL: malformed tier record vt=%d len=%d\n", vt, blob_len);
+      return 1;
+    }
+    std::vector<uint8_t> blob(static_cast<size_t>(blob_len));
+    std::vector<float> py_rec(static_cast<size_t>(m) * k);
+    in.read(reinterpret_cast<char*>(blob.data()), blob_len);
+    in.read(reinterpret_cast<char*>(py_rec.data()), static_cast<std::streamsize>(py_rec.size() * sizeof(float)));
+    if (!in) {
+      std::fprintf(stderr, "FAIL: unexpected EOF reading tier %d\n", vt);
+      return 1;
+    }
+
+    size_t bit_mismatches = 0;
+    for (int b = 0; b < n_blocks; ++b) {
+      float cpp_dec[128];
+      const uint8_t* bp = blob.data() + static_cast<size_t>(b) * bb;
+      switch (vt) {
+        case kVTQ_T2:   dequant_block_vtq_t2(bp, cpp_dec); break;
+        case kVTQ_T2P5: dequant_block_vtq_t2p5(bp, cpp_dec); break;
+        case kVTQ_T3:   dequant_block_vtq_t3(bp, cpp_dec); break;
+        case kVTQ_T3P5: dequant_block_vtq_t3p5(bp, cpp_dec); break;
+        case kVTQ_T4:   dequant_block_vtq_t4(bp, cpp_dec); break;
+        default:        dequant_block_vtq_t5(bp, cpp_dec); break;
+      }
+      for (int i = 0; i < 128; ++i) {
+        const float ref_v = py_rec[static_cast<size_t>(b) * 128 + i];
+        if (!std::isfinite(cpp_dec[i]) || !std::isfinite(ref_v)) {
+          std::fprintf(stderr, "FAIL: non-finite cross-lang value on vt=%d block=%d idx=%d\n", vt, b, i);
+          return 1;
+        }
+        uint32_t cpp_bits = 0, py_bits = 0;
+        std::memcpy(&cpp_bits, &cpp_dec[i], sizeof(uint32_t));
+        std::memcpy(&py_bits, &ref_v, sizeof(uint32_t));
+        if (cpp_bits != py_bits) {
+          ++bit_mismatches;
+        }
+      }
+    }
+    if (bit_mismatches != 0) {
+      std::fprintf(stderr, "FAIL: Python<->C++ canonical FP32 bit mismatch on vt=%d: count=%zu\n", vt, bit_mismatches);
+      return 1;
+    }
+    std::printf("  [PASS] Cross-lang Python<->C++ FP32 bit-exact parity id=%d (0 bit mismatches)\n", vt);
+  }
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  using namespace vx::quant::vtq;
+
+  if (argc == 3 && std::string(argv[1]) == "--check-vectors") {
+    return verify_cross_lang_vectors(argv[2]);
+  }
 
   // 1. Verify Volta mma.m8n8k4 Quadpair lane <-> (row_j, qp_q) bijection across all 32 warp lanes:
   bool seen[8][4] = {};

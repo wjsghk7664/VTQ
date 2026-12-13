@@ -56,5 +56,14 @@ if(VTQ_BUILD_TESTS)
       NAME vtq_python_codec_selftest
       COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/vtq_codec.py --self-test
     )
+    add_test(
+      NAME vtq_cross_lang_parity
+      COMMAND ${CMAKE_COMMAND}
+        -DPYTHON=${Python3_EXECUTABLE}
+        -DCODEC=${CMAKE_CURRENT_SOURCE_DIR}/python/vtq_codec.py
+        -DHOST_TEST=$<TARGET_FILE:vtq_host_test>
+        -DVEC=${CMAKE_CURRENT_BINARY_DIR}/vtq_test_vectors.bin
+        -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cross_lang_check.cmake
+    )
   endif()
 endif()

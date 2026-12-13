@@ -1,5 +1,6 @@
 # Build directories & binaries
 build/
+build-*/
 out/
 *.o
 *.obj
