@@ -2007,6 +2007,7 @@ def classify_moe_tensor(
     preserve_prefixes: tuple[str, ...],
     *,
     include_dense: bool = False,
+    allow_existing_vtq: bool = False,
 ) -> int:
     if _matches_preserve_prefix(name, preserve_prefixes):
         return src_type
@@ -2023,7 +2024,7 @@ def classify_moe_tensor(
     if is_gu or is_dn:
         target_vtq = tier_cfg["gu"] if is_gu else tier_cfg["dn"]
         if not dims or (dims[0] % 128 != 0):
-            if not is_dense_cand and src_type in VTQ_INFO and src_type != target_vtq:
+            if not is_dense_cand and src_type in VTQ_INFO and (allow_existing_vtq or src_type != target_vtq):
                 raise ValueError(
                     f"MoE tensor {name!r} has invalid VTQ shape {dims} for requested tier ({VTQ_INFO[target_vtq][0]})"
                 )
@@ -2031,7 +2032,7 @@ def classify_moe_tensor(
         if src_type in ENCODABLE_SRC_TYPES:
             return target_vtq
         if src_type in VTQ_INFO:
-            if src_type == target_vtq:
+            if allow_existing_vtq or src_type == target_vtq:
                 return src_type
             raise ValueError(
                 f"Unsupported re-quantization of tensor {name!r} from {VTQ_INFO[src_type][0]} to "
@@ -2131,6 +2132,125 @@ def bind_encoder_lib_v11(
         fn.restype = ctypes.c_int
         eval_fns[src_t] = fn
     return lib, enc_fns, imat_fns, eval_fns
+
+
+def _run_gpu_worker_pool(
+    worker_ids: list[int],
+    target_fn,
+    stop_event: threading.Event,
+) -> None:
+    """Run one worker thread per ID in `worker_ids` and guarantee every started thread exits before returning,
+    even if `KeyboardInterrupt` or another `BaseException` interrupts the main thread (protecting open mmaps)."""
+    started_workers: list[tuple[threading.Thread, threading.Event]] = []
+
+    def make_worker_entry(wid: int, done_ev: threading.Event):
+        def _entry():
+            try:
+                target_fn(wid)
+            finally:
+                done_ev.set()
+
+        return _entry
+
+    try:
+        for wid in worker_ids:
+            done_ev = threading.Event()
+            th = threading.Thread(target=make_worker_entry(wid, done_ev))
+            started_workers.append((th, done_ev))
+            try:
+                th.start()
+            except RuntimeError:
+                done_ev.set()
+                raise
+        for th, done_ev in started_workers:
+            while not done_ev.is_set():
+                done_ev.wait(0.05)
+            th.join()
+    finally:
+        stop_event.set()
+        deferred_exc: BaseException | None = None
+        for th, done_ev in started_workers:
+            while not done_ev.is_set():
+                try:
+                    done_ev.wait()
+                except BaseException as wait_exc:
+                    if deferred_exc is None:
+                        deferred_exc = wait_exc
+            try:
+                th.join()
+            except BaseException as join_exc:
+                if deferred_exc is None:
+                    deferred_exc = join_exc
+        if deferred_exc is not None:
+            raise deferred_exc
+
+
+def _python_stream_encode_or_eval(
+    vc_mod,
+    sh_obj: _OpenShard,
+    src_ref,
+    is_mmap_off: bool,
+    src_type: int,
+    vtype: int,
+    m_rows: int,
+    k_cols: int,
+    h_arr,
+    *,
+    encode_bytes: bool,
+    stop_event: threading.Event | None = None,
+    max_chunk_blocks: int = 2048,
+) -> tuple[bytearray | None, float, float]:
+    """Stream-unpack and encode/evaluate a tensor in bounded row chunks (`<= max_chunk_blocks`) so large
+    MoE tensors never materialize multi-GiB float32 weight or candidate temporary arrays in Python."""
+    nb_row = k_cols // 128
+    row_src_bytes = ggml_nbytes((k_cols,), src_type)
+    bb_out = VTQ_INFO[vtype][1]
+    rows_step = max(1, max_chunk_blocks // max(1, nb_row))
+    h_san = vc_mod._validate_imatrix_for_matrix(h_arr, m_rows, k_cols) if h_arr is not None else None
+    out_ba = bytearray(m_rows * nb_row * bb_out) if encode_bytes else None
+    total_err = 0.0
+    total_sig = 0.0
+
+    for r0 in range(0, m_rows, rows_step):
+        if stop_event is not None and stop_event.is_set():
+            return None, 0.0, 0.0
+        r1 = min(m_rows, r0 + rows_step)
+        cur_rows = r1 - r0
+        b_off0 = r0 * row_src_bytes
+        b_off1 = r1 * row_src_bytes
+        if is_mmap_off:
+            raw_sl = sh_obj.read_slice(int(src_ref) + b_off0, int(src_ref) + b_off1)
+        else:
+            raw_sl = memoryview(src_ref)[b_off0:b_off1]
+        w_chunk = _unpack_ggml_raw_to_f32(raw_sl, src_type, cur_rows, k_cols)
+        if h_san is not None:
+            h_chunk = vc_mod._slice_imatrix_for_row_range(h_san, m_rows, k_cols, r0, r1)
+            c_blob, _, c_err, c_sig = vc_mod.encode_canonical_vtq_imatrix_stats(
+                w_chunk,
+                vtype,
+                h_chunk,
+                top_m=vc_mod.DEFAULT_IMATRIX_TOP_M,
+                bcd_sweeps=vc_mod.DEFAULT_IMATRIX_BCD_SWEEPS,
+                damping=vc_mod.DEFAULT_IMATRIX_DAMPING,
+                max_chunk_blocks=max_chunk_blocks,
+                encode_bytes=encode_bytes,
+                return_reconstructed=False,
+            )
+        else:
+            c_blob, _, c_err, c_sig = vc_mod.encode_canonical_vtq_stats(
+                w_chunk,
+                vtype,
+                max_chunk_blocks=max(max_chunk_blocks, 8192),
+                encode_bytes=encode_bytes,
+                return_reconstructed=False,
+            )
+        if out_ba is not None and c_blob is not None:
+            dst_off = r0 * nb_row * bb_out
+            out_ba[dst_off : dst_off + len(c_blob)] = c_blob
+        total_err += c_err
+        total_sig += c_sig
+
+    return out_ba, total_err, total_sig
 
 
 def _unpack_ggml_raw_to_f32(raw_bytes: bytes | memoryview, src_type: int, m_rows: int, k_cols: int):
@@ -4720,20 +4840,50 @@ def main():
                 tier_cfg,
                 preserve_prefixes,
                 include_dense=bool(args.include_dense),
+                allow_existing_vtq=bool(use_knapsack),
             )
             out_nb = ggml_nbytes(t["dims"], out_t)
             rec = dict(t)
             rec["out_type"] = out_t
             rec["out_nbytes"] = out_nb
             planned.append(rec)
-            if out_t != t["type"]:
+
+        # In --knapsack mode, if one half of a paired MoE (ffn_gate_exps, ffn_up_exps) is already pre-quantized in VTQ
+        # while its sibling is unquantized, pin the sibling to that pre-quantized VTQ tier before pair validation:
+        fixed_moe_pair_tiers: dict[str, int] = {}
+        if use_knapsack:
+            all_moe_pairs: dict[str, dict[str, dict]] = {}
+            for rec in planned:
+                role = _canonical_tensor_role(str(rec["name"]))
+                if role.endswith(".ffn_gate_exps"):
+                    all_moe_pairs.setdefault(role[: -len(".ffn_gate_exps")], {})["gate"] = rec
+                elif role.endswith(".ffn_up_exps"):
+                    all_moe_pairs.setdefault(role[: -len(".ffn_up_exps")], {})["up"] = rec
+            for sl in all_moe_pairs.values():
+                if "gate" in sl and "up" in sl:
+                    gr, ur = sl["gate"], sl["up"]
+                    g_var = gr["out_type"] != gr["type"]
+                    u_var = ur["out_type"] != ur["type"]
+                    if g_var != u_var:
+                        fixed_rec = ur if g_var else gr
+                        var_rec = gr if g_var else ur
+                        if fixed_rec["out_type"] in VTQ_INFO:
+                            pinned_vt = int(fixed_rec["out_type"])
+                            fixed_moe_pair_tiers[str(var_rec["name"])] = pinned_vt
+                            var_rec["out_type"] = pinned_vt
+                            var_rec["out_nbytes"] = ggml_nbytes(var_rec["dims"], pinned_vt)
+
+        for rec in planned:
+            if rec["out_type"] != rec["type"]:
                 total_jobs += 1
-                required_src_types.add(t["type"])
-                src_types_seen.add(ENCODABLE_SRC_TYPES[t["type"]])
-            elif (_is_moe_gu_tensor(t["name"]) or _is_moe_dn_tensor(t["name"])) and not _matches_preserve_prefix(
-                t["name"], preserve_prefixes
+                required_src_types.add(rec["type"])
+                src_types_seen.add(ENCODABLE_SRC_TYPES[rec["type"]])
+            elif (_is_moe_gu_tensor(rec["name"]) or _is_moe_dn_tensor(rec["name"])) and not _matches_preserve_prefix(
+                rec["name"], preserve_prefixes
             ):
-                src_types_seen.add(GGML_TYPE_NAMES.get(t["type"], f"ggml_type={t['type']}"))
+                src_types_seen.add(GGML_TYPE_NAMES.get(rec["type"], f"ggml_type={rec['type']}"))
+
+        _validate_planned_moe_pairs(planned)
 
         vc_mod = _get_vtq_codec_module() if (use_imatrix or use_knapsack or use_python_backend) else None
         imatrix_matched_cnt = 0
@@ -4769,7 +4919,11 @@ def main():
 
         if use_knapsack:
             for rec in planned:
-                if rec["out_type"] != rec["type"] and "_imatrix" not in rec:
+                if (
+                    rec["out_type"] != rec["type"]
+                    and rec["name"] not in fixed_moe_pair_tiers
+                    and "_imatrix" not in rec
+                ):
                     need_eval_src_types.add(rec["type"])
 
         enc_fns: dict[int, object] = {}
@@ -4784,75 +4938,77 @@ def main():
                 need_eval_types=need_eval_src_types,
             )
 
-        _validate_planned_moe_pairs(planned)
-
-        # If one half of a paired MoE (ffn_gate_exps, ffn_up_exps) is already pre-quantized in VTQ while its sibling
-        # is unquantized, pin the sibling to that pre-quantized VTQ tier instead of letting knapsack split the pair:
-        fixed_moe_pair_tiers: dict[str, int] = {}
-        if use_knapsack:
-            all_moe_pairs: dict[str, dict[str, dict]] = {}
-            for rec in planned:
-                role = _canonical_tensor_role(str(rec["name"]))
-                if role.endswith(".ffn_gate_exps"):
-                    all_moe_pairs.setdefault(role[: -len(".ffn_gate_exps")], {})["gate"] = rec
-                elif role.endswith(".ffn_up_exps"):
-                    all_moe_pairs.setdefault(role[: -len(".ffn_up_exps")], {})["up"] = rec
-            for sl in all_moe_pairs.values():
-                if "gate" in sl and "up" in sl:
-                    gr, ur = sl["gate"], sl["up"]
-                    g_var = (gr["out_type"] != gr["type"])
-                    u_var = (ur["out_type"] != ur["type"])
-                    if g_var != u_var:
-                        fixed_rec = ur if g_var else gr
-                        var_rec = gr if g_var else ur
-                        if fixed_rec["out_type"] in VTQ_INFO:
-                            fixed_moe_pair_tiers[str(var_rec["name"])] = int(fixed_rec["out_type"])
-
         knapsack_summary: dict[str, object] | None = None
         if use_knapsack:
             assert vc_mod is not None
-            for rec in planned:
-                if rec["name"] in fixed_moe_pair_tiers:
-                    pinned_vt = fixed_moe_pair_tiers[rec["name"]]
-                    rec["out_type"] = pinned_vt
-                    rec["out_nbytes"] = ggml_nbytes(rec["dims"], pinned_vt)
             quant_recs = [r for r in planned if r["out_type"] != r["type"] and r["name"] not in fixed_moe_pair_tiers]
+            var_rec_names = {qr["name"] for qr in quant_recs}
+            all_vtq_recs = [
+                r
+                for r in planned
+                if r["out_type"] in VTQ_INFO and not _matches_preserve_prefix(r["name"], preserve_prefixes)
+            ]
+            fixed_vtq_recs = [r for r in all_vtq_recs if r["name"] not in var_rec_names]
+            pinned_quant_bytes = sum(r["out_nbytes"] for r in fixed_vtq_recs)
+            quant_total_elems = sum(math.prod(r["dims"]) for r in all_vtq_recs)
+
             if not quant_recs:
-                all_q_now = [r for r in planned if r["out_type"] != r["type"]]
                 if args.target_bpw is not None:
-                    if not all_q_now:
-                        raise ValueError("--target-bpw specified, but source GGUF contains 0 quantizable tensors")
+                    if not all_vtq_recs:
+                        raise ValueError("--target-bpw specified, but source GGUF contains 0 quantizable or VTQ tensors")
                     if args.bpw_basis == "quant":
-                        q_b = sum(r["out_nbytes"] for r in all_q_now)
-                        q_el = sum(math.prod(r["dims"]) for r in all_q_now)
-                        lim_b = int(math.floor((float(args.target_bpw) * float(q_el)) / 8.0 + 1e-9))
+                        lim_b = int(math.floor((float(args.target_bpw) * float(quant_total_elems)) / 8.0 + 1e-9))
+                        if pinned_quant_bytes > lim_b:
+                            raise ValueError(
+                                f"--target-bpw {args.target_bpw:.4f} is infeasible under fixed/pinned VTQ pairs "
+                                f"({(pinned_quant_bytes * 8.0) / max(1, quant_total_elems):.4f} bpw)"
+                            )
                     else:
                         t_np = [r for r in planned if not _matches_preserve_prefix(r["name"], preserve_prefixes)]
-                        q_b = sum(r["out_nbytes"] for r in t_np)
-                        q_el = sum(math.prod(r["dims"]) for r in t_np)
-                        lim_b = int(math.floor((float(args.target_bpw) * float(q_el)) / 8.0 + 1e-9))
-                    if q_b > lim_b:
-                        raise ValueError(
-                            f"--target-bpw {args.target_bpw:.4f} is infeasible under pinned pre-quantized pairs "
-                            f"({(q_b * 8.0) / max(1, q_el):.4f} bpw)"
-                        )
+                        t_b = sum(r["out_nbytes"] for r in t_np)
+                        t_el = sum(math.prod(r["dims"]) for r in t_np)
+                        lim_b_trunk = int(math.floor((float(args.target_bpw) * float(t_el)) / 8.0 + 1e-9))
+                        if t_b > lim_b_trunk:
+                            raise ValueError(
+                                f"--target-bpw {args.target_bpw:.4f} (--bpw-basis trunk) is infeasible under "
+                                f"fixed/pinned VTQ pairs ({(t_b * 8.0) / max(1, t_el):.4f} trunk bpw)"
+                            )
+                        lim_b = pinned_quant_bytes + (lim_b_trunk - t_b)
+                else:
+                    lim_b = pinned_quant_bytes
+                if all_vtq_recs:
+                    tier_hist_fixed: dict[str, int] = {}
+                    for fr in fixed_vtq_recs:
+                        lbl = VTQ_INFO[fr["out_type"]][0]
+                        tier_hist_fixed[lbl] = int(tier_hist_fixed.get(lbl, 0)) + 1
+                    eff_fixed_bpw = (pinned_quant_bytes * 8.0) / max(1, quant_total_elems)
+                    knapsack_summary = {
+                        "enabled": True,
+                        "solver": "pinned_only",
+                        "bpw_basis": args.bpw_basis,
+                        "target_bpw": round(float(args.target_bpw), 4) if args.target_bpw is not None else None,
+                        "quantized_effective_bpw": round(eff_fixed_bpw, 4),
+                        "budget_bytes": int(lim_b),
+                        "allocated_bytes": int(pinned_quant_bytes),
+                        "tier_histogram": tier_hist_fixed,
+                        "profile_sec": 0.0,
+                    }
             else:
                 t_ks0 = time.time()
                 cand_tiers = tuple(sorted(VTQ_INFO.keys()))
                 per_rec_bytes: dict[str, dict[int, int]] = {}
                 per_rec_dist: dict[str, dict[int, float]] = {}
 
-                # Profile 6-tier distortion across GPU worker threads (or CPU reference backend):
+                # Profile 6-tier distortion across GPU worker threads (or CPU reference backend) with mmap-safe cleanup:
                 prof_mu = threading.Lock()
+                prof_stop = threading.Event()
                 prof_q: queue.Queue = queue.Queue()
                 for qr in quant_recs:
                     prof_q.put(qr)
                 prof_errs: list[str] = []
 
                 def profile_worker(gid: int):
-                    import numpy as np
-
-                    while not prof_errs:
+                    while not prof_stop.is_set():
                         try:
                             qr = prof_q.get_nowait()
                         except queue.Empty:
@@ -4879,66 +5035,75 @@ def main():
                                 t_bytes_map[vt] = ggml_nbytes(qr["dims"], vt)
 
                             if use_python_backend:
-                                if is_mmap_off:
-                                    raw_sl = sh_obj.read_slice(int(src_ref), int(src_ref) + qr["nbytes"])
-                                else:
-                                    raw_sl = src_ref
-                                w_f32 = _unpack_ggml_raw_to_f32(raw_sl, qr["type"], samp_rows, k_cols)
-                                w_f64 = w_f32.astype(np.float64)
-                                h_exp64 = (
-                                    vc_mod._expand_imatrix_to_rows(h_sub, samp_rows, k_cols).astype(np.float64)
-                                    if h_sub is not None
-                                    else None
-                                )
                                 for vt in cand_tiers:
-                                    if h_sub is not None:
-                                        _, rec_w = vc_mod.encode_canonical_vtq_imatrix(
-                                            w_f32, vt, h_sub, top_m=16, bcd_sweeps=2
-                                        )
-                                        dist_v = float(np.sum(((w_f64 - rec_w.astype(np.float64)) ** 2) * h_exp64))
-                                    else:
-                                        _, rec_w = vc_mod.encode_canonical_vtq(w_f32, vt)
-                                        dist_v = float(np.sum((w_f64 - rec_w.astype(np.float64)) ** 2))
+                                    if prof_stop.is_set():
+                                        return
+                                    _, dist_v, _ = _python_stream_encode_or_eval(
+                                        vc_mod,
+                                        sh_obj,
+                                        src_ref,
+                                        is_mmap_off,
+                                        qr["type"],
+                                        vt,
+                                        samp_rows,
+                                        k_cols,
+                                        h_sub,
+                                        encode_bytes=False,
+                                        stop_event=prof_stop,
+                                    )
+                                    if prof_stop.is_set():
+                                        return
                                     t_dist_map[vt] = dist_v * scale_fac
                             else:
                                 if is_mmap_off:
-                                    c_src_ptr = ctypes.c_void_p(sh_obj.base_addr + int(src_ref))
+                                    off_p = int(src_ref)
+                                    end_p = off_p + qr["nbytes"]
+                                    map_len = len(sh_obj.mm_obj) if sh_obj.mm_obj is not None else sh_obj.file_size
+                                    if off_p < 0 or end_p > map_len or sh_obj.base_addr == 0:
+                                        raise RuntimeError(
+                                            f"Source mapping out of bounds for {qr['name']}: [{off_p}, {end_p}) > {map_len}"
+                                        )
+                                    c_src_ptr = ctypes.c_void_p(sh_obj.base_addr + off_p)
                                     keep_alive = None
                                 else:
                                     keep_alive = (ctypes.c_uint8 * len(src_ref)).from_buffer(src_ref)
                                     c_src_ptr = ctypes.c_void_p(ctypes.addressof(keep_alive))
-                                for vt in cand_tiers:
-                                    err_c = ctypes.c_double(0.0)
-                                    sig_c = ctypes.c_double(0.0)
-                                    if h_sub is not None:
-                                        rc = imat_fns[qr["type"]](
-                                            gid,
-                                            vt,
-                                            c_src_ptr,
-                                            samp_blocks,
-                                            k_cols,
-                                            sub_rpg,
-                                            sub_ngrps,
-                                            h_sub.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-                                            None,
-                                            ctypes.byref(err_c),
-                                            ctypes.byref(sig_c),
-                                        )
-                                    else:
-                                        rc = eval_fns[qr["type"]](
-                                            gid,
-                                            vt,
-                                            c_src_ptr,
-                                            samp_blocks,
-                                            ctypes.byref(err_c),
-                                            ctypes.byref(sig_c),
-                                        )
-                                    if rc != 0:
-                                        raise RuntimeError(
-                                            f"Knapsack distortion eval failed on {qr['name']} tier={vt} gpu={gid} rc={rc}"
-                                        )
-                                    t_dist_map[vt] = float(err_c.value) * scale_fac
-                                del keep_alive
+                                try:
+                                    for vt in cand_tiers:
+                                        if prof_stop.is_set():
+                                            return
+                                        err_c = ctypes.c_double(0.0)
+                                        sig_c = ctypes.c_double(0.0)
+                                        if h_sub is not None:
+                                            rc = imat_fns[qr["type"]](
+                                                gid,
+                                                vt,
+                                                c_src_ptr,
+                                                samp_blocks,
+                                                k_cols,
+                                                sub_rpg,
+                                                sub_ngrps,
+                                                h_sub.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                                None,
+                                                ctypes.byref(err_c),
+                                                ctypes.byref(sig_c),
+                                            )
+                                        else:
+                                            rc = eval_fns[qr["type"]](
+                                                gid,
+                                                vt,
+                                                c_src_ptr,
+                                                samp_blocks,
+                                                ctypes.byref(err_c),
+                                                ctypes.byref(sig_c),
+                                            )
+                                        if rc != 0:
+                                            raise RuntimeError(
+                                                f"Knapsack distortion eval failed on {qr['name']} tier={vt} gpu={gid} rc={rc}"
+                                            )
+                                        t_dist_map[vt] = float(err_c.value) * scale_fac
+                                finally:
+                                    del keep_alive
 
                             with prof_mu:
                                 per_rec_bytes[qr["name"]] = t_bytes_map
@@ -4946,15 +5111,12 @@ def main():
                         except Exception as ex:
                             with prof_mu:
                                 prof_errs.append(str(ex))
+                            prof_stop.set()
                             return
                         finally:
                             prof_q.task_done()
 
-                prof_threads = [threading.Thread(target=profile_worker, args=(g,)) for g in gpu_ids]
-                for pt in prof_threads:
-                    pt.start()
-                for pt in prof_threads:
-                    pt.join()
+                _run_gpu_worker_pool(gpu_ids, profile_worker, prof_stop)
                 if prof_errs:
                     raise RuntimeError("Knapsack profiling failed: " + "; ".join(prof_errs))
 
@@ -4999,14 +5161,8 @@ def main():
                         )
                     )
 
-                all_quant_recs = [r for r in planned if r["out_type"] != r["type"]]
-                pinned_quant_bytes = sum(
-                    r["out_nbytes"] for r in all_quant_recs if r["name"] in fixed_moe_pair_tiers
-                )
                 static_quant_bytes = sum(qr["out_nbytes"] for qr in quant_recs)
                 static_distortion = sum(per_rec_dist[qr["name"]][qr["out_type"]] for qr in quant_recs)
-                quant_total_elems = sum(math.prod(r["dims"]) for r in all_quant_recs)
-                var_rec_names = {qr["name"] for qr in quant_recs}
 
                 if args.target_bpw is None:
                     budget_bytes = static_quant_bytes
@@ -5054,8 +5210,8 @@ def main():
                     else 0.0
                 )
                 tier_hist = dict(ks_res["tier_histogram"])  # type: ignore[arg-type]
-                for pinned_vt in fixed_moe_pair_tiers.values():
-                    lbl = VTQ_INFO[pinned_vt][0]
+                for fr in fixed_vtq_recs:
+                    lbl = VTQ_INFO[fr["out_type"]][0]
                     tier_hist[lbl] = int(tier_hist.get(lbl, 0)) + 1
                 actual_all_quant_bytes = int(ks_res["total_bytes"]) + pinned_quant_bytes
                 actual_all_quant_bpw = (actual_all_quant_bytes * 8.0) / max(1, quant_total_elems)
@@ -5205,19 +5361,31 @@ def main():
 
                             if use_python_backend:
                                 assert vc_mod is not None
-                                raw_sl = sh_obj.read_slice(off0, end0)
-                                w_f32 = _unpack_ggml_raw_to_f32(raw_sl, jb["type"], m_rows, k_cols)
-                                if h_arr is not None:
-                                    blob_b, rec_w = vc_mod.encode_canonical_vtq_imatrix(w_f32, jb["out_type"], h_arr)
-                                    db = vc_mod.weighted_sqnr_db(w_f32, rec_w, h_arr)
-                                else:
-                                    blob_b, rec_w = vc_mod.encode_canonical_vtq(w_f32, jb["out_type"])
-                                    db = vc_mod.sqnr_db(w_f32, rec_w)
-                                if len(blob_b) != jb["out_nbytes"]:
+                                out_ba_opt, enc_err, enc_sig = _python_stream_encode_or_eval(
+                                    vc_mod,
+                                    sh_obj,
+                                    off0,
+                                    True,
+                                    jb["type"],
+                                    jb["out_type"],
+                                    m_rows,
+                                    k_cols,
+                                    h_arr,
+                                    encode_bytes=True,
+                                    stop_event=stop_event,
+                                )
+                                if out_ba_opt is None:
+                                    return
+                                if len(out_ba_opt) != jb["out_nbytes"]:
                                     raise RuntimeError(
-                                        f"Python VTQ size mismatch on {jb['name']}: {len(blob_b)} != {jb['out_nbytes']}"
+                                        f"Python VTQ size mismatch on {jb['name']}: {len(out_ba_opt)} != {jb['out_nbytes']}"
                                     )
-                                out_ba = bytearray(blob_b)
+                                out_ba = out_ba_opt
+                                db = (
+                                    10.0 * math.log10(enc_sig / enc_err)
+                                    if (enc_err > 1e-30 and enc_sig > 1e-30)
+                                    else 99.0
+                                )
                             elif h_arr is not None:
                                 h_c = np.ascontiguousarray(h_arr, dtype=np.float32)
                                 n_grps = 1 if h_c.ndim == 1 else int(h_c.shape[0])
@@ -5290,47 +5458,7 @@ def main():
                             q_jobs.task_done()
 
                 t_e0 = time.time()
-                started_workers: list[tuple[threading.Thread, threading.Event]] = []
-
-                def make_worker_entry(gid: int, done_ev: threading.Event):
-                    def _entry():
-                        try:
-                            worker(gid)
-                        finally:
-                            done_ev.set()
-                    return _entry
-
-                try:
-                    for g in gpu_ids:
-                        done_ev = threading.Event()
-                        th = threading.Thread(target=make_worker_entry(g, done_ev))
-                        started_workers.append((th, done_ev))
-                        try:
-                            th.start()
-                        except RuntimeError:
-                            done_ev.set()
-                            raise
-                    for th, done_ev in started_workers:
-                        while not done_ev.is_set():
-                            done_ev.wait()
-                        th.join()
-                finally:
-                    stop_event.set()
-                    deferred_exc: BaseException | None = None
-                    for th, done_ev in started_workers:
-                        while not done_ev.is_set():
-                            try:
-                                done_ev.wait()
-                            except BaseException as wait_exc:
-                                if deferred_exc is None:
-                                    deferred_exc = wait_exc
-                        try:
-                            th.join()
-                        except BaseException as join_exc:
-                            if deferred_exc is None:
-                                deferred_exc = join_exc
-                    if deferred_exc is not None:
-                        raise deferred_exc
+                _run_gpu_worker_pool(gpu_ids, worker, stop_event)
                 if errors:
                     raise RuntimeError("Encoding failed: " + "; ".join(errors))
                 dt_enc_total += (time.time() - t_e0)

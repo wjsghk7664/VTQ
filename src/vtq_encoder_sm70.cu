@@ -1068,27 +1068,19 @@ k_encode_vtq128_imatrix(
   }
 
   // Precompute Kronecker-Hadamard eigenvalues hm8[b][0..7] and inv_hm16[b][0..15] for b in {0, 1}:
-  if (lane < 16) {
-    const int b64 = lane >> 3;
+  {
+    const int b64 = (lane >> 3) & 1;
     const int j8 = lane & 7;
     float sum8 = 0.0f;
 #pragma unroll
     for (int c = 0; c < 8; ++c) sum8 += s.h_blk[b64 * 64 + c * 8 + j8];
-    const float mean_b = (b64 == 0)
-        ? ((s.h_blk[0] >= 0.0f) ? 0.0f : 0.0f)
-        : 0.0f;
-    (void)mean_b;
-    s.hm8[b64][j8] = sum8 * 0.125f;
-  }
-  __syncwarp();
-  if (lane < 16) {
-    const int b64 = lane >> 3;
-    const int j8 = lane & 7;
-    float m_b = 0.0f;
-#pragma unroll
-    for (int k = 0; k < 8; ++k) m_b += s.hm8[b64][k];
+    const float hm8_v = sum8 * 0.125f;
+    float m_b = hm8_v;
+    for (int m = 4; m >= 1; m >>= 1) m_b += __shfl_xor_sync(0xFFFFFFFFu, m_b, m);
     m_b *= 0.125f;
-    s.hm8[b64][j8] += damping * m_b;
+    if (lane < 16) {
+      s.hm8[b64][j8] = hm8_v + damping * m_b;
+    }
   }
   {
     const int b64 = lane >> 4;
@@ -2045,7 +2037,13 @@ int encode_common_blocks_imatrix(
   const int nb_row = k_cols / 128;
   if ((n_blocks % nb_row) != 0) return -1;
   const int64_t total_rows = n_blocks / nb_row;
-  if (n_groups > 1 && total_rows != static_cast<int64_t>(n_groups) * rows_per_group) return -1;
+  if (n_groups == 1) {
+    if (rows_per_group != total_rows) return -1;
+  } else {
+    if ((total_rows % n_groups) != 0 || (total_rows / n_groups) != rows_per_group) return -1;
+  }
+  const size_t max_bytes_stride = std::max<size_t>(in_block_bytes, static_cast<size_t>(bb));
+  if (static_cast<uint64_t>(n_blocks) > (static_cast<uint64_t>(SIZE_MAX) / max_bytes_stride)) return -1;
 
   std::vector<float> h_norm;
   double global_h_scale = 1.0;

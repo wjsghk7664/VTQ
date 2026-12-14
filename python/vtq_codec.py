@@ -566,69 +566,121 @@ def unpack_qp_to_canonical(qp_blob: bytes, m_rows: int, k_cols: int, vtype: int)
     return bytes(out)
 
 
+def encode_canonical_vtq_stats(
+    w_mat: np.ndarray,
+    vtype: int,
+    *,
+    max_chunk_blocks: int = 8192,
+    encode_bytes: bool = True,
+    return_reconstructed: bool = False,
+) -> tuple[bytes | None, np.ndarray | None, float, float]:
+    """Chunked, bounded-RAM Layer-1 Canonical GGUF encoder returning `(blob, rec_mat, err_sum_f64, sig_sum_f64)`."""
+    if w_mat.ndim != 2:
+        raise ValueError(f"Expected 2D matrix [M, K], got shape {w_mat.shape}")
+    m_rows, k_cols = w_mat.shape
+    assert m_rows >= 1 and k_cols % 128 == 0, f"K={k_cols} must be divisible by 128"
+    if max_chunk_blocks < 1:
+        raise ValueError(f"max_chunk_blocks must be >= 1, got {max_chunk_blocks}")
+
+    b_hi, b_lo = tier_bits(vtype)
+    vmax = float(TIER_VMAX[vtype])
+    bb = BLOCK_BYTES[vtype]
+    nb = k_cols // 128
+    n_blocks = m_rows * nb
+
+    out_buf = bytearray(n_blocks * bb) if encode_bytes else None
+    rec_full = np.empty((m_rows, k_cols), dtype=np.float32) if return_reconstructed else None
+    total_err = 0.0
+    total_sig = 0.0
+
+    rows_step = max(1, max_chunk_blocks // nb)
+    for r0 in range(0, m_rows, rows_step):
+        r1 = min(m_rows, r0 + rows_step)
+        w_rows = np.asarray(w_mat[r0:r1], dtype=np.float32)
+        if not np.all(np.isfinite(w_rows)):
+            raise ValueError("encode_canonical_vtq requires finite input weights")
+        row_blocks_total = (r1 - r0) * nb
+        w_row_blks = w_rows.reshape(row_blocks_total, 128)
+        rec_row_blks = np.empty((row_blocks_total, 128), dtype=np.float32)
+
+        for b0 in range(0, row_blocks_total, max_chunk_blocks):
+            b1 = min(row_blocks_total, b0 + max_chunk_blocks)
+            cur_nb = b1 - b0
+            w_sub = w_row_blks[b0:b1]
+            blks_rot = rot64_fwd(w_sub.reshape(-1, 64)).reshape(cur_nb, 128)
+            slices_x = blks_rot[:, PERM_128].reshape(cur_nb, 4, 4, 8)
+            x_flat = slices_x.reshape(cur_nb, 128)
+
+            rms = np.sqrt(np.mean(blks_rot ** 2, axis=1))
+            amax = np.max(np.abs(blks_rot), axis=1)
+            cand_list = [
+                f32_to_f16_subnormal_safe(rms * (alpha / 16.0)).astype(np.float32)
+                for alpha in (0.82, 0.90, 0.96, 1.04, 1.16)
+            ]
+            cand_list.append(f32_to_f16_subnormal_safe(amax / vmax).astype(np.float32))
+
+            best_err = np.full(cur_nb, np.inf, dtype=np.float32)
+            best_d = np.zeros(cur_nb, dtype=np.float16)
+            best_c = np.zeros((cur_nb, 4, 4), dtype=np.uint8)
+            best_u = np.zeros((cur_nb, 4, 4, 8), dtype=np.uint8)
+            best_y = np.zeros((cur_nb, 4, 4, 8), dtype=np.float32)
+
+            for d_init in cand_list:
+                d_cur = d_init.copy()
+                for _ in range(2):
+                    inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
+                    scaled = (slices_x * inv_d[:, None, None, None]).reshape(-1, 4, 8)
+                    c_out, u_out, y_out = _viterbi4_lanes(scaled, b_hi, b_lo)
+                    y_blk = y_out.reshape(cur_nb, 128)
+                    num = np.sum(x_flat * y_blk, axis=1)
+                    den = np.sum(y_blk * y_blk, axis=1)
+                    d_refit_f16 = f32_to_f16_subnormal_safe(np.where(den > 0.0, num / den, 0.0))
+                    d_refit = d_refit_f16.astype(np.float32)
+
+                    err = np.sum((x_flat - y_blk * d_refit[:, None]) ** 2, axis=1)
+                    imp = err < best_err
+                    if np.any(imp):
+                        best_err[imp] = err[imp]
+                        best_d[imp] = d_refit_f16[imp]
+                        best_c[imp] = c_out.reshape(cur_nb, 4, 4)[imp]
+                        best_u[imp] = u_out.reshape(cur_nb, 4, 4, 8)[imp]
+                        best_y[imp] = y_out.reshape(cur_nb, 4, 4, 8)[imp]
+                    d_cur = d_refit
+
+            zero_mask = amax == 0.0
+            if np.any(zero_mask):
+                best_d[zero_mask] = np.float16(0.0)
+
+            if out_buf is not None:
+                g_blk0 = r0 * nb + b0
+                for bi in range(cur_nb):
+                    off_b = (g_blk0 + bi) * bb
+                    out_buf[off_b : off_b + bb] = _pack_canonical_block(vtype, best_d[bi], best_c[bi], best_u[bi])
+
+            rec_perm = best_y.reshape(cur_nb, 128) * best_d.astype(np.float32)[:, None]
+            rec_rot = rec_perm[:, INV_PERM_128]
+            rec_sub = rot64_inv(rec_rot.reshape(-1, 64)).reshape(cur_nb, 128)
+            rec_row_blks[b0:b1] = rec_sub
+
+            w64 = w_sub.astype(np.float64)
+            r64 = rec_sub.astype(np.float64)
+            total_sig += float(np.sum(w64 * w64))
+            total_err += float(np.sum((w64 - r64) ** 2))
+
+        if rec_full is not None:
+            rec_full[r0:r1] = rec_row_blks.reshape(r1 - r0, k_cols)
+
+    return (bytes(out_buf) if out_buf is not None else None), rec_full, total_err, total_sig
+
+
 def encode_canonical_vtq(w_mat: np.ndarray, vtype: int) -> tuple[bytes, np.ndarray]:
     """Encode an [M, K] float32 matrix (any M >= 1, K % 128 == 0) into Layer-1 Canonical GGUF blocks
     using multi-scale candidate grid + 2-pass monotonic least-squares FP16 scale selection."""
-    m_rows, k_cols = w_mat.shape
-    assert m_rows >= 1 and k_cols % 128 == 0, f"K={k_cols} must be divisible by 128"
-    if not np.all(np.isfinite(w_mat)):
-        raise ValueError("encode_canonical_vtq requires finite input weights")
-    b_hi, b_lo = tier_bits(vtype)
-    vmax = float(TIER_VMAX[vtype])
-
-    n_blocks = m_rows * (k_cols // 128)
-    blks_rot = rot64_fwd(w_mat.reshape(-1, 64)).reshape(n_blocks, 128)
-    # Reorder each 128-elem block into [4 slices q, 4 steps st, 8 elems]:
-    slices_x = blks_rot[:, PERM_128].reshape(n_blocks, 4, 4, 8)
-
-    rms = np.sqrt(np.mean(blks_rot ** 2, axis=1))
-    amax = np.max(np.abs(blks_rot), axis=1)
-
-    # 6-point candidate initial scale grid (5 RMS multipliers + 1 outlier-unclipped anchor):
-    cand_list = [f32_to_f16_subnormal_safe(rms * (alpha / 16.0)).astype(np.float32)
-                 for alpha in (0.82, 0.90, 0.96, 1.04, 1.16)]
-    cand_list.append(f32_to_f16_subnormal_safe(amax / vmax).astype(np.float32))
-
-    best_err = np.full(n_blocks, np.inf, dtype=np.float32)
-    best_d = np.zeros(n_blocks, dtype=np.float16)
-    best_c = np.zeros((n_blocks, 4, 4), dtype=np.uint8)
-    best_u = np.zeros((n_blocks, 4, 4, 8), dtype=np.uint8)
-    best_y = np.zeros((n_blocks, 4, 4, 8), dtype=np.float32)
-
-    x_flat = slices_x.reshape(n_blocks, 128)
-
-    for d_init in cand_list:
-        d_cur = d_init.copy()
-        for _ in range(2):
-            inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
-            scaled = (slices_x * inv_d[:, None, None, None]).reshape(-1, 4, 8)
-            c_out, u_out, y_out = _viterbi4_lanes(scaled, b_hi, b_lo)
-            y_blk = y_out.reshape(n_blocks, 128)
-            num = np.sum(x_flat * y_blk, axis=1)
-            den = np.sum(y_blk * y_blk, axis=1)
-            d_refit_f16 = f32_to_f16_subnormal_safe(np.where(den > 0.0, num / den, 0.0))
-            d_refit = d_refit_f16.astype(np.float32)
-
-            err = np.sum((x_flat - y_blk * d_refit[:, None]) ** 2, axis=1)
-            imp = err < best_err
-            if np.any(imp):
-                best_err[imp] = err[imp]
-                best_d[imp] = d_refit_f16[imp]
-                best_c[imp] = c_out.reshape(n_blocks, 4, 4)[imp]
-                best_u[imp] = u_out.reshape(n_blocks, 4, 4, 8)[imp]
-                best_y[imp] = y_out.reshape(n_blocks, 4, 4, 8)[imp]
-            d_cur = d_refit
-
-    # Zero-input block exact handling:
-    zero_mask = (amax == 0.0)
-    if np.any(zero_mask):
-        best_d[zero_mask] = np.float16(0.0)
-
-    chunks = [_pack_canonical_block(vtype, best_d[b], best_c[b], best_u[b]) for b in range(n_blocks)]
-    rec_perm = best_y.reshape(n_blocks, 128) * best_d.astype(np.float32)[:, None]
-    rec_rot = rec_perm[:, INV_PERM_128]
-    rec_mat = rot64_inv(rec_rot.reshape(-1, 64)).reshape(m_rows, k_cols)
-    return b"".join(chunks), rec_mat
+    blob, rec_mat, _, _ = encode_canonical_vtq_stats(
+        w_mat, vtype, encode_bytes=True, return_reconstructed=True
+    )
+    assert blob is not None and rec_mat is not None
+    return blob, rec_mat
 
 
 def decode_canonical_vtq(blob: bytes, m_rows: int, k_cols: int, vtype: int) -> np.ndarray:
@@ -1037,25 +1089,43 @@ def sanitize_imatrix_vector(h_arr: np.ndarray, rel_floor: float = IMATRIX_REL_FL
     return out2d.astype(np.float32)
 
 
-def _expand_imatrix_to_rows(imatrix: np.ndarray, m_rows: int, k_cols: int) -> np.ndarray:
-    """Broadcast a `(K,)`, `(E, K)`, or `(M, K)` sanitized importance array to `(m_rows, k_cols)`."""
+def _validate_imatrix_for_matrix(imatrix: np.ndarray, m_rows: int, k_cols: int) -> np.ndarray:
+    """Validate and sanitize `imatrix` against a 2D `(m_rows, k_cols)` matrix without materializing `(m_rows, k_cols)`."""
     h = sanitize_imatrix_vector(imatrix)
     if h.ndim == 1:
         if h.shape[0] != k_cols:
             raise ValueError(f"imatrix length {h.shape[0]} != k_cols {k_cols}")
-        return np.broadcast_to(h[None, :], (m_rows, k_cols))
+        return h
     n_grp, width = h.shape
     if width != k_cols or n_grp <= 0 or (m_rows % n_grp) != 0:
         raise ValueError(
             f"imatrix shape {h.shape} incompatible with matrix shape ({m_rows}, {k_cols}); "
             f"require width == {k_cols} and m_rows % n_groups == 0"
         )
+    return h
+
+
+def _slice_imatrix_for_row_range(
+    h_san: np.ndarray, m_rows: int, k_cols: int, r0: int, r1: int
+) -> np.ndarray:
+    """Return a `(r1 - r0, k_cols)` view or small slice of sanitized `h_san` for rows `[r0, r1)`."""
+    cur_rows = r1 - r0
+    if h_san.ndim == 1:
+        return np.broadcast_to(h_san[None, :], (cur_rows, k_cols))
+    n_grp = h_san.shape[0]
     if n_grp == 1:
-        return np.broadcast_to(h, (m_rows, k_cols))
+        return np.broadcast_to(h_san, (cur_rows, k_cols))
     if n_grp == m_rows:
-        return h
+        return h_san[r0:r1]
     rows_per_grp = m_rows // n_grp
-    return np.repeat(h, rows_per_grp, axis=0)
+    grp_idx = np.arange(r0, r1, dtype=np.int64) // rows_per_grp
+    return h_san[grp_idx]
+
+
+def _expand_imatrix_to_rows(imatrix: np.ndarray, m_rows: int, k_cols: int) -> np.ndarray:
+    """Broadcast a `(K,)`, `(E, K)`, or `(M, K)` sanitized importance array to `(m_rows, k_cols)`."""
+    h = _validate_imatrix_for_matrix(imatrix, m_rows, k_cols)
+    return _slice_imatrix_for_row_range(h, m_rows, k_cols, 0, m_rows)
 
 
 def weighted_mse(ref: np.ndarray, rec: np.ndarray, imatrix: np.ndarray | None = None) -> float:
@@ -1453,6 +1523,26 @@ def _normalize_imatrix_role(name: str) -> str:
     return role
 
 
+_SHARED_INPUT_ROLE_GROUPS: tuple[tuple[str, ...], ...] = (
+    (".ffn_gate_exps", ".ffn_up_exps", ".ffn_gate_up_exps"),
+    (".ffn_gate", ".ffn_up"),
+    (".attn_q", ".attn_k", ".attn_v"),
+)
+
+
+def _sibling_imatrix_roles(role: str) -> list[str]:
+    out: list[str] = []
+    for sfx_group in _SHARED_INPUT_ROLE_GROUPS:
+        for sfx in sfx_group:
+            if role.endswith(sfx):
+                stem = role[: -len(sfx)]
+                for sib in sfx_group:
+                    if sib != sfx:
+                        out.append(f"{stem}{sib}")
+                return out
+    return out
+
+
 def resolve_tensor_imatrix(
     imatrix_map: dict[str, np.ndarray],
     tensor_name: str,
@@ -1460,48 +1550,66 @@ def resolve_tensor_imatrix(
 ) -> np.ndarray | None:
     """Match `tensor_name` (with GGUF `dims = (ne0, ...)`, `K = dims[0]`) against `imatrix_map`.
 
-    Returns a sanitized `(K,)` or `(n_experts, K)` `float32` array, or `None` if not present.
-    Raises `ValueError` if a matched entry has incompatible dimensions.
+    Resolution order:
+      1. Exact or HF->GGUF normalized self role match,
+      2. Exact or HF->GGUF normalized shared-input sibling role match within the same layer,
+      3. Wildcard `"*"` fallback (if shape matches).
+
+    For 3D MoE GGUF tensors `(K, N_out, E)`, accepts only shared `(K,)` / `(1, K)` or exact per-expert `(E, K)` / `(E*K,)`.
+    Raises `ValueError` if a matched entry has incompatible dimensions or mismatched expert count.
     """
     if not dims or dims[0] <= 0:
         raise ValueError(f"Invalid tensor dims {dims} for {tensor_name!r}")
     k_cols = int(dims[0])
-    n_exps = int(dims[2]) if len(dims) == 3 else (int(math.prod(dims[1:])) if len(dims) > 1 else 1)
+    if len(dims) == 1:
+        allowed_groups: tuple[int, ...] = (1,)
+    elif len(dims) == 2:
+        d1 = int(dims[1])
+        allowed_groups = (1, d1) if d1 > 1 else (1,)
+    elif len(dims) == 3:
+        n_exps = int(dims[2])
+        allowed_groups = (1, n_exps) if n_exps > 1 else (1,)
+    else:
+        outer = int(math.prod(dims[1:]))
+        allowed_groups = (1, outer) if outer > 1 else (1,)
+
     role = _normalize_imatrix_role(tensor_name)
+    norm_index: dict[str, np.ndarray] = {}
+    for raw_k, raw_v in imatrix_map.items():
+        if raw_k == "*":
+            continue
+        nr = _normalize_imatrix_role(str(raw_k))
+        if nr not in norm_index:
+            norm_index[nr] = raw_v
 
-    # Build lookup index by canonical role once if not cached:
-    cand_keys = [tensor_name, role, f"{role}.weight"]
-    # Shared-input sibling fallbacks within the same Transformer layer:
-    for sfx_group in (
-        (".ffn_gate_exps", ".ffn_up_exps", ".ffn_gate_up_exps"),
-        (".ffn_gate", ".ffn_up"),
-        (".attn_q", ".attn_k", ".attn_v"),
-    ):
-        for sfx in sfx_group:
-            if role.endswith(sfx):
-                stem = role[: -len(sfx)]
-                for sib in sfx_group:
-                    if sib != sfx:
-                        cand_keys.append(f"{stem}{sib}.weight")
-                        cand_keys.append(f"{stem}{sib}")
-                break
-
+    # 1. Self match (exact raw keys first, then normalized HF/GGUF self role):
     matched: np.ndarray | None = None
-    for ck in cand_keys:
-        if ck in imatrix_map:
-            matched = imatrix_map[ck]
+    for self_k in (tensor_name, role, f"{role}.weight"):
+        if self_k in imatrix_map:
+            matched = imatrix_map[self_k]
             break
+    if matched is None and role in norm_index:
+        matched = norm_index[role]
 
+    # 2. Shared-input sibling match within same layer (exact sibling keys first, then normalized sibling role):
     if matched is None:
-        # Try normalized HF -> GGUF role match across keys in imatrix_map:
-        for raw_k, raw_v in imatrix_map.items():
-            if raw_k != "*" and _normalize_imatrix_role(raw_k) == role:
-                matched = raw_v
+        for sib_role in _sibling_imatrix_roles(role):
+            if f"{sib_role}.weight" in imatrix_map:
+                matched = imatrix_map[f"{sib_role}.weight"]
+                break
+            if sib_role in imatrix_map:
+                matched = imatrix_map[sib_role]
+                break
+            if sib_role in norm_index:
+                matched = norm_index[sib_role]
                 break
 
+    # 3. Wildcard fallback:
     if matched is None and "*" in imatrix_map:
-        wc = imatrix_map["*"]
-        if wc.size == k_cols or (len(dims) >= 2 and wc.size == k_cols * n_exps):
+        wc = np.asarray(imatrix_map["*"])
+        if (wc.ndim == 1 and any(wc.size == g * k_cols for g in allowed_groups)) or (
+            wc.ndim == 2 and wc.shape[1] == k_cols and wc.shape[0] in allowed_groups
+        ):
             matched = wc
 
     if matched is None:
@@ -1511,23 +1619,22 @@ def resolve_tensor_imatrix(
     if arr.ndim == 1:
         if arr.size == k_cols:
             return sanitize_imatrix_vector(arr)
-        if len(dims) == 3 and arr.size == k_cols * int(dims[2]):
-            return sanitize_imatrix_vector(arr.reshape(int(dims[2]), k_cols))
-        if len(dims) == 2 and arr.size == k_cols * int(dims[1]) and int(dims[1]) > 1:
-            return sanitize_imatrix_vector(arr.reshape(int(dims[1]), k_cols))
+        for g in allowed_groups:
+            if g > 1 and arr.size == g * k_cols:
+                return sanitize_imatrix_vector(arr.reshape(g, k_cols))
+        exp_desc = " or ".join(str(g * k_cols) for g in allowed_groups)
         raise ValueError(
-            f"imatrix vector length {arr.size} for {tensor_name!r} does not match dims {dims} "
-            f"(expected K={k_cols}" + (f" or E*K={int(dims[2]) * k_cols}" if len(dims) == 3 else "") + ")"
+            f"imatrix vector length {arr.size} for {tensor_name!r} does not match dims {dims} (expected {exp_desc})"
         )
     if arr.ndim == 2:
-        if arr.shape[1] == k_cols and (
-            arr.shape[0] == 1
-            or (len(dims) == 3 and arr.shape[0] == int(dims[2]))
-            or (len(dims) >= 2 and (int(math.prod(dims[1:])) % arr.shape[0]) == 0)
-        ):
+        if arr.shape[1] == k_cols and arr.shape[0] in allowed_groups:
             san2 = sanitize_imatrix_vector(arr)
             return san2[0] if san2.shape[0] == 1 else san2
-        raise ValueError(f"imatrix 2D shape {arr.shape} incompatible with tensor {tensor_name!r} dims {dims}")
+        exp_rows = " or ".join(str(g) for g in allowed_groups)
+        raise ValueError(
+            f"imatrix 2D shape {arr.shape} incompatible with tensor {tensor_name!r} dims {dims} "
+            f"(expected ({exp_rows}, {k_cols}))"
+        )
     raise ValueError(f"Unsupported imatrix rank {arr.ndim} for {tensor_name!r}")
 
 
@@ -1736,60 +1843,44 @@ def _viterbi4_lanes_imatrix(
     return c_out, u_out, y_out
 
 
-def encode_canonical_vtq_imatrix(
-    w_mat: np.ndarray,
+DEFAULT_IMATRIX_TOP_M = 16
+DEFAULT_IMATRIX_BCD_SWEEPS = 3
+DEFAULT_IMATRIX_DAMPING = 1e-2
+
+
+def _encode_imatrix_block_chunk(
+    w_blks: np.ndarray,
+    h_full: np.ndarray,
     vtype: int,
-    imatrix: np.ndarray,
     *,
-    top_m: int = 16,
-    bcd_sweeps: int = 3,
-    damping: float = 1e-2,
-) -> tuple[bytes, np.ndarray]:
-    """VTQ 1.1 Activation-Importance (`--imatrix`) Layer-1 Canonical GGUF Encoder (100% VTQ 1.0 wire-compatible).
-
-    Minimizes input-space activation-weighted distortion `|| (W_hat - W) diag(sqrt(h)) ||_F^2` via:
-      1. Multi-scale screening (including VTQ 1.0 unweighted + weighted FP16 scale candidates for strict non-regression),
-      2. Pre-screened top-M parity-codebook Viterbi search under exact Kronecker-Hadamard `G_8 = (1/8) H_8 diag(h_mod8) H_8`,
-      3. Gauss-Seidel Slice-32 Block Coordinate Descent using analytical `G_16^-1` in rotated coordinates, and
-      4. Closed-form weighted FP16 block scale `d* = fp16(sum(h * w * q) / sum(h * q^2))` after inverse `R_64^T`.
-    """
-    if w_mat.ndim != 2:
-        raise ValueError(f"Expected 2D matrix [M, K], got shape {w_mat.shape}")
-    m_rows, k_cols = w_mat.shape
-    if m_rows < 1 or (k_cols % 128) != 0:
-        raise ValueError(f"Invalid matrix shape ({m_rows}, {k_cols}); require M >= 1 and K % 128 == 0")
-    if not np.all(np.isfinite(w_mat)):
-        raise ValueError("encode_canonical_vtq_imatrix requires finite input weights")
-    if not np.isfinite(damping) or damping < 0.0:
-        raise ValueError(f"damping must be finite and >= 0, got {damping}")
-    if bcd_sweeps < 0:
-        raise ValueError(f"bcd_sweeps must be >= 0, got {bcd_sweeps}")
-
+    top_m: int,
+    bcd_sweeps: int,
+    damping: float,
+    pack_bytes: bool,
+) -> tuple[bytes | None, np.ndarray]:
+    """Encode a bounded `(cur_nb, 128)` chunk of blocks with exact `G_8` + `G_16^-1` BCD + weighted `d*`."""
     b_hi, b_lo = tier_bits(vtype)
     vmax = float(TIER_VMAX[vtype])
-    nb = k_cols // 128
-    n_blocks = m_rows * nb
+    cur_nb = w_blks.shape[0]
 
-    w_blks = np.asarray(w_mat, dtype=np.float32).reshape(n_blocks, 128)
-    h_full = _expand_imatrix_to_rows(imatrix, m_rows, k_cols).reshape(n_blocks, 128)
     # Normalize h per 128-element block so FP32 block errors never overflow or underflow regardless of h scale:
     h_blk_mean = np.mean(h_full, axis=1, keepdims=True)
     h_blks = h_full / np.maximum(h_blk_mean, 1e-20)
 
-    hm0 = h_blks[:, :64].reshape(n_blocks, 8, 8).mean(axis=1)
-    hm1 = h_blks[:, 64:].reshape(n_blocks, 8, 8).mean(axis=1)
+    hm0 = h_blks[:, :64].reshape(cur_nb, 8, 8).mean(axis=1)
+    hm1 = h_blks[:, 64:].reshape(cur_nb, 8, 8).mean(axis=1)
     hm0_reg = hm0 + float(damping) * np.mean(hm0, axis=1, keepdims=True)
     hm1_reg = hm1 + float(damping) * np.mean(hm1, axis=1, keepdims=True)
-    hm_slice = np.stack([hm0_reg, hm0_reg, hm1_reg, hm1_reg], axis=1)  # (n_blocks, 4, 8)
+    hm_slice = np.stack([hm0_reg, hm0_reg, hm1_reg, hm1_reg], axis=1)  # (cur_nb, 4, 8)
 
-    hm16_0 = h_blks[:, :64].reshape(n_blocks, 4, 16).mean(axis=1)
-    hm16_1 = h_blks[:, 64:].reshape(n_blocks, 4, 16).mean(axis=1)
+    hm16_0 = h_blks[:, :64].reshape(cur_nb, 4, 16).mean(axis=1)
+    hm16_1 = h_blks[:, 64:].reshape(cur_nb, 4, 16).mean(axis=1)
     inv_hm16_0 = 1.0 / np.maximum(hm16_0 + float(damping) * np.mean(hm16_0, axis=1, keepdims=True), 1e-12)
     inv_hm16_1 = 1.0 / np.maximum(hm16_1 + float(damping) * np.mean(hm16_1, axis=1, keepdims=True), 1e-12)
 
-    blks_rot = rot64_fwd(w_blks.reshape(-1, 64)).reshape(n_blocks, 128)
-    slices_x = blks_rot[:, PERM_128].reshape(n_blocks, 4, 4, 8)
-    x_flat = slices_x.reshape(n_blocks, 128)
+    blks_rot = rot64_fwd(w_blks.reshape(-1, 64)).reshape(cur_nb, 128)
+    slices_x = blks_rot[:, PERM_128].reshape(cur_nb, 4, 4, 8)
+    x_flat = slices_x.reshape(cur_nb, 128)
 
     rms = np.sqrt(np.mean(blks_rot ** 2, axis=1))
     w_rms = np.sqrt(np.mean(h_blks * (w_blks ** 2), axis=1))
@@ -1802,32 +1893,28 @@ def encode_canonical_vtq_imatrix(
     init_scales.append((f32_to_f16_subnormal_safe(w_rms * (0.96 / 16.0)).astype(np.float32), 2))
     init_scales.append((f32_to_f16_subnormal_safe(amax / vmax).astype(np.float32), 2))
 
-    best_err = np.full(n_blocks, np.inf, dtype=np.float32)
-    best_d = np.zeros(n_blocks, dtype=np.float16)
-    best_c = np.zeros((n_blocks, 4, 4), dtype=np.uint8)
-    best_u = np.zeros((n_blocks, 4, 4, 8), dtype=np.uint8)
-    best_y = np.zeros((n_blocks, 4, 4, 8), dtype=np.float32)
+    best_err = np.full(cur_nb, np.inf, dtype=np.float32)
+    best_d = np.zeros(cur_nb, dtype=np.float16)
+    best_c = np.zeros((cur_nb, 4, 4), dtype=np.uint8)
+    best_u = np.zeros((cur_nb, 4, 4, 8), dtype=np.uint8)
+    best_y = np.zeros((cur_nb, 4, 4, 8), dtype=np.float32)
 
-    # Phase 1: Fast multi-scale screening (evaluates BOTH unweighted LS refit and input-space weighted d* refit
-    # across the full VTQ 1.0 scale grid so every block starts strictly <= VTQ 1.0 weighted distortion):
     for d_init, n_passes in init_scales:
         d_cur = d_init.copy()
         for _ in range(n_passes):
             inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
             scaled = (slices_x * inv_d[:, None, None, None]).reshape(-1, 4, 8)
             c_o, u_o, y_o = _viterbi4_lanes(scaled, b_hi, b_lo)
-            y_blk = y_o.reshape(n_blocks, 128)
+            y_blk = y_o.reshape(cur_nb, 128)
             y_rot = y_blk[:, INV_PERM_128]
-            q_in = rot64_inv(y_rot.reshape(-1, 64)).reshape(n_blocks, 128)
+            q_in = rot64_inv(y_rot.reshape(-1, 64)).reshape(cur_nb, 128)
 
-            # (a) Unweighted LS scale (exact VTQ 1.0 candidate):
             num_u = np.sum(x_flat * y_blk, axis=1)
             den_u = np.sum(y_blk * y_blk, axis=1)
             du_f16 = f32_to_f16_subnormal_safe(np.where(den_u > 0.0, num_u / den_u, 0.0))
             du_f32 = du_f16.astype(np.float32)
             err_u = np.sum(h_blks * ((w_blks - q_in * du_f32[:, None]) ** 2), axis=1)
 
-            # (b) Optimal activation-weighted input-space scale d*:
             num_w = np.sum(h_blks * w_blks * q_in, axis=1)
             den_w = np.sum(h_blks * q_in * q_in, axis=1)
             dw_f16 = f32_to_f16_subnormal_safe(np.where(den_w > 0.0, num_w / den_w, 0.0))
@@ -1842,15 +1929,14 @@ def encode_canonical_vtq_imatrix(
             if np.any(imp):
                 best_err[imp] = err_win[imp]
                 best_d[imp] = d_win_f16[imp]
-                best_c[imp] = c_o.reshape(n_blocks, 4, 4)[imp]
-                best_u[imp] = u_o.reshape(n_blocks, 4, 4, 8)[imp]
-                best_y[imp] = y_o.reshape(n_blocks, 4, 4, 8)[imp]
+                best_c[imp] = c_o.reshape(cur_nb, 4, 4)[imp]
+                best_u[imp] = u_o.reshape(cur_nb, 4, 4, 8)[imp]
+                best_y[imp] = y_o.reshape(cur_nb, 4, 4, 8)[imp]
             d_cur = d_win_f16.astype(np.float32)
 
-    # Phase 2: Full 4-slice G_8 top-M parity-codebook pass + Gauss-Seidel Slice-32 G_16^-1 BCD + weighted d* refit:
     d_cur = best_d.astype(np.float32)
     inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
-    hm_all4 = np.broadcast_to(hm_slice[:, None, :, :], (n_blocks, 4, 4, 8)).reshape(-1, 4, 8)
+    hm_all4 = np.broadcast_to(hm_slice[:, None, :, :], (cur_nb, 4, 4, 8)).reshape(-1, 4, 8)
     c0, u0, y0 = _viterbi4_lanes_imatrix(
         (slices_x * inv_d[:, None, None, None]).reshape(-1, 4, 8),
         hm_all4,
@@ -1858,8 +1944,8 @@ def encode_canonical_vtq_imatrix(
         b_lo,
         top_m=top_m,
     )
-    y0_rot = y0.reshape(n_blocks, 128)[:, INV_PERM_128]
-    q0_in = rot64_inv(y0_rot.reshape(-1, 64)).reshape(n_blocks, 128)
+    y0_rot = y0.reshape(cur_nb, 128)[:, INV_PERM_128]
+    q0_in = rot64_inv(y0_rot.reshape(-1, 64)).reshape(cur_nb, 128)
     num0 = np.sum(h_blks * w_blks * q0_in, axis=1)
     den0 = np.sum(h_blks * q0_in * q0_in, axis=1)
     d0_f16 = f32_to_f16_subnormal_safe(np.where(den0 > 0.0, num0 / den0, 0.0))
@@ -1869,31 +1955,31 @@ def encode_canonical_vtq_imatrix(
     if np.any(imp0):
         best_err[imp0] = err0[imp0]
         best_d[imp0] = d0_f16[imp0]
-        best_c[imp0] = c0.reshape(n_blocks, 4, 4)[imp0]
-        best_u[imp0] = u0.reshape(n_blocks, 4, 4, 8)[imp0]
-        best_y[imp0] = y0.reshape(n_blocks, 4, 4, 8)[imp0]
+        best_c[imp0] = c0.reshape(cur_nb, 4, 4)[imp0]
+        best_u[imp0] = u0.reshape(cur_nb, 4, 4, 8)[imp0]
+        best_y[imp0] = y0.reshape(cur_nb, 4, 4, 8)[imp0]
 
     d_cur = best_d.astype(np.float32)
-    y_rot_cur = best_y.reshape(n_blocks, 128)[:, INV_PERM_128]
-    q_in_cur = rot64_inv(y_rot_cur.reshape(-1, 64)).reshape(n_blocks, 128)
+    y_rot_cur = best_y.reshape(cur_nb, 128)[:, INV_PERM_128]
+    q_in_cur = rot64_inv(y_rot_cur.reshape(-1, 64)).reshape(cur_nb, 128)
 
     for _ in range(bcd_sweeps):
         inv_d = np.where(d_cur > 0.0, 1.0 / np.maximum(d_cur, 1e-20), 0.0)
         for q_idx in range(4):
             res_in = w_blks - q_in_cur * d_cur[:, None]
-            g_rot = rot64_fwd((h_blks * res_in).reshape(-1, 64)).reshape(n_blocks, 128) * inv_d[:, None]
+            g_rot = rot64_fwd((h_blks * res_in).reshape(-1, 64)).reshape(cur_nb, 128) * inv_d[:, None]
             g16_0 = g_rot[:, 16 * q_idx : 16 * q_idx + 16]
             g16_1 = g_rot[:, 64 + 16 * q_idx : 64 + 16 * q_idx + 16]
             d16_0 = 0.0625 * (((g16_0 @ H16_MAT) * inv_hm16_0) @ H16_MAT)
             d16_1 = 0.0625 * (((g16_1 @ H16_MAT) * inv_hm16_1) @ H16_MAT)
-            delta_q = np.concatenate([d16_0.reshape(n_blocks, 2, 8), d16_1.reshape(n_blocks, 2, 8)], axis=1)
+            delta_q = np.concatenate([d16_0.reshape(cur_nb, 2, 8), d16_1.reshape(cur_nb, 2, 8)], axis=1)
             z_q = best_y[:, q_idx, :, :] + delta_q
             c_new, u_new, y_new = _viterbi4_lanes_imatrix(z_q, hm_slice, b_hi, b_lo, top_m=top_m)
 
             y_try = best_y.copy()
             y_try[:, q_idx] = y_new
-            y_rot_try = y_try.reshape(n_blocks, 128)[:, INV_PERM_128]
-            q_in_try = rot64_inv(y_rot_try.reshape(-1, 64)).reshape(n_blocks, 128)
+            y_rot_try = y_try.reshape(cur_nb, 128)[:, INV_PERM_128]
+            q_in_try = rot64_inv(y_rot_try.reshape(-1, 64)).reshape(cur_nb, 128)
             err_try = np.sum(h_blks * ((w_blks - q_in_try * d_cur[:, None]) ** 2), axis=1)
             imp = err_try < best_err
             if np.any(imp):
@@ -1919,13 +2005,130 @@ def encode_canonical_vtq_imatrix(
         best_d[zero_mask] = np.float16(0.0)
         best_c[zero_mask] = 0
         best_u[zero_mask] = 0
-        best_y[zero_mask] = 0.0
+        best_y[zero_mask, :, :, :4] = TABLES_F32[b_hi][0, 0]
+        best_y[zero_mask, :, :, 4:] = TABLES_F32[b_lo][0, 0]
 
-    chunks = [_pack_canonical_block(vtype, best_d[b], best_c[b], best_u[b]) for b in range(n_blocks)]
-    rec_perm = best_y.reshape(n_blocks, 128) * best_d.astype(np.float32)[:, None]
+    chunk_blob = (
+        b"".join(_pack_canonical_block(vtype, best_d[b], best_c[b], best_u[b]) for b in range(cur_nb))
+        if pack_bytes
+        else None
+    )
+    rec_perm = best_y.reshape(cur_nb, 128) * best_d.astype(np.float32)[:, None]
     rec_rot = rec_perm[:, INV_PERM_128]
-    rec_mat = rot64_inv(rec_rot.reshape(-1, 64)).reshape(m_rows, k_cols)
-    return b"".join(chunks), rec_mat
+    rec_blks = rot64_inv(rec_rot.reshape(-1, 64)).reshape(cur_nb, 128)
+    return chunk_blob, rec_blks
+
+
+def encode_canonical_vtq_imatrix_stats(
+    w_mat: np.ndarray,
+    vtype: int,
+    imatrix: np.ndarray,
+    *,
+    top_m: int = DEFAULT_IMATRIX_TOP_M,
+    bcd_sweeps: int = DEFAULT_IMATRIX_BCD_SWEEPS,
+    damping: float = DEFAULT_IMATRIX_DAMPING,
+    max_chunk_blocks: int = 2048,
+    encode_bytes: bool = True,
+    return_reconstructed: bool = False,
+) -> tuple[bytes | None, np.ndarray | None, float, float]:
+    """Chunked, bounded-RAM VTQ 1.1 `--imatrix` Layer-1 encoder returning `(blob, rec_mat, w_err_sum, w_sig_sum)`."""
+    if w_mat.ndim != 2:
+        raise ValueError(f"Expected 2D matrix [M, K], got shape {w_mat.shape}")
+    m_rows, k_cols = w_mat.shape
+    if m_rows < 1 or (k_cols % 128) != 0:
+        raise ValueError(f"Invalid matrix shape ({m_rows}, {k_cols}); require M >= 1 and K % 128 == 0")
+    if not math.isfinite(damping) or damping < 0.0:
+        raise ValueError(f"damping must be finite and >= 0, got {damping}")
+    if bcd_sweeps < 0:
+        raise ValueError(f"bcd_sweeps must be >= 0, got {bcd_sweeps}")
+    if max_chunk_blocks < 1:
+        raise ValueError(f"max_chunk_blocks must be >= 1, got {max_chunk_blocks}")
+
+    tier_bits(vtype)
+    bb = BLOCK_BYTES[vtype]
+    nb = k_cols // 128
+    n_blocks = m_rows * nb
+    h_san = _validate_imatrix_for_matrix(imatrix, m_rows, k_cols)
+
+    out_buf = bytearray(n_blocks * bb) if encode_bytes else None
+    rec_full = np.empty((m_rows, k_cols), dtype=np.float32) if return_reconstructed else None
+    total_w_err = 0.0
+    total_w_sig = 0.0
+
+    rows_step = max(1, max_chunk_blocks // nb)
+    for r0 in range(0, m_rows, rows_step):
+        r1 = min(m_rows, r0 + rows_step)
+        w_rows = np.asarray(w_mat[r0:r1], dtype=np.float32)
+        if not np.all(np.isfinite(w_rows)):
+            raise ValueError("encode_canonical_vtq_imatrix requires finite input weights")
+        h_rows = _slice_imatrix_for_row_range(h_san, m_rows, k_cols, r0, r1)
+        row_blocks_total = (r1 - r0) * nb
+        w_row_blks = w_rows.reshape(row_blocks_total, 128)
+        h_row_blks = h_rows.reshape(row_blocks_total, 128)
+        rec_row_blks = np.empty((row_blocks_total, 128), dtype=np.float32)
+
+        for b0 in range(0, row_blocks_total, max_chunk_blocks):
+            b1 = min(row_blocks_total, b0 + max_chunk_blocks)
+            w_sub = w_row_blks[b0:b1]
+            h_sub = h_row_blks[b0:b1]
+            c_blob, rec_sub = _encode_imatrix_block_chunk(
+                w_sub,
+                h_sub,
+                vtype,
+                top_m=top_m,
+                bcd_sweeps=bcd_sweeps,
+                damping=damping,
+                pack_bytes=encode_bytes,
+            )
+            if out_buf is not None and c_blob is not None:
+                off_start = (r0 * nb + b0) * bb
+                out_buf[off_start : off_start + len(c_blob)] = c_blob
+            rec_row_blks[b0:b1] = rec_sub
+
+            w64 = w_sub.astype(np.float64)
+            r64 = rec_sub.astype(np.float64)
+            h64 = h_sub.astype(np.float64)
+            total_w_sig += float(np.sum((w64 * w64) * h64))
+            total_w_err += float(np.sum(((w64 - r64) ** 2) * h64))
+
+        if rec_full is not None:
+            rec_full[r0:r1] = rec_row_blks.reshape(r1 - r0, k_cols)
+
+    return (bytes(out_buf) if out_buf is not None else None), rec_full, total_w_err, total_w_sig
+
+
+def encode_canonical_vtq_imatrix(
+    w_mat: np.ndarray,
+    vtype: int,
+    imatrix: np.ndarray,
+    *,
+    top_m: int = DEFAULT_IMATRIX_TOP_M,
+    bcd_sweeps: int = DEFAULT_IMATRIX_BCD_SWEEPS,
+    damping: float = DEFAULT_IMATRIX_DAMPING,
+    max_chunk_blocks: int = 2048,
+) -> tuple[bytes, np.ndarray]:
+    """VTQ 1.1 Activation-Importance (`--imatrix`) Layer-1 Canonical GGUF Encoder (100% VTQ 1.0 wire-compatible).
+
+    Minimizes input-space activation-weighted distortion `|| (W_hat - W) diag(sqrt(h)) ||_F^2` in bounded
+    block chunks (`max_chunk_blocks`) via:
+      1. Multi-scale screening (including VTQ 1.0 unweighted + weighted FP16 scale candidates for strict non-regression),
+      2. Pre-screened top-M parity-codebook Viterbi search under exact Kronecker-Hadamard `G_8 = (1/8) H_8 diag(h_mod8) H_8`,
+      3. Gauss-Seidel Slice-32 Block Coordinate Descent using analytical `G_16^-1` in rotated coordinates, and
+      4. Closed-form weighted FP16 block scale `d* = fp16(sum(h * w * q) / sum(h * q^2))` after inverse `R_64^T`.
+    """
+    blob, rec_mat, _, _ = encode_canonical_vtq_imatrix_stats(
+        w_mat,
+        vtype,
+        imatrix,
+        top_m=top_m,
+        bcd_sweeps=bcd_sweeps,
+        damping=damping,
+        max_chunk_blocks=max_chunk_blocks,
+        encode_bytes=True,
+        return_reconstructed=True,
+    )
+    assert blob is not None and rec_mat is not None
+    return blob, rec_mat
 
 
 def encode_matrix_vtq_imatrix(
@@ -1991,12 +2194,12 @@ def solve_knapsack_tiers(
     *,
     max_exact_dp_work: int = 25_000_000,
 ) -> dict[str, object]:
-    """Find the Pareto-optimal mixed-tier VTQ assignment minimizing `sum_g E_g(t_g)` subject to `sum_g B_g(t_g) <= budget_bytes`.
+    """Find a mixed-tier VTQ assignment minimizing `sum_g E_g(t_g)` subject to `sum_g B_g(t_g) <= budget_bytes`.
 
     Exploits the exact `8 * n_blocks` GCD structure of VTQ tiers (`34, 42, 50, 58, 66, 82 B`) to solve the
     Multi-Choice Knapsack Problem to 100% global integer optimality via vectorized Dynamic Programming whenever
-    `len(items) * capacity_units <= max_exact_dp_work`, and falls back to an exact Lagrangian Pareto convex-hull
-    breakpoint solver + bounded integer slack refinement on arbitrary prime/mega-scale grids.
+    `len(items) * capacity_units <= max_exact_dp_work`, and falls back to a Lagrangian Pareto lower-convex-hull
+    breakpoint heuristic with greedy slack + 1-swap local refinement on mega-scale prime-GCD grids.
     """
     if not items:
         raise ValueError("solve_knapsack_tiers requires at least 1 KnapsackItem")
@@ -2160,6 +2363,34 @@ def solve_knapsack_tiers(
                     break
                 chosen_idx[best_move[0]] = best_move[1]
                 cur_bytes += best_move[2]
+            # 1-swap local refinement across non-hull integer steps (bounded to <= 64 passes):
+            for _ in range(64):
+                rem_b = budget_b - cur_bytes
+                best_net_gain = 1e-12
+                best_swap: tuple[int, int, int, int, int] | None = None
+                down_cands: list[tuple[int, int, int, float]] = []
+                up_cands: list[tuple[int, int, int, float]] = []
+                for g_idx, opts in enumerate(norm_opts):
+                    ci = chosen_idx[g_idx]
+                    cb, ce = opts[ci][1], opts[ci][2]
+                    for li in range(ci):
+                        down_cands.append((g_idx, li, cb - opts[li][1], opts[li][2] - ce))
+                    for ui in range(ci + 1, len(opts)):
+                        up_cands.append((g_idx, ui, opts[ui][1] - cb, ce - opts[ui][2]))
+                for g_dn, li, freed_b, loss_e in down_cands:
+                    avail_b = rem_b + freed_b
+                    for g_up, ui, cost_b, gain_e in up_cands:
+                        if g_dn == g_up or cost_b > avail_b:
+                            continue
+                        net_gain = gain_e - loss_e
+                        if net_gain > best_net_gain:
+                            best_net_gain = net_gain
+                            best_swap = (g_dn, li, g_up, ui, cost_b - freed_b)
+                if best_swap is None:
+                    break
+                chosen_idx[best_swap[0]] = best_swap[1]
+                chosen_idx[best_swap[2]] = best_swap[3]
+                cur_bytes += best_swap[4]
             solver_method = "lagrangian_hull_plus_slack"
 
     item_tiers: dict[str, int] = {}
@@ -2203,8 +2434,9 @@ def allocate_model_tiers_knapsack(
     imatrix_map: dict[str, np.ndarray] | None = None,
     candidate_tiers: tuple[int, ...] = ALL_TYPES,
     tied_groups: list[tuple[str, ...]] | None = None,
-    top_m: int = 16,
-    bcd_sweeps: int = 2,
+    top_m: int = DEFAULT_IMATRIX_TOP_M,
+    bcd_sweeps: int = DEFAULT_IMATRIX_BCD_SWEEPS,
+    damping: float = DEFAULT_IMATRIX_DAMPING,
 ) -> dict[str, object]:
     """Evaluate per-tensor VTQ distortion across `candidate_tiers` (weighted by `imatrix_map` when supplied,
     or exact Frobenius distortion when data-free) and solve the Pareto-optimal per-tensor tier assignment
@@ -2228,24 +2460,27 @@ def allocate_model_tiers_knapsack(
         # GGML dims convention for resolve_tensor_imatrix: ne0 = K contiguous
         ggml_dims = (k_cols, *reversed(w.shape[:-1])) if w.ndim > 2 else (k_cols, m_rows)
         h_vec = resolve_tensor_imatrix(imatrix_map, name, ggml_dims) if imatrix_map is not None else None
-        h_rows64 = (
-            _expand_imatrix_to_rows(h_vec, m_rows, k_cols).astype(np.float64)
-            if h_vec is not None
-            else None
-        )
         n_blocks = m_rows * (k_cols // 128)
         per_t_elems[name] = m_rows * k_cols
         per_t_bytes[name] = {}
         per_t_dist[name] = {}
-        w64 = w2d.astype(np.float64)
 
         for vt in candidate_tiers:
             if h_vec is not None:
-                _, rec = encode_canonical_vtq_imatrix(w2d, vt, h_vec, top_m=top_m, bcd_sweeps=bcd_sweeps)
-                err = float(np.sum(((w64 - rec.astype(np.float64)) ** 2) * h_rows64))
+                _, _, err, _ = encode_canonical_vtq_imatrix_stats(
+                    w2d,
+                    vt,
+                    h_vec,
+                    top_m=top_m,
+                    bcd_sweeps=bcd_sweeps,
+                    damping=damping,
+                    encode_bytes=False,
+                    return_reconstructed=False,
+                )
             else:
-                _, rec = encode_canonical_vtq(w2d, vt)
-                err = float(np.sum((w64 - rec.astype(np.float64)) ** 2))
+                _, _, err, _ = encode_canonical_vtq_stats(
+                    w2d, vt, encode_bytes=False, return_reconstructed=False
+                )
             per_t_bytes[name][vt] = n_blocks * BLOCK_BYTES[vt]
             per_t_dist[name][vt] = err
 

@@ -80,7 +80,7 @@ Verified on **`NVIDIA Tesla V100-SXM2-16GB` (`sm_70`)** via `./vtq_enc_test 0` (
 ### 2. Sensitivity-Guided Optimal Mixed-Tier Knapsack Allocation (`--knapsack` / `--target-bpw`)
 
 Instead of relying solely on fixed regex/role tables, `--knapsack` evaluates each quantizable tensor's true reconstruction distortion $E_i(t)$ across all 6 tiers $t \in \{\text{T2, T2P5, T3, T3P5, T4, T5}\}$ (`imatrix`-weighted when `--imatrix` is provided, or Frobenius distortion when data-free) against byte cost $B_i(t)$:
-- **Exact `8 B`-GCD Dynamic Programming + Lagrangian Convex-Hull Fallback**: Because all VTQ 128-element block sizes (`34, 42, 50, 58, 66, 82 B`) differ from `VTQ_T2` by integer multiples of `8 B`, factoring $\gcd_g(8 \cdot N_{\text{blocks},g})$ yields an exact 1D Multi-Choice Knapsack DP table solved in milliseconds (with Lagrangian lower-convex-hull + integer slack refinement for huge prime-GCD grids).
+- **Exact `8 B`-GCD Dynamic Programming + Lagrangian Convex-Hull Fallback**: Because all VTQ 128-element block sizes (`34, 42, 50, 58, 66, 82 B`) differ from `VTQ_T2` by integer multiples of `8 B`, factoring $\gcd_g(8 \cdot N_{\text{blocks},g})$ yields an exact 1D Multi-Choice Knapsack DP table solved in milliseconds (with a Lagrangian lower-convex-hull + slack/swap heuristic fallback for mega-scale prime-GCD grids).
 - **Automatic MoE `gate/up` Pairing**: Paired `(blk.L.ffn_gate_exps, blk.L.ffn_up_exps)` tensors in each layer are automatically tied into a joint knapsack decision item, preserving co-tiered fused `gate+up` kernel invariants while freely adapting bitrates across layers and `ffn_down_exps`.
 
 ### 3. Reproducible Multi-Layer MoE Quality Benchmark (`tests/test_vtq_1_1.py --benchmark`)

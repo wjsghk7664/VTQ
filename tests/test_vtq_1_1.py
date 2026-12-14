@@ -102,6 +102,8 @@ def _write_test_moe_gguf(
             out_q8[:, 0:2] = d_f16.view(np.uint8).reshape(-1, 2)
             out_q8[:, 2:34] = qs.view(np.uint8)
             raw = out_q8.tobytes()
+        elif ttype in vc.ALL_TYPES:
+            raw, _ = vc.encode_canonical_vtq(flat.reshape(-1, int(ggml_dims[0])), ttype)
         else:
             raise ValueError(f"Unsupported test ttype {ttype}")
 
@@ -768,6 +770,146 @@ class TestVTQ11Suite(unittest.TestCase):
                     err_cu_tot += float(np.sum(((w_orig.astype(np.float64) - dcu.astype(np.float64)) ** 2) * h_rows))
                 cuda_gain_db = 10.0 * math.log10(err10_tot / err_cu_tot)
                 self.assertGreater(cuda_gain_db, 4.0)
+
+    def test_06_regression_invariants_chunking_hf_priority_expert_count_and_pinning(self):
+        """Regression suite covering chunked encoding, HF sibling priority, MoE expert-count checks,
+        full-tensor profiling==encoding distortion equality, pre-quantized sibling pinning, and cancel safety."""
+        import threading
+        import time
+
+        rng = np.random.default_rng(1106)
+
+        # 1. HF normalized sibling fallback & explicit self-priority (never shadowed by sibling):
+        h_gate = np.linspace(1.0, 4.0, 128, dtype=np.float32)
+        h_up = np.linspace(10.0, 2.0, 128, dtype=np.float32)
+        hf_only_gate = {"model.layers.0.mlp.experts.gate_proj.weight": h_gate}
+        np.testing.assert_allclose(
+            vc.resolve_tensor_imatrix(hf_only_gate, "blk.0.ffn_gate_exps.weight", (128, 16, 4)), h_gate, rtol=1e-5
+        )
+        np.testing.assert_allclose(
+            vc.resolve_tensor_imatrix(hf_only_gate, "blk.0.ffn_up_exps.weight", (128, 16, 4)), h_gate, rtol=1e-5
+        )
+        mixed_self_and_sib = {
+            "blk.0.ffn_gate_exps.weight": h_gate,
+            "model.layers.0.mlp.experts.up_proj.weight": h_up,
+        }
+        np.testing.assert_allclose(
+            vc.resolve_tensor_imatrix(mixed_self_and_sib, "blk.0.ffn_up_exps.weight", (128, 16, 4)), h_up, rtol=1e-5
+        )
+
+        # 2. Strict 3D MoE expert-count validation (reject (2, 128) or (256,) on E=4 (128, 16, 4)):
+        bad_exp_map = {"blk.0.ffn_gate_exps.weight": np.ones((2, 128), dtype=np.float32)}
+        with self.assertRaises(ValueError):
+            vc.resolve_tensor_imatrix(bad_exp_map, "blk.0.ffn_gate_exps.weight", (128, 16, 4))
+        bad_exp_1d = {"blk.0.ffn_gate_exps.weight": np.ones(2 * 128, dtype=np.float32)}
+        with self.assertRaises(ValueError):
+            vc.resolve_tensor_imatrix(bad_exp_1d, "blk.0.ffn_gate_exps.weight", (128, 16, 4))
+
+        # 3. Chunked encoding bit-exactness across multi-expert 2D imatrix + zero-block IEEE-754 sign-bit parity:
+        w_multi = rng.normal(0.0, 0.25, size=(12, 256)).astype(np.float32)
+        w_multi[5, :128] = 0.0
+        h_exp3 = np.exp(rng.normal(0.0, 1.1, size=(3, 256))).astype(np.float32)
+        b_full, r_full = vc.encode_canonical_vtq_imatrix(w_multi, vc.VTQ_T3P5, h_exp3, max_chunk_blocks=2048)
+        b_tiny, r_tiny = vc.encode_canonical_vtq_imatrix(w_multi, vc.VTQ_T3P5, h_exp3, max_chunk_blocks=3)
+        self.assertEqual(b_full, b_tiny)
+        np.testing.assert_array_equal(r_full.view(np.uint32), r_tiny.view(np.uint32))
+        d_canon = vc.decode_canonical_vtq(b_tiny, 12, 256, vc.VTQ_T3P5)
+        np.testing.assert_array_equal(r_tiny.view(np.uint32), d_canon.view(np.uint32))
+
+        # 4. Full-tensor knapsack profiling distortion == final encoded reconstruction distortion:
+        t_pair = {
+            "blk.0.ffn_down_exps.weight": rng.normal(0.0, 0.2, size=(2, 8, 128)).astype(np.float32),
+            "blk.1.ffn_down_exps.weight": rng.normal(0.0, 0.2, size=(2, 8, 128)).astype(np.float32),
+        }
+        im_pair = {
+            "blk.0.ffn_down_exps.weight": np.exp(rng.normal(0.0, 1.0, size=(2, 128))).astype(np.float32),
+            "blk.1.ffn_down_exps.weight": np.exp(rng.normal(0.0, 1.0, size=(2, 128))).astype(np.float32),
+        }
+        ks_alloc = vc.allocate_model_tiers_knapsack(t_pair, 2.375, imatrix_map=im_pair)
+        for tname, w3 in t_pair.items():
+            vt_sel = ks_alloc["tensor_tiers"][tname]
+            w2 = w3.reshape(-1, 128)
+            _, rec2 = vc.encode_canonical_vtq_imatrix(w2, vt_sel, im_pair[tname])
+            h2 = vc._expand_imatrix_to_rows(im_pair[tname], w2.shape[0], 128).astype(np.float64)
+            true_err = float(np.sum(((w2.astype(np.float64) - rec2.astype(np.float64)) ** 2) * h2))
+            prof_err = float(ks_alloc["per_tensor_distortions"][tname][vt_sel])
+            self.assertAlmostEqual(prof_err, true_err, places=9)
+
+        # 5. Pre-quantized heterogeneous MoE gate tiers (T3 in blk.0, T4 in blk.1) with BF16 up siblings in --knapsack:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            preq_gguf = td_p / "preq.gguf"
+            preq_spec = {
+                "token_embd.weight": ((128, 16), 1, rng.normal(0.0, 0.02, size=(16, 128)).astype(np.float32)),
+                "output.weight": ((128, 16), 1, rng.normal(0.0, 0.02, size=(16, 128)).astype(np.float32)),
+                "blk.0.ffn_gate_exps.weight": ((128, 8, 2), vc.VTQ_T3, rng.normal(0.0, 0.1, size=(16, 128)).astype(np.float32)),
+                "blk.0.ffn_up_exps.weight": ((128, 8, 2), 30, rng.normal(0.0, 0.1, size=(16, 128)).astype(np.float32)),
+                "blk.1.ffn_gate_exps.weight": ((128, 8, 2), vc.VTQ_T4, rng.normal(0.0, 0.1, size=(16, 128)).astype(np.float32)),
+                "blk.1.ffn_up_exps.weight": ((128, 8, 2), 30, rng.normal(0.0, 0.1, size=(16, 128)).astype(np.float32)),
+            }
+            _write_test_moe_gguf(preq_gguf, preq_spec, n_trunk_layers=2, has_mtp=False)
+            out_preq = td_p / "out-preq"
+            subprocess.run(
+                [
+                    sys.executable, str(REPO_ROOT / "tools" / "convert_qwen4_vtq.py"),
+                    "--src", str(preq_gguf),
+                    "--encoder-backend", "python",
+                    "--out-dir", str(out_preq),
+                    "--knapsack",
+                    "--target-bpw", "4.2",
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            mf_preq = json.loads((out_preq / "out-preq.manifest.json").read_text(encoding="utf-8"))
+            self.assertAlmostEqual(mf_preq["knapsack"]["quantized_effective_bpw"], 3.625, places=4)
+            entry_pq = conv.resolve_serving_path(out_preq)
+            _, _, ts_pq, _, _ = conv.parse_gguf(str(entry_pq))
+            mpq = {t["name"]: t["type"] for t in ts_pq}
+            self.assertEqual(mpq["blk.0.ffn_gate_exps.weight"], vc.VTQ_T3)
+            self.assertEqual(mpq["blk.0.ffn_up_exps.weight"], vc.VTQ_T3)
+            self.assertEqual(mpq["blk.1.ffn_gate_exps.weight"], vc.VTQ_T4)
+            self.assertEqual(mpq["blk.1.ffn_up_exps.weight"], vc.VTQ_T4)
+
+        # 6. _run_gpu_worker_pool guarantees in-flight worker completes BEFORE exception propagates out:
+        entered = threading.Event()
+        worker_done = threading.Event()
+        stop_ev = threading.Event()
+        steps_ran: list[int] = []
+
+        step0_release = threading.Event()
+
+        def slow_worker(_wid: int):
+            for step in range(4):
+                if stop_ev.is_set():
+                    break
+                steps_ran.append(step)
+                entered.set()
+                step0_release.wait(2.0)
+                time.sleep(0.03)
+            worker_done.set()
+
+        def interrupt_injector():
+            entered.wait(2.0)
+            import _thread
+            _thread.interrupt_main()
+            time.sleep(0.08)
+            step0_release.set()
+
+        inj_th = threading.Thread(target=interrupt_injector, daemon=True)
+        inj_th.start()
+        caught_kb = False
+        worker_finished_before_exit = False
+        try:
+            conv._run_gpu_worker_pool([0], slow_worker, stop_ev)
+        except KeyboardInterrupt:
+            caught_kb = True
+            worker_finished_before_exit = worker_done.is_set()
+        inj_th.join(timeout=1.0)
+        self.assertTrue(caught_kb)
+        self.assertTrue(worker_finished_before_exit)
+        self.assertEqual(len(steps_ran), 1)
 
 
 if __name__ == "__main__":
