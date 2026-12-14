@@ -1364,19 +1364,44 @@ def save_imatrix_gguf(
     path: str | Path,
     entries: dict[str, np.ndarray],
     counts: dict[str, np.ndarray | float] | float = 1.0,
+    *,
+    chunk_size: int = 512,
+    chunk_count: int | None = None,
+    datasets: tuple[str, ...] | list[str] = ("vtq_calib",),
 ) -> None:
-    """Write a standard `llama.cpp`-compatible GGUF v3 `imatrix.gguf` file (`<name>.in_sum2` + `<name>.counts`)."""
+    """Write a standard `llama.cpp`-compatible GGUF v3 `imatrix.gguf` file (`<name>.in_sum2` + `<name>.counts`,
+    including `imatrix.chunk_count`, `imatrix.chunk_size`, and `imatrix.datasets` required by `llama-quantize`)."""
     if not entries:
         raise ValueError("save_imatrix_gguf requires non-empty entries")
+    if int(chunk_size) <= 0 or int(chunk_size) > 0xFFFFFFFF:
+        raise ValueError(f"chunk_size must be a positive uint32, got {chunk_size}")
+    ds_list = [str(d) for d in datasets if str(d)]
+    if not ds_list:
+        raise ValueError("save_imatrix_gguf requires at least one non-empty dataset name in datasets")
+
+    if chunk_count is not None:
+        eff_chunks = int(chunk_count)
+        if eff_chunks <= 0 or eff_chunks > 0xFFFFFFFF:
+            raise ValueError(f"chunk_count must be a positive uint32, got {chunk_count}")
+    elif isinstance(counts, dict):
+        max_c = max((float(np.max(np.asarray(v, dtype=np.float64))) for v in counts.values()), default=1.0)
+        eff_chunks = min(0xFFFFFFFF, max(1, int(round(max_c))))
+    else:
+        eff_chunks = min(0xFFFFFFFF, max(1, int(round(float(np.max(np.asarray(counts, dtype=np.float64)))))))
+
     align = 32
 
     def p_str(s: str) -> bytes:
         b = s.encode("utf-8")
         return struct.pack("<Q", len(b)) + b
 
+    ds_payload = struct.pack("<IQ", 8, len(ds_list)) + b"".join(p_str(d) for d in ds_list)
     kvs = [
+        ("general.type", 8, p_str("imatrix")),
         ("general.architecture", 8, p_str("imatrix")),
-        ("imatrix.chunk_count", 4, struct.pack("<I", 1)),
+        ("imatrix.chunk_count", 4, struct.pack("<I", eff_chunks)),
+        ("imatrix.chunk_size", 4, struct.pack("<I", int(chunk_size))),
+        ("imatrix.datasets", 9, ds_payload),
     ]
     t_list: list[tuple[str, tuple[int, ...], bytes]] = []
     for name, arr in entries.items():
@@ -2427,6 +2452,23 @@ def solve_knapsack_tiers(
     }
 
 
+def default_moe_tied_groups(tensor_names: list[str] | tuple[str, ...]) -> list[tuple[str, str]]:
+    """Auto-detect paired `(ffn_gate_exps, ffn_up_exps)` tensors within each layer using normalized roles."""
+    pair_slots: dict[str, dict[str, str]] = {}
+    for name in tensor_names:
+        role = _normalize_imatrix_role(str(name))
+        if role.endswith(".ffn_gate_exps"):
+            pair_slots.setdefault(role[: -len(".ffn_gate_exps")], {})["gate"] = str(name)
+        elif role.endswith(".ffn_up_exps"):
+            pair_slots.setdefault(role[: -len(".ffn_up_exps")], {})["up"] = str(name)
+    out: list[tuple[str, str]] = []
+    for lkey in sorted(pair_slots.keys()):
+        sl = pair_slots[lkey]
+        if "gate" in sl and "up" in sl:
+            out.append((sl["gate"], sl["up"]))
+    return out
+
+
 def allocate_model_tiers_knapsack(
     tensors: dict[str, np.ndarray],
     target_bpw: float,
@@ -2439,8 +2481,9 @@ def allocate_model_tiers_knapsack(
     damping: float = DEFAULT_IMATRIX_DAMPING,
 ) -> dict[str, object]:
     """Evaluate per-tensor VTQ distortion across `candidate_tiers` (weighted by `imatrix_map` when supplied,
-    or exact Frobenius distortion when data-free) and solve the Pareto-optimal per-tensor tier assignment
-    meeting `target_bpw`."""
+    or exact Frobenius distortion when data-free) and solve the mixed-tier assignment meeting `target_bpw`.
+    When `tied_groups` is `None` (default), paired MoE `(ffn_gate_exps, ffn_up_exps)` tensors in the same layer
+    are automatically tied; pass `tied_groups=[]` to disable automatic MoE pairing."""
     if not tensors:
         raise ValueError("allocate_model_tiers_knapsack requires non-empty tensors dict")
     if not math.isfinite(target_bpw) or target_bpw <= 0.0:
@@ -2486,8 +2529,9 @@ def allocate_model_tiers_knapsack(
 
     grouped_seen: set[str] = set()
     items: list[KnapsackItem] = []
-    if tied_groups:
-        for grp in tied_groups:
+    effective_groups = default_moe_tied_groups(list(tensors.keys())) if tied_groups is None else tied_groups
+    if effective_groups:
+        for grp in effective_groups:
             valid_m = tuple(m for m in grp if m in tensors)
             if not valid_m:
                 continue

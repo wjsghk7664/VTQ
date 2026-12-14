@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import itertools
+import struct
 import json
 import math
 import os
@@ -511,6 +512,47 @@ class TestVTQ11Suite(unittest.TestCase):
             # Unrouted expert 2 must receive positive sanitized fallback (not zeros!):
             self.assertTrue(np.all(res_dn_g[2] > 0.0))
 
+            # Verify upstream llama.cpp imatrix-loader required GGUF metadata keys & exact types:
+            raw_g = gguf_p.read_bytes()
+            _, n_t_g, n_kv_g = struct.unpack_from("<IQQ", raw_g, 4)
+            self.assertEqual(n_t_g, 4)
+            p_g = 24
+            kv_parsed: dict[str, tuple[int, object]] = {}
+            for _ in range(n_kv_g):
+                (kl,) = struct.unpack_from("<Q", raw_g, p_g)
+                p_g += 8
+                k_str = raw_g[p_g : p_g + kl].decode("utf-8")
+                p_g += kl
+                (vt_g,) = struct.unpack_from("<I", raw_g, p_g)
+                p_g += 4
+                if vt_g == 4:
+                    (val_g,) = struct.unpack_from("<I", raw_g, p_g)
+                    p_g += 4
+                elif vt_g == 8:
+                    (sl,) = struct.unpack_from("<Q", raw_g, p_g)
+                    p_g += 8
+                    val_g = raw_g[p_g : p_g + sl].decode("utf-8")
+                    p_g += sl
+                elif vt_g == 9:
+                    et_g, cnt_g = struct.unpack_from("<IQ", raw_g, p_g)
+                    p_g += 12
+                    elems_g = []
+                    for _ in range(cnt_g):
+                        self.assertEqual(et_g, 8)
+                        (sl,) = struct.unpack_from("<Q", raw_g, p_g)
+                        p_g += 8
+                        elems_g.append(raw_g[p_g : p_g + sl].decode("utf-8"))
+                        p_g += sl
+                    val_g = (et_g, elems_g)
+                else:
+                    self.fail(f"Unexpected GGUF KV type {vt_g} for {k_str}")
+                kv_parsed[k_str] = (vt_g, val_g)
+            self.assertEqual(kv_parsed.get("general.type"), (8, "imatrix"))
+            self.assertEqual(kv_parsed.get("general.architecture"), (8, "imatrix"))
+            self.assertEqual(kv_parsed.get("imatrix.chunk_count"), (4, 25))
+            self.assertEqual(kv_parsed.get("imatrix.chunk_size"), (4, 512))
+            self.assertEqual(kv_parsed.get("imatrix.datasets"), (9, (8, ["vtq_calib"])))
+
             # 3. JSON, NPY, NPZ:
             js_p = td_p / "imat.json"
             js_p.write_text(json.dumps({"tensors": {"blk.1.attn_q.weight": h_1d.tolist()}}), encoding="utf-8")
@@ -834,6 +876,18 @@ class TestVTQ11Suite(unittest.TestCase):
             true_err = float(np.sum(((w2.astype(np.float64) - rec2.astype(np.float64)) ** 2) * h2))
             prof_err = float(ks_alloc["per_tensor_distortions"][tname][vt_sel])
             self.assertAlmostEqual(prof_err, true_err, places=9)
+
+        # Verify default MoE gate/up auto-tying in Python allocate_model_tiers_knapsack API when tied_groups is omitted:
+        t_gu_auto = {
+            "blk.0.ffn_gate_exps.weight": rng.normal(0.0, 0.8, size=(2, 4, 128)).astype(np.float32),
+            "blk.0.ffn_up_exps.weight": rng.normal(0.0, 0.05, size=(2, 4, 128)).astype(np.float32),
+            "blk.0.ffn_down_exps.weight": rng.normal(0.0, 0.2, size=(2, 4, 128)).astype(np.float32),
+        }
+        ks_gu_auto = vc.allocate_model_tiers_knapsack(t_gu_auto, 2.50)
+        self.assertEqual(
+            ks_gu_auto["tensor_tiers"]["blk.0.ffn_gate_exps.weight"],
+            ks_gu_auto["tensor_tiers"]["blk.0.ffn_up_exps.weight"],
+        )
 
         # 5. Pre-quantized heterogeneous MoE gate tiers (T3 in blk.0, T4 in blk.1) with BF16 up siblings in --knapsack:
         with tempfile.TemporaryDirectory() as td:
