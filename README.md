@@ -1,8 +1,10 @@
 # VTQ — Volta Tensor-Core Lattice Quantization (`sm_70`)
 
-**Language**: English | [한국어](README.ko.md) &nbsp;·&nbsp; **Specification**: [FORMAT.md](FORMAT.md) | [FORMAT.ko.md](FORMAT.ko.md) &nbsp;·&nbsp; **License**: [Apache-2.0](LICENSE)
+**Language**: English | [한국어](README.ko.md) &nbsp;·&nbsp; **Specification**: [FORMAT.md](FORMAT.md) | [FORMAT.ko.md](FORMAT.ko.md) &nbsp;·&nbsp; **Production Runtime**: [VoltaXceed](https://github.com/wjsghk7664/VoltaXceed) &nbsp;·&nbsp; **License**: [Apache-2.0](LICENSE)
 
 **VTQ** is a clean-room, first-principles weight quantization format, header-only C++17/CUDA `sm_70` decoder library, and multi-GPU GGUF v3 conversion engine engineered specifically for the **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)** microarchitecture.
+
+> **Volta `sm_70` Ecosystem & `1,002.26 tok/s` Live V100 Showcase**: **[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** executes `VTQ 1.0` GGUF v3 shards directly on Volta `HMMA.884` Tensor Cores (`0-ULP` FP16 reconstruction, zero SMEM staging), reaching **`1,002.26 tok/s` single-stream (`886.28 tok/s` 100% strict lossless `--no-relax`, `invariance_mismatches = 0`)** and **`2,356.96 tok/s` `C=16` steady (`2,473.94 tok/s` overlap)** on `6× Tesla V100-SXM2-16GB` (`ECC DBE = 0, SBE = 0`, verified with **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)**) using **[karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)** (full `2.2 → 5.1 bpw` pre-quantized ladder available via `vx pull qwen4-vtq-5.1bpw`).
 
 ---
 
@@ -71,7 +73,7 @@ Evaluated on heavy-tailed LLM MoE weights (`kurtosis = 92.8`, correlated channel
 
 ## Empirical Volta `sm_70` Benchmark: `VTQ-5.1bpw` vs `FITQ-5.1bpw`
 
-Measured apples-to-apples on **`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: 1053 MHz HBM2`, `GPU B: 1080 MHz HBM2`, `350 W` power limit so `sw_power_cap` throttling is `< 1%`, `30–53°C`, `ECC DBE = 0`) running **`Qwen4-35B-A3B-KO` (`5.1bpw`)** in **2-GPU Tensor+Expert Parallel (`TP-2`, 100% VRAM resident)** with **`DFlash2-B16`** (`rows=16`, Best-of-3 excluding warmup, `256` tokens, `ctx=4096`).
+Measured apples-to-apples in **[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** on **`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: 1053 MHz HBM2`, `GPU B: 1080 MHz HBM2`, `350 W` power limit so `sw_power_cap` throttling is `< 1%`, `30–53°C`, `ECC DBE = 0`) running **`Qwen4-35B-A3B-KO` (`5.1bpw`)** in **2-GPU Tensor+Expert Parallel (`TP-2`, 100% VRAM resident)** with **`DFlash2-B16`** (`rows=16`, Best-of-3 excluding warmup, `256` tokens, `ctx=4096`). *(Scaling up to `6× V100-SXM2-16GB` in VoltaXceed reaches `1,002.26 tok/s` single-stream and `2,356.96 tok/s` `C=16` steady with [`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw).)*
 
 ### 1. `DFlash2-B16` Full-Acceleration (`--relax 0.30`, `pf_hi`, `T=0.0`, `C=1`)
 

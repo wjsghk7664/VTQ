@@ -1,8 +1,10 @@
 # VTQ — Volta Tensor-Core 격자 양자화 (`sm_70`)
 
-**언어**: [English](README.md) | 한국어 &nbsp;·&nbsp; **포맷 명세**: [FORMAT.ko.md](FORMAT.ko.md) | [FORMAT.md](FORMAT.md) &nbsp;·&nbsp; **라이선스**: [Apache-2.0](LICENSE)
+**언어**: [English](README.md) | 한국어 &nbsp;·&nbsp; **포맷 명세**: [FORMAT.ko.md](FORMAT.ko.md) | [FORMAT.md](FORMAT.md) &nbsp;·&nbsp; **추론 엔진**: [VoltaXceed](https://github.com/wjsghk7664/VoltaXceed) &nbsp;·&nbsp; **라이선스**: [Apache-2.0](LICENSE)
 
 **VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 마이크로아키텍처 전용으로 제1원리(First Principles)부터 클린룸 설계·구현된 가중치 양자화 포맷이자, 헤더 온리 C++17/CUDA `sm_70` 디코더 라이브러리 및 멀티 GPU GGUF v3 변환 엔진입니다.
+
+> **Volta `sm_70` 생태계 & Tesla V100 `1,002.26 tok/s` 실기 쇼케이스**: 전용 추론 엔진 **[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)**는 `VTQ 1.0` GGUF v3 샤드를 Volta `HMMA.884` Tensor Core에서 `0-ULP` 직결 디코딩하여, **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)** 무플래싱 안전 언락(`ECC DBE = 0, SBE = 0`)이 적용된 `6× Tesla V100-SXM2-16GB`에서 **[karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)** 기준 **단일 스트림 `1,002.26 tok/s`(100% 엄격 무손실 `--no-relax` `886.28 tok/s`, 불변성 불일치 `0`)** 및 **`C=16` `2,356.96 tok/s` steady (`2,473.94 tok/s` overlap)**를 달성합니다(`2.2 → 5.1 bpw` 전 구간 사전 양자화 모델은 `vx pull qwen4-vtq-5.1bpw`로 즉시 다운로드 가능).
 
 ---
 
@@ -71,7 +73,7 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 
 ## Volta `sm_70` 동일 조건 실측 비교: `VTQ-5.1bpw` vs `FITQ-5.1bpw`
 
-**`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: HBM2 1053 MHz`, `GPU B: HBM2 1080 MHz`, 전력 제한 스로틀링 배제를 위한 **`350 W`** 설정으로 디코딩 구간 `sw_power_cap < 1%`, 구동 온도 `30–53°C`, `ECC DBE = 0`) 환경에서 **`Qwen4-35B-A3B-KO` (`5.1bpw`)** 모델을 **2-GPU 텐서·전문가 병렬(`TP-2`, 100% VRAM 상주)** 및 **`DFlash2-B16`**(`rows=16`, 워밍업 제외 3회 측정 Best-of-3, `256` 토큰, `ctx=4096`) 동일 조건으로 비교 측정한 결과입니다.
+**[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** 추론 엔진 및 **`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: HBM2 1053 MHz`, `GPU B: HBM2 1080 MHz`, 전력 제한 스로틀링 배제를 위한 **`350 W`** 설정으로 디코딩 구간 `sw_power_cap < 1%`, 구동 온도 `30–53°C`, `ECC DBE = 0`) 환경에서 **`Qwen4-35B-A3B-KO` (`5.1bpw`)** 모델을 **2-GPU 텐서·전문가 병렬(`TP-2`, 100% VRAM 상주)** 및 **`DFlash2-B16`**(`rows=16`, 워밍업 제외 3회 측정 Best-of-3, `256` 토큰, `ctx=4096`) 동일 조건으로 비교 측정한 결과입니다. *(`6× V100-SXM2-16GB` 확장 시 [`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)로 단일 스트림 `1,002.26 tok/s` 및 `C=16` `2,356.96 tok/s` steady 달성.)*
 
 ### 1. `DFlash2-B16` 풀가속 (`--relax 0.30`, `pf_hi`, `T=0.0`, `C=1`)
 
