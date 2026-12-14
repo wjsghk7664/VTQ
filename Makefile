@@ -22,6 +22,7 @@ host-test: vtq_host_test
 
 py-test:
 	python3 python/vtq_codec.py --self-test
+	python3 tests/test_vtq_1_1.py
 
 test: host-test py-test
 	@if [ -x ./vtq_enc_test ]; then ./vtq_enc_test; fi

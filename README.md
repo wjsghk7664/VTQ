@@ -2,7 +2,7 @@
 
 **Language**: English | [한국어](README.ko.md) &nbsp;·&nbsp; **Specification**: [FORMAT.md](FORMAT.md) | [FORMAT.ko.md](FORMAT.ko.md) &nbsp;·&nbsp; **License**: [Apache-2.0](LICENSE)
 
-**VTQ** is a clean-room, first-principles weight quantization format, header-only C++17/CUDA `sm_70` decoder library, and multi-GPU GGUF v3 conversion engine engineered specifically for the **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)** microarchitecture.
+**VTQ** is a clean-room, first-principles weight quantization format (`VTQ 1.0` wire specification + **`VTQ 1.1` importance-weighted & Pareto-knapsack encoder**), header-only C++17/CUDA `sm_70` decoder library, and multi-GPU GGUF v3 conversion engine engineered specifically for the **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)** microarchitecture.
 
 ---
 
@@ -46,6 +46,57 @@ Post-Volta lattice/trellis quantization formats (such as Ampere-targeted `INT8` 
 | `67` | `VTQ_T3P5` | `58 B` | `464 B` (`16B d + 448B`) | `3.625` | `~18.9 dB` | `112 bits` (`LDG.64 + LDG.32 + u16`: `4 × 28b` `CCE8-B4/B3`) |
 | `68` | `VTQ_T4` | `66 B` | `528 B` (`16B d + 512B`) | `4.125` | `~22.3 dB` | `128 bits` (`1× LDG.128`: `4 × 32b` `CCE8-B4`) |
 | `69` | `VTQ_T5` | `82 B` | `656 B` (`16B d + 640B`) | `5.125` | `~28.4 dB` | `160 bits` (`LDG.128 + LDG.32`: `4 × 40b` `CCE8-B5`) |
+
+---
+
+## What's New in `VTQ 1.1`: Zero-Overhead `--imatrix` & `--knapsack` Bit Allocation
+
+**`VTQ 1.1`** upgrades the quantization solver and model-level bit allocator while maintaining **100.0% wire-format compatibility** with GGUF types `64..69` (`VTQ_T2 .. VTQ_T5`):
+- **`0` extra metadata bytes & `0` runtime kernel changes**: `include/vtq/vtq.h` and existing `sm_70` HMMA inference kernels execute `VTQ 1.1` checkpoints at identical peak speed and bit-exactness.
+- **`100%` backward-compatible CLI**: omitting `--imatrix` and `--knapsack` preserves exact `VTQ 1.0` conversion behavior and manifests.
+
+### 1. Kronecker-Hadamard `R_64` Activation-Weighted Lattice Search (`--imatrix`)
+
+Given per-channel input activation second moments $h_k = \mathbb{E}[x_k^2] > 0$ (loaded from `llama.cpp` `imatrix.dat`, GGUF `imatrix` `*.in_sum2` / `*.counts`, or `.json` / `.npy` / `.npz` in 1D `(K,)` or 2D `(n_experts, K)` MoE layout), `VTQ 1.1` directly minimizes expected layer-output reconstruction error:
+
+$$\mathbb{E}\!\left[\|(W - \hat{W})x\|_2^2\right] = \|(W - \hat{W})\operatorname{diag}(\sqrt{h})\|_F^2 = \sum_b \|(u_b - d_b \hat{u}_b)\|_{G_b}^2, \quad G_b = R_{64}\operatorname{diag}(h_b)R_{64}^\top$$
+
+Because every entry of $R_{64} = \frac{1}{8} H_{64} D(s_{64})$ has uniform magnitude $\frac{1}{8}$, every diagonal entry of $G_b$ collapses to the scalar mean $\bar{h}_b = \frac{1}{64}\sum_{k=0}^{63} h_{b,k}$ — making naive diagonal weighting in rotated space mathematically equivalent to unweighted quantization. Instead, `VTQ 1.1` exploits the Kronecker factorization $H_{64} = H_8 \otimes H_8 = H_4 \otimes H_{16}$ and $s_k^2 = 1$:
+- **Exact $G_8$ Gosset $E_8$ Parity-Codebook Re-Ranking**: Every 8D step sub-metric diagonalizes analytically as $G_8 = \frac{1}{8} H_8 \operatorname{diag}(\bar{h}^{\text{mod8}}) H_8$ where $\bar{h}^{\text{mod8}}_j = \frac{1}{8}\sum_{c=0}^7 h_{8c+j}$, enabling fast pre-screened parity-codebook candidate re-ranking and 4-state trellis DP under exact intra-step off-diagonal coupling.
+- **Analytical $G_{16}^{-1}$ Slice-32 Block Coordinate Descent (BCD)**: Every 16D half-slice block has closed-form inverse $G_{16}^{-1} = \frac{1}{16} H_{16} \operatorname{diag}(1/\bar{h}^{\text{mod16}}) H_{16}$, allowing register-resident Gauss-Seidel BCD across coupled 8D steps inside each 32-weight slice (`0 B` local-memory spill on `sm_70`).
+- **Closed-Form Input-Space Weighted FP16 Scale**: After rotating $\hat{u}$ back via $q = R_{64}^\top \hat{u}$, each 128-element superblock receives the exact activation-weighted scale $d^* = \operatorname{fp16}\!\left(\frac{\sum_{k=0}^{127} h_k w_k q_k}{\sum_{k=0}^{127} h_k q_k^2}\right)$.
+
+Verified on **`NVIDIA Tesla V100-SXM2-16GB` (`sm_70`)** via `./vtq_enc_test 0` (`M=512, K=1024`, heavy-tailed channel activation spectrum):
+
+| GGUF ID | Format (`bpw`) | `VTQ 1.0` `h-SQNR` | `VTQ 1.1 --imatrix` `h-SQNR` | Single-Tensor `h-SQNR` Gain |
+| :---: | :--- | :---: | :---: | :---: |
+| `64` | `VTQ_T2` (`2.125`) | `10.63 dB` | **`19.14 dB`** | **`+8.50 dB`** |
+| `65` | `VTQ_T2P5` (`2.625`) | `13.74 dB` | **`21.89 dB`** | **`+8.14 dB`** |
+| `66` | `VTQ_T3` (`3.125`) | `16.10 dB` | **`25.05 dB`** | **`+8.96 dB`** |
+| `67` | `VTQ_T3P5` (`3.625`) | `18.85 dB` | **`27.84 dB`** | **`+8.99 dB`** |
+| `68` | `VTQ_T4` (`4.125`) | `22.54 dB` | **`31.13 dB`** | **`+8.59 dB`** |
+| `69` | `VTQ_T5` (`5.125`) | `29.00 dB` | **`37.21 dB`** | **`+8.21 dB`** |
+
+### 2. Sensitivity-Guided Optimal Mixed-Tier Knapsack Allocation (`--knapsack` / `--target-bpw`)
+
+Instead of relying solely on fixed regex/role tables, `--knapsack` evaluates each quantizable tensor's true reconstruction distortion $E_i(t)$ across all 6 tiers $t \in \{\text{T2, T2P5, T3, T3P5, T4, T5}\}$ (`imatrix`-weighted when `--imatrix` is provided, or Frobenius distortion when data-free) against byte cost $B_i(t)$:
+- **Exact `8 B`-GCD Dynamic Programming + Lagrangian Convex-Hull Fallback**: Because all VTQ 128-element block sizes (`34, 42, 50, 58, 66, 82 B`) differ from `VTQ_T2` by integer multiples of `8 B`, factoring $\gcd_g(8 \cdot N_{\text{blocks},g})$ yields an exact 1D Multi-Choice Knapsack DP table solved in milliseconds (with Lagrangian lower-convex-hull + integer slack refinement for huge prime-GCD grids).
+- **Automatic MoE `gate/up` Pairing**: Paired `(blk.L.ffn_gate_exps, blk.L.ffn_up_exps)` tensors in each layer are automatically tied into a joint knapsack decision item, preserving co-tiered fused `gate+up` kernel invariants while freely adapting bitrates across layers and `ffn_down_exps`.
+
+### 3. Reproducible Multi-Layer MoE Quality Benchmark (`tests/test_vtq_1_1.py --benchmark`)
+
+Measured on a 4-layer Pre-RMSNorm SwiGLU MoE trunk (`12` quantizable 3D expert tensors, heavy-tailed weights + power-law channel activation variance + depth sensitivity) at **strictly identical byte budgets (`bpw`)**:
+
+| Byte Budget (`bpw`) | Method | `h-SQNR` (`dB`) | Multi-Layer Output `MSE` | Softmax `KL-Div` (`nats`) |
+| :---: | :--- | :---: | :---: | :---: |
+| **`2.458 bpw`**<br>*(Sub-`T2P5`)* | `VTQ 1.0` Baseline<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(Fixed Tier)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `12.55 dB`<br>`12.61 dB`<br>`21.96 dB`<br>**`25.91 dB` (`+13.36 dB`)** | `3.597e+00`<br>`2.591e+00`<br>`8.390e-01`<br>**`2.124e-01` (`16.9×` lower)** | `3.359e-01`<br>`2.629e-01`<br>`8.419e-02`<br>**`3.622e-02` (`9.3×` lower)** |
+| **`2.792 bpw`**<br>*(`2.8bpw` Preset)* | `VTQ 1.0` Baseline<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(Fixed Tier)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `14.68 dB`<br>`14.99 dB`<br>`24.54 dB`<br>**`28.99 dB` (`+14.31 dB`)** | `2.070e+00`<br>`1.363e+00`<br>`4.244e-01`<br>**`1.189e-01` (`17.4×` lower)** | `2.378e-01`<br>`1.395e-01`<br>`4.838e-02`<br>**`1.890e-02` (`12.6×` lower)** |
+| **`3.292 bpw`**<br>*(`3.4bpw` Preset)* | `VTQ 1.0` Baseline<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(Fixed Tier)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `17.65 dB`<br>`16.83 dB`<br>`27.57 dB`<br>**`32.50 dB` (`+14.85 dB`)** | `1.062e+00`<br>`1.132e+00`<br>`1.850e-01`<br>**`5.613e-02` (`18.9×` lower)** | `1.028e-01`<br>`1.355e-01`<br>`2.776e-02`<br>**`9.780e-03` (`10.5×` lower)** |
+| **`3.625 bpw`**<br>*(`3.7bpw` Preset)* | `VTQ 1.0` Baseline<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(Fixed Tier)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `18.73 dB`<br>`19.47 dB`<br>`29.64 dB`<br>**`34.60 dB` (`+15.87 dB`)** | `8.430e-01`<br>`6.140e-01`<br>`1.355e-01`<br>**`3.796e-02` (`22.2×` lower)** | `1.010e-01`<br>`5.774e-02`<br>`2.258e-02`<br>**`6.873e-03` (`14.7×` lower)** |
+| **`4.125 bpw`**<br>*(`4.2bpw` Preset)* | `VTQ 1.0` Baseline<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(Fixed Tier)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `22.66 dB`<br>`23.36 dB`<br>`32.86 dB`<br>**`36.98 dB` (`+14.32 dB`)** | `4.488e-01`<br>`1.719e-01`<br>`6.140e-02`<br>**`2.442e-02` (`18.4×` lower)** | `3.153e-02`<br>`2.333e-02`<br>`9.059e-03`<br>**`4.889e-03` (`6.5×` lower)** |
+| **`4.458 bpw`**<br>*(`4.5bpw` Preset)* | `VTQ 1.0` Baseline<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(Fixed Tier)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `25.63 dB`<br>`23.43 dB`<br>`33.95 dB`<br>**`38.10 dB` (`+12.47 dB`)** | `3.587e-01`<br>`1.548e-01`<br>`5.732e-02`<br>**`1.961e-02` (`18.3×` lower)** | `2.449e-02`<br>`2.067e-02`<br>`8.198e-03`<br>**`2.981e-03` (`8.2×` lower)** |
+
+> *Note on Data-Free `--knapsack`*: Without `--imatrix`, the knapsack solver minimizes unweighted Frobenius error $\|W - \hat{W}\|_F^2$, which lowers Output MSE at `2.46, 2.79, 3.63, 4.13, 4.46 bpw` whenever weight norm aligns with layer sensitivity, whereas at `3.29 bpw` the static heuristic's bias toward `ffn_down_exps` slightly outperforms unweighted norm allocation under strongly anisotropic activations. Providing `--imatrix` informs both the inner lattice search and the outer knapsack distortion table of actual channel activation energy, delivering **`+12.5 to +15.9 dB` `h-SQNR` and `16.9× to 22.2×` lower Output MSE** across every bitrate (`VTQ 1.1 @ 2.458 bpw` surpasses uncalibrated `VTQ 1.0 @ 4.458 bpw` at **`-44.9%` smaller byte size**).
 
 ---
 
@@ -116,11 +167,12 @@ Measured apples-to-apples on **`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: 1053
 
 ```text
 vtq/
-├── include/vtq/vtq.h          # Header-only C++17 host & CUDA sm_70 VTQ 1.0 codec + Quadpair swizzler
-├── src/vtq_encoder_sm70.cu    # Multi-GPU Volta CUDA encoder (BF16/FP16/FP32/Q8_0 + Cholesky LDLQ) & C ABI
-├── python/vtq_codec.py        # Clean-room NumPy reference encoder/decoder (Layer-1/Layer-2 + LDLQ)
-├── tools/convert_qwen4_vtq.py # Low-RAM streaming BF16/FP16/FP32/Q8_0 GGUF -> sharded VTQ 1.0 GGUF v3 converter
+├── include/vtq/vtq.h          # Header-only C++17 host & CUDA sm_70 VTQ 1.0 wire codec + Quadpair swizzler
+├── src/vtq_encoder_sm70.cu    # Multi-GPU Volta CUDA encoder (VTQ 1.0 + VTQ 1.1 --imatrix / eval + LDLQ) & C ABI
+├── python/vtq_codec.py        # Clean-room NumPy reference codec, imatrix loader, G8/G16 solver & knapsack DP
+├── tools/convert_qwen4_vtq.py # Low-RAM streaming GGUF -> sharded VTQ 1.0 / 1.1 (--imatrix, --knapsack) converter
 ├── tests/vtq_host_test.cpp    # Pure C++17 host verification + Python<->C++ canonical parity test
+├── tests/test_vtq_1_1.py      # VTQ 1.1 wire-compat, imatrix parser, knapsack optimality & MoE quality benchmark
 ├── FORMAT.md / FORMAT.ko.md   # Normative binary specification (English / Korean)
 ├── CMakeLists.txt / Makefile  # CMake & Make build definitions (CUDA sm_70 + host-only mode)
 └── LICENSE                    # Apache-2.0 License
@@ -134,6 +186,7 @@ vtq/
 
 ```bash
 python3 python/vtq_codec.py --self-test
+python3 tests/test_vtq_1_1.py --benchmark
 
 cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF
 cmake --build build --parallel
@@ -142,7 +195,7 @@ ctest --test-dir build --output-on-failure
 
 ### 2. Build Volta `sm_70` CUDA Encoder Library & GPU Self-Test
 
-Exports `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, and `vtq128_encode_f32_ldlq` via `extern "C"`:
+Exports `vtq128_encode_{bf16,f16,f32,q8_0}`, `vtq128_encode_{bf16,f16,f32,q8_0}_imatrix`, `vtq128_eval_{bf16,f16,f32,q8_0}`, and `vtq128_encode_f32_ldlq` via `extern "C"`:
 
 ```bash
 # Via Make:
@@ -153,13 +206,25 @@ make all
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=70
 cmake --build build --parallel
 ./build/vtq_enc_test 0
+ctest --test-dir build --output-on-failure
 ```
 
-### 3. Convert a `BF16` / `FP16` / `Q8_0` GGUF Master to Multi-Shard `VTQ 1.0` GGUF v3
+### 3. Convert a `BF16` / `FP16` / `Q8_0` GGUF Master to Multi-Shard `VTQ 1.0 / 1.1` GGUF v3
 
 Passing the first shard (`*-00001-of-0000N.gguf`) automatically discovers sibling shards and streams conversion shard-by-shard with bounded host RAM:
 
 ```bash
+# VTQ 1.1 Importance-Weighted + Pareto-Optimal Mixed-Tier Knapsack (e.g. 2.8, 3.4, 3.7, 4.2, 4.5, 5.1 bpw):
+python3 tools/convert_qwen4_vtq.py \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
+  --lib ./libvtq_enc.so \
+  --imatrix /path/to/imatrix.gguf \
+  --knapsack \
+  --target-bpw 3.4 \
+  --out-dir /path/to/output-VTQ-3.4bpw \
+  --gpus 0,1,2,3
+
+# Data-free VTQ 1.0 preset conversion (100% backward-compatible default when --imatrix / --knapsack are omitted):
 python3 tools/convert_qwen4_vtq.py \
   --src /path/to/model-BF16-00001-of-00004.gguf \
   --lib ./libvtq_enc.so \
@@ -182,6 +247,6 @@ python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.
 
 ## Clean-Room Provenance & License
 
-**VTQ 1.0** is an original specification and clean-room implementation built solely on classical public-domain mathematics (Sylvester Walsh-Hadamard transforms, the 8D Gosset $E_8$ lattice and Conway & Sloane 1982 nearest-point decoding, Lloyd-Max quantization, and Cholesky LDL error feedback) and public NVIDIA Volta `sm_70` PTX ISA hardware semantics.
+**VTQ (`1.0` wire specification & `1.1` importance-weighted / knapsack encoder)** is an original specification and clean-room implementation built solely on classical public-domain mathematics (Sylvester & Kronecker Walsh-Hadamard transforms, the 8D Gosset $E_8$ lattice and Conway & Sloane 1982 nearest-point decoding, Lloyd-Max quantization, Multi-Choice Knapsack dynamic programming / Lagrangian duality, and Cholesky LDL error feedback) and public NVIDIA Volta `sm_70` PTX ISA hardware semantics.
 
 Released under the **[Apache License, Version 2.0](LICENSE)**.

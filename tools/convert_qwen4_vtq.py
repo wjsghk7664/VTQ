@@ -125,6 +125,45 @@ ENCODER_SYMBOLS = {
     30: "vtq128_encode_bf16",
 }
 
+IMATRIX_ENCODER_SYMBOLS = {
+    0:  "vtq128_encode_f32_imatrix",
+    1:  "vtq128_encode_f16_imatrix",
+    8:  "vtq128_encode_q8_0_imatrix",
+    30: "vtq128_encode_bf16_imatrix",
+}
+
+EVAL_SYMBOLS = {
+    0:  "vtq128_eval_f32",
+    1:  "vtq128_eval_f16",
+    8:  "vtq128_eval_q8_0",
+    30: "vtq128_eval_bf16",
+}
+
+DENSE_GU_ROLE_SUFFIXES = (
+    ".attn_q",
+    ".attn_k",
+    ".attn_v",
+    ".attn_qkv",
+    ".ffn_gate",
+    ".ffn_up",
+    ".ffn_gate_up",
+    ".ffn_gate_shexp",
+    ".ffn_up_shexp",
+)
+DENSE_DN_ROLE_SUFFIXES = (
+    ".attn_output",
+    ".ffn_down",
+    ".ffn_down_shexp",
+)
+
+
+def _get_vtq_codec_module():
+    py_dir = str(Path(__file__).resolve().parent.parent / "python")
+    if py_dir not in sys.path:
+        sys.path.insert(0, py_dir)
+    import vtq_codec as vc
+    return vc
+
 TIERS = {
     "2.2bpw": {"gu": 64, "dn": 64},
     "2.8bpw": {"gu": 65, "dn": 66},
@@ -1950,17 +1989,41 @@ def write_gguf_shard(path: Path, kvs: list, tensors_meta: list, write_payload_fn
         os.fsync(out.fileno())
 
 
+def _is_dense_gu_tensor(name: str) -> bool:
+    role = _canonical_tensor_role(name)
+    return role.startswith("blk.") and role.endswith(DENSE_GU_ROLE_SUFFIXES)
+
+
+def _is_dense_dn_tensor(name: str) -> bool:
+    role = _canonical_tensor_role(name)
+    return role.startswith("blk.") and role.endswith(DENSE_DN_ROLE_SUFFIXES)
+
+
 def classify_moe_tensor(
-    name: str, src_type: int, dims: tuple[int, ...], tier_cfg: dict, preserve_prefixes: tuple[str, ...]
+    name: str,
+    src_type: int,
+    dims: tuple[int, ...],
+    tier_cfg: dict,
+    preserve_prefixes: tuple[str, ...],
+    *,
+    include_dense: bool = False,
 ) -> int:
     if _matches_preserve_prefix(name, preserve_prefixes):
         return src_type
     is_gu = _is_moe_gu_tensor(name)
     is_dn = _is_moe_dn_tensor(name)
+    is_dense_cand = False
+    if not (is_gu or is_dn) and include_dense and len(dims) == 2:
+        if _is_dense_gu_tensor(name):
+            is_gu = True
+            is_dense_cand = True
+        elif _is_dense_dn_tensor(name):
+            is_dn = True
+            is_dense_cand = True
     if is_gu or is_dn:
         target_vtq = tier_cfg["gu"] if is_gu else tier_cfg["dn"]
         if not dims or (dims[0] % 128 != 0):
-            if src_type in VTQ_INFO and src_type != target_vtq:
+            if not is_dense_cand and src_type in VTQ_INFO and src_type != target_vtq:
                 raise ValueError(
                     f"MoE tensor {name!r} has invalid VTQ shape {dims} for requested tier ({VTQ_INFO[target_vtq][0]})"
                 )
@@ -1971,7 +2034,7 @@ def classify_moe_tensor(
             if src_type == target_vtq:
                 return src_type
             raise ValueError(
-                f"Unsupported re-quantization of MoE tensor {name!r} from {VTQ_INFO[src_type][0]} to "
+                f"Unsupported re-quantization of tensor {name!r} from {VTQ_INFO[src_type][0]} to "
                 f"{VTQ_INFO[target_vtq][0]}; provide an unquantized/Q8_0 source or matching --tier"
             )
         # Preserve non-VTQ pre-quantized GGML MoE tensors (e.g. mixed Q8_0 + IQ4_NL checkpoints) as passthrough:
@@ -2024,6 +2087,171 @@ def bind_encoder_lib(lib_path: str, required_src_types: set[int] | None = None):
         fn.restype = ctypes.c_int
         fns[src_t] = fn
     return lib, fns
+
+
+def bind_encoder_lib_v11(
+    lib_path: str,
+    required_src_types: set[int],
+    *,
+    need_imatrix_types: set[int] | None = None,
+    need_eval_types: set[int] | None = None,
+):
+    lib, enc_fns = bind_encoder_lib(lib_path, required_src_types)
+    imat_sig = [
+        ctypes.c_int,                     # gpu_id
+        ctypes.c_int,                     # type
+        ctypes.c_void_p,                  # src_host
+        ctypes.c_int64,                   # n_blocks
+        ctypes.c_int,                     # k_cols
+        ctypes.c_int64,                   # rows_per_group
+        ctypes.c_int,                     # n_groups
+        ctypes.POINTER(ctypes.c_float),   # imatrix_host
+        ctypes.c_void_p,                  # out_host (nullable for distortion eval)
+        ctypes.POINTER(ctypes.c_double),  # out_weighted_err
+        ctypes.POINTER(ctypes.c_double),  # out_weighted_sig
+    ]
+    eval_sig = [
+        ctypes.c_int,                     # gpu_id
+        ctypes.c_int,                     # type
+        ctypes.c_void_p,                  # src_host
+        ctypes.c_int64,                   # n_blocks
+        ctypes.POINTER(ctypes.c_double),  # out_err
+        ctypes.POINTER(ctypes.c_double),  # out_sig
+    ]
+    imat_fns = {}
+    for src_t in sorted(need_imatrix_types or ()):
+        fn = getattr(lib, IMATRIX_ENCODER_SYMBOLS[src_t])
+        fn.argtypes = imat_sig
+        fn.restype = ctypes.c_int
+        imat_fns[src_t] = fn
+    eval_fns = {}
+    for src_t in sorted(need_eval_types or ()):
+        fn = getattr(lib, EVAL_SYMBOLS[src_t])
+        fn.argtypes = eval_sig
+        fn.restype = ctypes.c_int
+        eval_fns[src_t] = fn
+    return lib, enc_fns, imat_fns, eval_fns
+
+
+def _unpack_ggml_raw_to_f32(raw_bytes: bytes | memoryview, src_type: int, m_rows: int, k_cols: int):
+    """Unpack contiguous raw `F32`, `F16`, `BF16`, or `Q8_0` tensor bytes into an `[m_rows, k_cols]` float32 array."""
+    import numpy as np
+
+    if src_type == 0:  # F32
+        return np.frombuffer(raw_bytes, dtype="<f4").reshape(m_rows, k_cols).astype(np.float32, copy=True)
+    if src_type == 1:  # F16
+        return np.frombuffer(raw_bytes, dtype="<f2").reshape(m_rows, k_cols).astype(np.float32)
+    if src_type == 30:  # BF16
+        u16 = np.frombuffer(raw_bytes, dtype="<u2")
+        return (u16.astype(np.uint32) << 16).view("<f4").reshape(m_rows, k_cols).copy()
+    if src_type == 8:  # Q8_0 (34 B per 32 elements: [2B fp16 d][32B int8 qs])
+        blks = np.frombuffer(raw_bytes, dtype=np.uint8).reshape(-1, 34)
+        d = blks[:, 0:2].copy().view("<f2").astype(np.float32)
+        qs = blks[:, 2:34].view(np.int8).astype(np.float32)
+        return (d * qs).reshape(m_rows, k_cols)
+    raise ValueError(f"Unsupported source GGML type {src_type} for FP32 unpack")
+
+
+def _sample_rows_for_knapsack_profile(
+    sh_obj: _OpenShard,
+    rec: dict,
+    h_arr,
+    max_sample_blocks: int,
+):
+    """Return `(src_ptr_or_bytes, is_direct_mmap, sampled_blocks, sampled_rows, sub_rows_per_grp, sub_n_grps, h_sub, scale_factor)`."""
+    import numpy as np
+
+    dims = rec["dims"]
+    k_cols = int(dims[0])
+    nb_row = k_cols // 128
+    m_rows = int(math.prod(dims[1:])) if len(dims) > 1 else 1
+    total_blocks = m_rows * nb_row
+    row_src_bytes = ggml_nbytes((k_cols,), rec["type"])
+    off0 = rec["data_offset"] + rec["off"]
+
+    if h_arr is not None:
+        h_c = np.ascontiguousarray(h_arr, dtype=np.float32)
+        n_groups = 1 if h_c.ndim == 1 else int(h_c.shape[0])
+    else:
+        h_c = None
+        n_groups = 1
+    rows_per_group = m_rows // n_groups
+
+    if max_sample_blocks <= 0 or total_blocks <= max_sample_blocks:
+        return (
+            off0,
+            True,
+            total_blocks,
+            m_rows,
+            rows_per_group,
+            n_groups,
+            h_c,
+            1.0,
+        )
+
+    target_rows = max(1, max_sample_blocks // max(1, nb_row))
+    if n_groups == 1:
+        s_rows = min(m_rows, target_rows)
+        row_indices = np.linspace(0, m_rows - 1, num=s_rows, dtype=np.int64)
+        buf = bytearray(s_rows * row_src_bytes)
+        for dst_i, r_idx in enumerate(row_indices):
+            r_off = off0 + int(r_idx) * row_src_bytes
+            buf[dst_i * row_src_bytes : (dst_i + 1) * row_src_bytes] = sh_obj.read_slice(r_off, r_off + row_src_bytes)
+        return (
+            buf,
+            False,
+            s_rows * nb_row,
+            s_rows,
+            s_rows,
+            1,
+            h_c,
+            float(m_rows) / float(s_rows),
+        )
+
+    # Stratified per-expert sampling preserving exact (sub_n_groups * sub_rows_per_group == sampled_rows) alignment:
+    if target_rows >= n_groups:
+        rpg_s = min(rows_per_group, max(1, target_rows // n_groups))
+        local_idx = np.linspace(0, rows_per_group - 1, num=rpg_s, dtype=np.int64)
+        s_rows = n_groups * rpg_s
+        buf = bytearray(s_rows * row_src_bytes)
+        pos_i = 0
+        for g in range(n_groups):
+            base_r = g * rows_per_group
+            for lr in local_idx:
+                r_off = off0 + int(base_r + int(lr)) * row_src_bytes
+                buf[pos_i * row_src_bytes : (pos_i + 1) * row_src_bytes] = sh_obj.read_slice(r_off, r_off + row_src_bytes)
+                pos_i += 1
+        return (
+            buf,
+            False,
+            s_rows * nb_row,
+            s_rows,
+            rpg_s,
+            n_groups,
+            h_c,
+            float(m_rows) / float(s_rows),
+        )
+
+    # Fewer target rows than experts: sample `target_rows` experts evenly (1 representative row per sampled expert):
+    grp_idx = np.linspace(0, n_groups - 1, num=target_rows, dtype=np.int64)
+    s_rows = int(grp_idx.size)
+    buf = bytearray(s_rows * row_src_bytes)
+    mid_local = rows_per_group // 2
+    for dst_i, g in enumerate(grp_idx):
+        r_idx = int(g) * rows_per_group + mid_local
+        r_off = off0 + r_idx * row_src_bytes
+        buf[dst_i * row_src_bytes : (dst_i + 1) * row_src_bytes] = sh_obj.read_slice(r_off, r_off + row_src_bytes)
+    h_sub = np.ascontiguousarray(h_c[grp_idx], dtype=np.float32) if h_c is not None else None
+    return (
+        buf,
+        False,
+        s_rows * nb_row,
+        s_rows,
+        1,
+        s_rows,
+        h_sub,
+        float(m_rows) / float(s_rows),
+    )
 
 
 def _merge_ple_kvs_only(
@@ -4259,7 +4487,7 @@ def main():
         exec_cmd_tail = raw_argv[sep_idx + 1 :]
         raw_argv = raw_argv[:sep_idx]
 
-    ap = argparse.ArgumentParser(description="Convert BF16/FP16/FP32/Q8_0 GGUF -> Volta-Native VTQ 1.0 GGUF v3")
+    ap = argparse.ArgumentParser(description="Convert BF16/FP16/FP32/Q8_0 GGUF -> Volta-Native VTQ 1.0/1.1 GGUF v3")
     ap.add_argument("--resolve-serving-path", default="",
                     help="Print the immutable version-unique shard-1 serving path for a VTQ checkpoint directory and exit")
     ap.add_argument("--exec-serving", default="",
@@ -4267,8 +4495,22 @@ def main():
     ap.add_argument("--src", nargs="+",
                     help="Path(s) to source GGUF (passing *-00001-of-0000N.gguf or checkpoint dir auto-discovers shards)")
     ap.add_argument("--lib", default="", help="Path to compiled libvtq_enc.so / vtq_enc.dll")
+    ap.add_argument("--encoder-backend", default="cuda", choices=["cuda", "python"],
+                    help="Encoding backend: 'cuda' (default, uses --lib GPU encoder) or 'python' (pure NumPy CPU reference)")
     ap.add_argument("--out-dir", default="", help="Output directory for versioned VTQ GGUF v3 checkpoint")
     ap.add_argument("--tier", default="5.1bpw", choices=list(TIERS.keys()))
+    ap.add_argument("--imatrix", default="",
+                    help="VTQ 1.1: Optional activation importance file (llama.cpp imatrix.dat, GGUF imatrix, JSON, NPY, or NPZ)")
+    ap.add_argument("--knapsack", action="store_true",
+                    help="VTQ 1.1: Enable Pareto-optimal sensitivity-guided mixed-tier bit allocation across VTQ_T2..VTQ_T5")
+    ap.add_argument("--target-bpw", type=float, default=None,
+                    help="VTQ 1.1: Explicit target effective bits-per-weight for --knapsack (e.g. 2.8, 3.4, 3.7, 4.2, 4.5, 5.1)")
+    ap.add_argument("--bpw-basis", default="quant", choices=["quant", "trunk"],
+                    help="Denominator basis for --target-bpw: 'quant' (quantizable tensors, default) or 'trunk' (all non-preserved trunk tensors)")
+    ap.add_argument("--knapsack-sample-blocks", type=int, default=16384,
+                    help="Max 128-element blocks profiled per tensor during 6-tier knapsack distortion sweep (default: 16384; 0 = full tensor)")
+    ap.add_argument("--include-dense", action="store_true",
+                    help="Also quantize non-preserved 2D dense trunk linear weights (attn_q/k/v/output, ffn_gate/up/down) in addition to MoE experts")
     ap.add_argument("--gpus", default="0,1,2,3", help="Comma-separated visible GPU indices (0-based)")
     ap.add_argument("--preserve-prefix", default="",
                     help="Optional comma-separated tensor prefixes to leave untouched (default: auto-detect embedded MTP block)")
@@ -4294,17 +4536,34 @@ def main():
         print(resolve_serving_path(args.resolve_serving_path))
         return
 
-    if not args.src or not args.lib or not args.out_dir:
+    use_python_backend = (args.encoder_backend == "python")
+    if not args.src or not args.out_dir or (not use_python_backend and not args.lib):
         ap.error("--src, --lib, and --out-dir are required unless --resolve-serving-path or --exec-serving is used")
     if args.keep_versions < 0:
         raise ValueError("--keep-versions must be >= 0")
+    if args.knapsack_sample_blocks < 0:
+        raise ValueError("--knapsack-sample-blocks must be >= 0")
+    if args.target_bpw is not None and (not math.isfinite(args.target_bpw) or args.target_bpw <= 0.0):
+        raise ValueError(f"--target-bpw must be a finite positive float, got {args.target_bpw}")
+
+    use_imatrix = bool(args.imatrix.strip())
+    use_knapsack = bool(args.knapsack or (args.target_bpw is not None))
+    imatrix_path: Path | None = None
+    if use_imatrix:
+        imatrix_path = Path(args.imatrix)
+        if imatrix_path.exists() and imatrix_path.is_dir():
+            raise ValueError(f"--imatrix must be a file path, got directory: {imatrix_path}")
+        if not imatrix_path.is_file():
+            raise FileNotFoundError(f"--imatrix file not found: {imatrix_path}")
 
     t_start = time.time()
-    lib_path = Path(args.lib)
-    if not lib_path.is_file():
-        raise FileNotFoundError(f"Encoder shared library not found: {lib_path}")
+    lib_path: Path | None = None
+    if not use_python_backend:
+        lib_path = Path(args.lib)
+        if not lib_path.is_file():
+            raise FileNotFoundError(f"Encoder shared library not found: {lib_path}")
 
-    gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
+    gpu_ids = [0] if use_python_backend else [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
     if not gpu_ids:
         raise ValueError("At least one GPU index must be provided via --gpus")
     tier_cfg = TIERS[args.tier]
@@ -4369,8 +4628,12 @@ def main():
             {Path(p).resolve() for p in args.src}
             | {Path(os.path.abspath(p)) for p in args.src}
             | {Path(sh.path).resolve() for sh in opened_sources}
-            | {lib_path.resolve()}
         )
+        if lib_path is not None:
+            protected_paths.add(lib_path.resolve())
+        if imatrix_path is not None:
+            protected_paths.add(imatrix_path.resolve())
+            protected_paths.add(Path(os.path.abspath(str(imatrix_path))))
         if ple_path is not None:
             protected_paths.add(ple_path.resolve())
             if args.ple_gguf.strip():
@@ -4450,7 +4713,14 @@ def main():
         src_types_seen = set()
         required_src_types: set[int] = set()
         for t in tensors:
-            out_t = classify_moe_tensor(t["name"], t["type"], t["dims"], tier_cfg, preserve_prefixes)
+            out_t = classify_moe_tensor(
+                t["name"],
+                t["type"],
+                t["dims"],
+                tier_cfg,
+                preserve_prefixes,
+                include_dense=bool(args.include_dense),
+            )
             out_nb = ggml_nbytes(t["dims"], out_t)
             rec = dict(t)
             rec["out_type"] = out_t
@@ -4465,8 +4735,348 @@ def main():
             ):
                 src_types_seen.add(GGML_TYPE_NAMES.get(t["type"], f"ggml_type={t['type']}"))
 
+        vc_mod = _get_vtq_codec_module() if (use_imatrix or use_knapsack or use_python_backend) else None
+        imatrix_matched_cnt = 0
+        imatrix_fallback_cnt = 0
+        need_imatrix_src_types: set[int] = set()
+        need_plain_src_types: set[int] = set()
+        need_eval_src_types: set[int] = set()
+
+        if use_imatrix:
+            assert vc_mod is not None and imatrix_path is not None
+            imatrix_map = vc_mod.load_imatrix(imatrix_path)
+            for rec in planned:
+                if rec["out_type"] == rec["type"]:
+                    continue
+                h_matched = vc_mod.resolve_tensor_imatrix(imatrix_map, rec["name"], rec["dims"])
+                if h_matched is not None:
+                    rec["_imatrix"] = h_matched
+                    imatrix_matched_cnt += 1
+                    need_imatrix_src_types.add(rec["type"])
+                else:
+                    imatrix_fallback_cnt += 1
+                    need_plain_src_types.add(rec["type"])
+            if total_jobs > 0 and imatrix_matched_cnt == 0:
+                raise ValueError(
+                    f"--imatrix ({imatrix_path.name}) matched 0 of {total_jobs} quantizable tensors in source GGUF"
+                )
+            print(
+                f"[VTQ 1.1] Loaded --imatrix {imatrix_path.name}: matched {imatrix_matched_cnt}/{total_jobs} "
+                f"quantizable tensors (data-free fallback: {imatrix_fallback_cnt})"
+            )
+        else:
+            need_plain_src_types = set(required_src_types)
+
+        if use_knapsack:
+            for rec in planned:
+                if rec["out_type"] != rec["type"] and "_imatrix" not in rec:
+                    need_eval_src_types.add(rec["type"])
+
+        enc_fns: dict[int, object] = {}
+        imat_fns: dict[int, object] = {}
+        eval_fns: dict[int, object] = {}
+        if not use_python_backend:
+            assert lib_path is not None
+            _, enc_fns, imat_fns, eval_fns = bind_encoder_lib_v11(
+                str(lib_path.resolve()),
+                need_plain_src_types,
+                need_imatrix_types=need_imatrix_src_types,
+                need_eval_types=need_eval_src_types,
+            )
+
         _validate_planned_moe_pairs(planned)
-        _, enc_fns = bind_encoder_lib(str(lib_path.resolve()), required_src_types)
+
+        # If one half of a paired MoE (ffn_gate_exps, ffn_up_exps) is already pre-quantized in VTQ while its sibling
+        # is unquantized, pin the sibling to that pre-quantized VTQ tier instead of letting knapsack split the pair:
+        fixed_moe_pair_tiers: dict[str, int] = {}
+        if use_knapsack:
+            all_moe_pairs: dict[str, dict[str, dict]] = {}
+            for rec in planned:
+                role = _canonical_tensor_role(str(rec["name"]))
+                if role.endswith(".ffn_gate_exps"):
+                    all_moe_pairs.setdefault(role[: -len(".ffn_gate_exps")], {})["gate"] = rec
+                elif role.endswith(".ffn_up_exps"):
+                    all_moe_pairs.setdefault(role[: -len(".ffn_up_exps")], {})["up"] = rec
+            for sl in all_moe_pairs.values():
+                if "gate" in sl and "up" in sl:
+                    gr, ur = sl["gate"], sl["up"]
+                    g_var = (gr["out_type"] != gr["type"])
+                    u_var = (ur["out_type"] != ur["type"])
+                    if g_var != u_var:
+                        fixed_rec = ur if g_var else gr
+                        var_rec = gr if g_var else ur
+                        if fixed_rec["out_type"] in VTQ_INFO:
+                            fixed_moe_pair_tiers[str(var_rec["name"])] = int(fixed_rec["out_type"])
+
+        knapsack_summary: dict[str, object] | None = None
+        if use_knapsack:
+            assert vc_mod is not None
+            for rec in planned:
+                if rec["name"] in fixed_moe_pair_tiers:
+                    pinned_vt = fixed_moe_pair_tiers[rec["name"]]
+                    rec["out_type"] = pinned_vt
+                    rec["out_nbytes"] = ggml_nbytes(rec["dims"], pinned_vt)
+            quant_recs = [r for r in planned if r["out_type"] != r["type"] and r["name"] not in fixed_moe_pair_tiers]
+            if not quant_recs:
+                all_q_now = [r for r in planned if r["out_type"] != r["type"]]
+                if args.target_bpw is not None:
+                    if not all_q_now:
+                        raise ValueError("--target-bpw specified, but source GGUF contains 0 quantizable tensors")
+                    if args.bpw_basis == "quant":
+                        q_b = sum(r["out_nbytes"] for r in all_q_now)
+                        q_el = sum(math.prod(r["dims"]) for r in all_q_now)
+                        lim_b = int(math.floor((float(args.target_bpw) * float(q_el)) / 8.0 + 1e-9))
+                    else:
+                        t_np = [r for r in planned if not _matches_preserve_prefix(r["name"], preserve_prefixes)]
+                        q_b = sum(r["out_nbytes"] for r in t_np)
+                        q_el = sum(math.prod(r["dims"]) for r in t_np)
+                        lim_b = int(math.floor((float(args.target_bpw) * float(q_el)) / 8.0 + 1e-9))
+                    if q_b > lim_b:
+                        raise ValueError(
+                            f"--target-bpw {args.target_bpw:.4f} is infeasible under pinned pre-quantized pairs "
+                            f"({(q_b * 8.0) / max(1, q_el):.4f} bpw)"
+                        )
+            else:
+                t_ks0 = time.time()
+                cand_tiers = tuple(sorted(VTQ_INFO.keys()))
+                per_rec_bytes: dict[str, dict[int, int]] = {}
+                per_rec_dist: dict[str, dict[int, float]] = {}
+
+                # Profile 6-tier distortion across GPU worker threads (or CPU reference backend):
+                prof_mu = threading.Lock()
+                prof_q: queue.Queue = queue.Queue()
+                for qr in quant_recs:
+                    prof_q.put(qr)
+                prof_errs: list[str] = []
+
+                def profile_worker(gid: int):
+                    import numpy as np
+
+                    while not prof_errs:
+                        try:
+                            qr = prof_q.get_nowait()
+                        except queue.Empty:
+                            return
+                        try:
+                            sh_obj = open_by_path[qr["src_path"]]
+                            k_cols = int(qr["dims"][0])
+                            h_arr = qr.get("_imatrix")
+                            (
+                                src_ref,
+                                is_mmap_off,
+                                samp_blocks,
+                                samp_rows,
+                                sub_rpg,
+                                sub_ngrps,
+                                h_sub,
+                                scale_fac,
+                            ) = _sample_rows_for_knapsack_profile(
+                                sh_obj, qr, h_arr, int(args.knapsack_sample_blocks)
+                            )
+                            t_bytes_map: dict[int, int] = {}
+                            t_dist_map: dict[int, float] = {}
+                            for vt in cand_tiers:
+                                t_bytes_map[vt] = ggml_nbytes(qr["dims"], vt)
+
+                            if use_python_backend:
+                                if is_mmap_off:
+                                    raw_sl = sh_obj.read_slice(int(src_ref), int(src_ref) + qr["nbytes"])
+                                else:
+                                    raw_sl = src_ref
+                                w_f32 = _unpack_ggml_raw_to_f32(raw_sl, qr["type"], samp_rows, k_cols)
+                                w_f64 = w_f32.astype(np.float64)
+                                h_exp64 = (
+                                    vc_mod._expand_imatrix_to_rows(h_sub, samp_rows, k_cols).astype(np.float64)
+                                    if h_sub is not None
+                                    else None
+                                )
+                                for vt in cand_tiers:
+                                    if h_sub is not None:
+                                        _, rec_w = vc_mod.encode_canonical_vtq_imatrix(
+                                            w_f32, vt, h_sub, top_m=16, bcd_sweeps=2
+                                        )
+                                        dist_v = float(np.sum(((w_f64 - rec_w.astype(np.float64)) ** 2) * h_exp64))
+                                    else:
+                                        _, rec_w = vc_mod.encode_canonical_vtq(w_f32, vt)
+                                        dist_v = float(np.sum((w_f64 - rec_w.astype(np.float64)) ** 2))
+                                    t_dist_map[vt] = dist_v * scale_fac
+                            else:
+                                if is_mmap_off:
+                                    c_src_ptr = ctypes.c_void_p(sh_obj.base_addr + int(src_ref))
+                                    keep_alive = None
+                                else:
+                                    keep_alive = (ctypes.c_uint8 * len(src_ref)).from_buffer(src_ref)
+                                    c_src_ptr = ctypes.c_void_p(ctypes.addressof(keep_alive))
+                                for vt in cand_tiers:
+                                    err_c = ctypes.c_double(0.0)
+                                    sig_c = ctypes.c_double(0.0)
+                                    if h_sub is not None:
+                                        rc = imat_fns[qr["type"]](
+                                            gid,
+                                            vt,
+                                            c_src_ptr,
+                                            samp_blocks,
+                                            k_cols,
+                                            sub_rpg,
+                                            sub_ngrps,
+                                            h_sub.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                            None,
+                                            ctypes.byref(err_c),
+                                            ctypes.byref(sig_c),
+                                        )
+                                    else:
+                                        rc = eval_fns[qr["type"]](
+                                            gid,
+                                            vt,
+                                            c_src_ptr,
+                                            samp_blocks,
+                                            ctypes.byref(err_c),
+                                            ctypes.byref(sig_c),
+                                        )
+                                    if rc != 0:
+                                        raise RuntimeError(
+                                            f"Knapsack distortion eval failed on {qr['name']} tier={vt} gpu={gid} rc={rc}"
+                                        )
+                                    t_dist_map[vt] = float(err_c.value) * scale_fac
+                                del keep_alive
+
+                            with prof_mu:
+                                per_rec_bytes[qr["name"]] = t_bytes_map
+                                per_rec_dist[qr["name"]] = t_dist_map
+                        except Exception as ex:
+                            with prof_mu:
+                                prof_errs.append(str(ex))
+                            return
+                        finally:
+                            prof_q.task_done()
+
+                prof_threads = [threading.Thread(target=profile_worker, args=(g,)) for g in gpu_ids]
+                for pt in prof_threads:
+                    pt.start()
+                for pt in prof_threads:
+                    pt.join()
+                if prof_errs:
+                    raise RuntimeError("Knapsack profiling failed: " + "; ".join(prof_errs))
+
+                # Group paired MoE (ffn_gate_exps, ffn_up_exps) in the same layer into a single tied KnapsackItem:
+                pair_slots: dict[str, dict[str, dict]] = {}
+                for qr in quant_recs:
+                    role = _canonical_tensor_role(qr["name"])
+                    if role.endswith(".ffn_gate_exps"):
+                        pair_slots.setdefault(role[: -len(".ffn_gate_exps")], {})["gate"] = qr
+                    elif role.endswith(".ffn_up_exps"):
+                        pair_slots.setdefault(role[: -len(".ffn_up_exps")], {})["up"] = qr
+
+                grouped_names: set[str] = set()
+                ks_items = []
+                for lkey in sorted(pair_slots.keys()):
+                    sl = pair_slots[lkey]
+                    if "gate" in sl and "up" in sl:
+                        gr, ur = sl["gate"], sl["up"]
+                        gn, un = gr["name"], ur["name"]
+                        grouped_names.add(gn)
+                        grouped_names.add(un)
+                        ks_items.append(
+                            vc_mod.KnapsackItem(
+                                name=f"{lkey}.ffn_gate+up_exps",
+                                n_elems=math.prod(gr["dims"]) + math.prod(ur["dims"]),
+                                tier_bytes={vt: per_rec_bytes[gn][vt] + per_rec_bytes[un][vt] for vt in cand_tiers},
+                                tier_distortions={vt: per_rec_dist[gn][vt] + per_rec_dist[un][vt] for vt in cand_tiers},
+                                member_names=(gn, un),
+                            )
+                        )
+                for qr in quant_recs:
+                    qn = qr["name"]
+                    if qn in grouped_names:
+                        continue
+                    ks_items.append(
+                        vc_mod.KnapsackItem(
+                            name=qn,
+                            n_elems=math.prod(qr["dims"]),
+                            tier_bytes=per_rec_bytes[qn],
+                            tier_distortions=per_rec_dist[qn],
+                            member_names=(qn,),
+                        )
+                    )
+
+                all_quant_recs = [r for r in planned if r["out_type"] != r["type"]]
+                pinned_quant_bytes = sum(
+                    r["out_nbytes"] for r in all_quant_recs if r["name"] in fixed_moe_pair_tiers
+                )
+                static_quant_bytes = sum(qr["out_nbytes"] for qr in quant_recs)
+                static_distortion = sum(per_rec_dist[qr["name"]][qr["out_type"]] for qr in quant_recs)
+                quant_total_elems = sum(math.prod(r["dims"]) for r in all_quant_recs)
+                var_rec_names = {qr["name"] for qr in quant_recs}
+
+                if args.target_bpw is None:
+                    budget_bytes = static_quant_bytes
+                    req_bpw_desc = (
+                        f"tier={args.tier} "
+                        f"({((budget_bytes + pinned_quant_bytes) * 8.0) / max(1, quant_total_elems):.4f} quant bpw)"
+                    )
+                elif args.bpw_basis == "quant":
+                    total_q_budget = int(math.floor((float(args.target_bpw) * float(quant_total_elems)) / 8.0 + 1e-9))
+                    budget_bytes = total_q_budget - pinned_quant_bytes
+                    if budget_bytes <= 0:
+                        min_q_b = pinned_quant_bytes + sum(min(per_rec_bytes[qr["name"]].values()) for qr in quant_recs)
+                        min_q_bpw = (min_q_b * 8.0) / max(1, quant_total_elems)
+                        raise ValueError(
+                            f"--target-bpw {args.target_bpw:.4f} is infeasible: minimum achievable quant bpw is {min_q_bpw:.4f}"
+                        )
+                    req_bpw_desc = f"target={args.target_bpw:.4f} quant bpw"
+                else:
+                    trunk_non_pres = [r for r in planned if not _matches_preserve_prefix(r["name"], preserve_prefixes)]
+                    trunk_elems_all = sum(math.prod(r["dims"]) for r in trunk_non_pres)
+                    fixed_trunk_b = sum(r["out_nbytes"] for r in trunk_non_pres if r["name"] not in var_rec_names)
+                    total_trunk_budget = int(math.floor((float(args.target_bpw) * float(trunk_elems_all)) / 8.0 + 1e-9))
+                    budget_bytes = total_trunk_budget - fixed_trunk_b
+                    if budget_bytes <= 0:
+                        min_q_b = sum(min(per_rec_bytes[qr["name"]].values()) for qr in quant_recs)
+                        min_t_bpw = ((fixed_trunk_b + min_q_b) * 8.0) / max(1, trunk_elems_all)
+                        raise ValueError(
+                            f"--target-bpw {args.target_bpw:.4f} (--bpw-basis trunk) is infeasible: "
+                            f"minimum achievable trunk bpw is {min_t_bpw:.4f}"
+                        )
+                    req_bpw_desc = f"target={args.target_bpw:.4f} trunk bpw"
+
+                ks_res = vc_mod.solve_knapsack_tiers(ks_items, budget_bytes, candidate_tiers=cand_tiers)
+                assigned_map: dict[str, int] = ks_res["tensor_tiers"]  # type: ignore[assignment]
+                for qr in quant_recs:
+                    new_vt = int(assigned_map[qr["name"]])
+                    qr["out_type"] = new_vt
+                    qr["out_nbytes"] = per_rec_bytes[qr["name"]][new_vt]
+
+                dt_ks = time.time() - t_ks0
+                opt_dist = float(ks_res["total_distortion"])
+                ks_gain_db = (
+                    10.0 * math.log10(static_distortion / opt_dist)
+                    if (opt_dist > 1e-30 and static_distortion > 1e-30)
+                    else 0.0
+                )
+                tier_hist = dict(ks_res["tier_histogram"])  # type: ignore[arg-type]
+                for pinned_vt in fixed_moe_pair_tiers.values():
+                    lbl = VTQ_INFO[pinned_vt][0]
+                    tier_hist[lbl] = int(tier_hist.get(lbl, 0)) + 1
+                actual_all_quant_bytes = int(ks_res["total_bytes"]) + pinned_quant_bytes
+                actual_all_quant_bpw = (actual_all_quant_bytes * 8.0) / max(1, quant_total_elems)
+                knapsack_summary = {
+                    "enabled": True,
+                    "solver": ks_res["solver"],
+                    "bpw_basis": args.bpw_basis,
+                    "target_bpw": round(float(args.target_bpw), 4) if args.target_bpw is not None else None,
+                    "quantized_effective_bpw": round(actual_all_quant_bpw, 4),
+                    "budget_bytes": int(ks_res["budget_bytes"]) + pinned_quant_bytes,
+                    "allocated_bytes": actual_all_quant_bytes,
+                    "tier_histogram": tier_hist,
+                    "profile_sec": round(dt_ks, 2),
+                }
+                print(
+                    f"[VTQ 1.1] Knapsack solved ({ks_res['solver']}, {req_bpw_desc}) in {dt_ks:.2f}s -> "
+                    f"quant_bpw={actual_all_quant_bpw:.4f}, tiers={tier_hist}, "
+                    f"vs static {args.tier}: {ks_gain_db:+.2f} dB"
+                )
+
+        _validate_planned_moe_pairs(planned)
 
         core_shards = []
         cur_list, cur_bytes = [], 0
@@ -4543,10 +5153,18 @@ def main():
         shard_manifest = []
         copy_chunk = 64 * 1024 * 1024
 
+        mode_tag = (
+            f"knapsack({args.target_bpw}bpw)"
+            if args.target_bpw is not None
+            else (f"knapsack({args.tier})" if use_knapsack else args.tier)
+        )
+        if use_imatrix:
+            mode_tag += "+imatrix"
+        backend_desc = "Python CPU" if use_python_backend else f"{len(gpu_ids)} GPUs {gpu_ids}"
         print(
-            f"[VTQ] Streaming conversion of {total_jobs} MoE tensors "
-            f"({'/'.join(sorted(src_types_seen)) or 'passthrough'} -> {args.tier}) "
-            f"across {len(gpu_ids)} GPUs {gpu_ids} into {len(core_shards)} core shard(s)..."
+            f"[VTQ] Streaming conversion of {total_jobs} tensors "
+            f"({'/'.join(sorted(src_types_seen)) or 'passthrough'} -> {mode_tag}) "
+            f"across {backend_desc} into {len(core_shards)} core shard(s)..."
         )
 
         for s_idx, s_tensors in enumerate(core_shards):
@@ -4564,6 +5182,8 @@ def main():
 
                 def worker(gid: int):
                     nonlocal done_total
+                    import numpy as np
+
                     while not stop_event.is_set():
                         try:
                             jb = q_jobs.get_nowait()
@@ -4579,32 +5199,86 @@ def main():
                                     f"Source mapping out of bounds for {jb['name']}: [{off0}, {end0}) > {map_len}"
                                 )
                             n_blocks = math.prod(jb["dims"]) // 128
-                            out_ba = bytearray(jb["out_nbytes"])
-                            c_buf = (ctypes.c_uint8 * jb["out_nbytes"]).from_buffer(out_ba)
-                            sqnr_c = ctypes.c_double(0.0)
-                            enc_fn = enc_fns[jb["type"]]
-                            rc = enc_fn(
-                                gid, jb["out_type"], ctypes.c_void_p(sh_obj.base_addr + off0), n_blocks,
-                                ctypes.addressof(c_buf), ctypes.byref(sqnr_c),
-                            )
-                            del c_buf
-                            if rc != 0:
-                                raise RuntimeError(
-                                    f"VTQ encode failed on {jb['name']} (src_type={jb['type']}) gpu={gid} rc={rc}"
+                            k_cols = int(jb["dims"][0])
+                            m_rows = int(math.prod(jb["dims"][1:])) if len(jb["dims"]) > 1 else 1
+                            h_arr = jb.get("_imatrix")
+
+                            if use_python_backend:
+                                assert vc_mod is not None
+                                raw_sl = sh_obj.read_slice(off0, end0)
+                                w_f32 = _unpack_ggml_raw_to_f32(raw_sl, jb["type"], m_rows, k_cols)
+                                if h_arr is not None:
+                                    blob_b, rec_w = vc_mod.encode_canonical_vtq_imatrix(w_f32, jb["out_type"], h_arr)
+                                    db = vc_mod.weighted_sqnr_db(w_f32, rec_w, h_arr)
+                                else:
+                                    blob_b, rec_w = vc_mod.encode_canonical_vtq(w_f32, jb["out_type"])
+                                    db = vc_mod.sqnr_db(w_f32, rec_w)
+                                if len(blob_b) != jb["out_nbytes"]:
+                                    raise RuntimeError(
+                                        f"Python VTQ size mismatch on {jb['name']}: {len(blob_b)} != {jb['out_nbytes']}"
+                                    )
+                                out_ba = bytearray(blob_b)
+                            elif h_arr is not None:
+                                h_c = np.ascontiguousarray(h_arr, dtype=np.float32)
+                                n_grps = 1 if h_c.ndim == 1 else int(h_c.shape[0])
+                                rpg = m_rows // n_grps
+                                out_ba = bytearray(jb["out_nbytes"])
+                                c_buf = (ctypes.c_uint8 * jb["out_nbytes"]).from_buffer(out_ba)
+                                w_err_c = ctypes.c_double(0.0)
+                                w_sig_c = ctypes.c_double(0.0)
+                                rc = imat_fns[jb["type"]](
+                                    gid,
+                                    jb["out_type"],
+                                    ctypes.c_void_p(sh_obj.base_addr + off0),
+                                    n_blocks,
+                                    k_cols,
+                                    rpg,
+                                    n_grps,
+                                    h_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+                                    ctypes.addressof(c_buf),
+                                    ctypes.byref(w_err_c),
+                                    ctypes.byref(w_sig_c),
                                 )
-                            db = float(sqnr_c.value)
+                                del c_buf
+                                if rc != 0:
+                                    raise RuntimeError(
+                                        f"VTQ 1.1 imatrix encode failed on {jb['name']} (src_type={jb['type']}) gpu={gid} rc={rc}"
+                                    )
+                                db = (
+                                    10.0 * math.log10(w_sig_c.value / w_err_c.value)
+                                    if (w_err_c.value > 1e-30 and w_sig_c.value > 1e-30)
+                                    else 99.0
+                                )
+                            else:
+                                out_ba = bytearray(jb["out_nbytes"])
+                                c_buf = (ctypes.c_uint8 * jb["out_nbytes"]).from_buffer(out_ba)
+                                sqnr_c = ctypes.c_double(0.0)
+                                enc_fn = enc_fns[jb["type"]]
+                                rc = enc_fn(
+                                    gid, jb["out_type"], ctypes.c_void_p(sh_obj.base_addr + off0), n_blocks,
+                                    ctypes.addressof(c_buf), ctypes.byref(sqnr_c),
+                                )
+                                del c_buf
+                                if rc != 0:
+                                    raise RuntimeError(
+                                        f"VTQ encode failed on {jb['name']} (src_type={jb['type']}) gpu={gid} rc={rc}"
+                                    )
+                                db = float(sqnr_c.value)
+
+                            jb.pop("_imatrix", None)
                             with mu:
                                 encoded_blobs[jb["name"]] = out_ba
-                                if _is_moe_dn_tensor(jb["name"]):
+                                if _is_moe_dn_tensor(jb["name"]) or _is_dense_dn_tensor(jb["name"]):
                                     sqnr_dn.append(db)
                                 else:
                                     sqnr_gu.append(db)
                                 done_total += 1
                                 if done_total % 10 == 0 or done_total == total_jobs:
+                                    sq_lbl = "h-SQNR" if h_arr is not None else "SQNR"
                                     print(
                                         f"  [{done_total:3d}/{total_jobs}] {jb['name']} "
                                         f"({ENCODABLE_SRC_TYPES[jb['type']]} -> {VTQ_INFO[jb['out_type']][0]}) "
-                                        f"| SQNR={db:.3f} dB",
+                                        f"| {sq_lbl}={db:.3f} dB",
                                         flush=True,
                                     )
                         except Exception as ex:
@@ -4849,20 +5523,46 @@ def main():
                 if _is_moe_dn_tensor(r["name"])
             }
         )
+        dense_out_names = sorted(
+            {
+                GGML_TYPE_NAMES.get(r["out_type"], f"ggml_type={r['out_type']}")
+                for r in trunk_records
+                if (_is_dense_gu_tensor(r["name"]) or _is_dense_dn_tensor(r["name"])) and r["out_type"] in VTQ_INFO
+            }
+        )
+        is_vtq_11 = bool(use_imatrix or use_knapsack or args.include_dense)
         serving_entry_rel = f".vtq_versions/{ver_id}/{shard_manifest[0]['file']}"
         manifest = {
             "model": model_prefix,
-            "format": "VTQ 1.0 (Apache-2.0, Volta sm_70 Native)",
+            "format": (
+                "VTQ 1.1 (Apache-2.0, Volta sm_70 Native)"
+                if is_vtq_11
+                else "VTQ 1.0 (Apache-2.0, Volta sm_70 Native)"
+            ),
             "version_id": ver_id,
             "version_dir": f".vtq_versions/{ver_id}",
             "serving_entrypoint": serving_entry_rel,
-            "tier": args.tier,
+            "tier": (f"{args.target_bpw:g}bpw" if args.target_bpw is not None else args.tier),
             "source_types": sorted(src_types_seen),
             "preserved_prefixes": list(preserve_prefixes),
             "recipe": {
                 "moe_gate_up": "+".join(gu_out_names) if gu_out_names else "passthrough",
                 "moe_down": "+".join(dn_out_names) if dn_out_names else "passthrough",
+                **({"dense_linear": "+".join(dense_out_names)} if dense_out_names else {}),
             },
+            **(
+                {
+                    "imatrix": {
+                        "enabled": True,
+                        "file": imatrix_path.name if imatrix_path is not None else "",
+                        "matched_tensors": imatrix_matched_cnt,
+                        "fallback_tensors": imatrix_fallback_cnt,
+                    }
+                }
+                if use_imatrix
+                else {}
+            ),
+            **({"knapsack": knapsack_summary} if knapsack_summary is not None else {}),
             "trunk_core_params": trunk_params,
             "trunk_core_bytes": trunk_bytes,
             "trunk_core_gb": round(trunk_bytes / 1e9, 3),
