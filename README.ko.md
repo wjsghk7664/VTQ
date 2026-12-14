@@ -4,7 +4,7 @@
 
 **VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 마이크로아키텍처 전용으로 제1원리(First Principles)부터 클린룸 설계·구현된 가중치 양자화 포맷이자, 헤더 온리 C++17/CUDA `sm_70` 디코더 라이브러리 및 멀티 GPU GGUF v3 변환 엔진입니다.
 
-> **Volta `sm_70` 생태계 & Tesla V100 `1,002.26 tok/s` 실기 쇼케이스**: 전용 추론 엔진 **[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)**는 `VTQ 1.0` GGUF v3 샤드를 Volta `HMMA.884` Tensor Core에서 `0-ULP` 직결 디코딩하여, **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)** 무플래싱 안전 언락(`ECC DBE = 0, SBE = 0`)이 적용된 `6× Tesla V100-SXM2-16GB`에서 **[karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)** 기준 **단일 스트림 `1,002.26 tok/s`(100% 엄격 무손실 `--no-relax` `886.28 tok/s`, 불변성 불일치 `0`)** 및 **`C=16` `2,356.96 tok/s` steady (`2,473.94 tok/s` overlap)**를 달성합니다(`2.2 → 5.1 bpw` 전 구간 사전 양자화 모델은 `vx pull qwen4-vtq-5.1bpw`로 즉시 다운로드 가능).
+> **Volta `sm_70` 생태계 & Tesla V100 `1,002.26 tok/s` 실기 쇼케이스**: 전용 추론 엔진 **[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** ([PR #29 `feat/vtq-runtime-dflash2-v49`](https://github.com/wjsghk7664/VoltaXceed/pull/29))는 `VTQ 1.0` GGUF v3 샤드(`GGUF types 64..69`)를 Volta `HMMA.884` Tensor Core에서 `0-ULP` 직결 디코딩(가중치 복원 경로 `0 B` SMEM 스테이징)하여, **[volta-doctor](https://github.com/wjsghk7664/volta-doctor)** 무플래싱 안전 언락(`ECC DBE = 0, SBE = 0`)이 적용된 `6× Tesla V100-SXM2-16GB`에서 **[karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)** 기준 **단일 스트림 `1,002.26 tok/s`(100% 엄격 무손실 `--no-relax` `886.28 tok/s`, 불변성 불일치 `0`)** 및 **`C=16` 기본 모드 `2,356.96 tok/s` steady (`2,458.69 tok/s` overlap; 무손실 `--no-relax` `2,350.71` steady / `2,473.94 tok/s` overlap)**를 달성합니다(PR #29에서 `5.1bpw`는 `vx pull qwen4-vtq-5.1bpw`, `2.2 → 5.1 bpw` 7개 전체 프리셋은 `vx pull --list` 참조).
 
 ---
 
@@ -24,14 +24,14 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 
 1. **전 토폴로지 대응 2계층 레이아웃 (`표준 128원소 GGUF 블록` $\leftrightarrow$ `[M=8 × K=128]` Volta Quadpair 슈퍼타일)**
    - **디스크 계층 (`Layer 1`)**: 행 독립적인 128원소 GGUF 블록(`34..82 B`)으로 저장되어 재인코딩 없이 단일 GPU 오프로드, 파이프라인 병렬(`PP`), 텐서·전문가 병렬(`TP+EP` 행/열 분할), 비대칭 VRAM 토폴로지에서 100% 바이트 단위 슬라이싱이 가능합니다.
-   - **메모리 계층 (`Layer 2`)**: 적재 시 $O(1)$ 순수 `memcpy` 스위즐링(`pack_vtq_matrix_qp`)만으로 $M \bmod 8 = 0$일 때 **추가 용량 `0 B`**로 8개 출력 행을 Volta `mma.m8n8k4` 워프 레인 순서(`j = (lane & 3) + 4 * (lane >> 4)`, `q = (lane >> 2) & 3`)로 재배열합니다.
-   - 모든 슈퍼타일(`272..656 B`)이 **16 B 스케일 평면**과 **64 B 정렬 페이로드 평면**으로 구성되어 공유 메모리 스테이징(`0 B` SMEM)과 워프 배리어(`0` `__syncwarp`)를 완전히 제거합니다.
+   - **메모리 계층 (`Layer 2`)**: 적재 시 타일당 $O(1)$(전체 행렬 $O(MK)$) 순수 `memcpy` 스위즐링(`pack_vtq_matrix_qp`)만으로 $M \bmod 8 = 0$일 때 **추가 용량 `0 B`**로 8개 출력 행을 Volta `mma.m8n8k4` 워프 레인 순서(`j = (lane & 3) + 4 * (lane >> 4)`, `q = (lane >> 2) & 3`)로 재배열합니다.
+   - 모든 슈퍼타일(`272..656 B`)이 **16 B 스케일 평면**과 **워프 병합 페이로드 평면(`256..640 B`, `64 B`의 정확한 배수)**으로 구성되어 공유 메모리 스테이징(`0 B` SMEM)과 워프 배리어(`0` `__syncwarp`)를 완전히 제거합니다.
 2. **하프워프 `R_64` 정규직교 월시-아다마르(Walsh-Hadamard) 기저**
    - 128원소 블록을 2개의 독립 64원소 부호화 월시-아다마르 블록(`1/8 = 2^-3` 정확한 2의 거듭제곱 정규화로 가수부 반올림 오차 `0`)으로 분할해, 단일 워프 내에서 단 **4회의 `__shfl_xor_sync` (`mask = 1, 2, 4, 8`)**만으로 128원소 활성값 회전을 완료합니다.
 3. **`0-IMUL` 4-상태 결합 압신-$E_8$ (`CCE8`) 격자 코드북**
    - 8차원 고셋(Gosset) 격자($E_8 = D_8 \cup (D_8 + \frac{1}{2})$, 코셋 1비트 + 짝수 패리티 XOR 1비트)와 비선형 가우시안 Lloyd-Max 분위수, 그리고 각 레인의 32가중치 슬라이스 내부에서만 전이되는 4-상태 방사형 쉘 결합을 결합해 레인 간 상태 셔플과 32비트 정수 곱셈(`IMUL`)을 완전히 제거했습니다.
 4. **`0x6000` Half-ULP Direct-HMMA 무잔차 복원 (`중심 잔차 0.0f`, `xsum 0 B`)**
-   - 모든 반정수 양자화 레벨 $v \in [-63.0, +63.5]$를 부호 없는 바이트 $m = 2(v + 64) \in [2..254]$로 인코딩합니다.
+   - 모든 반정수 양자화 레벨 $v \in [-63.0, +63.0]$을 부호 없는 바이트 $m = 2(v + 64) \in [2..254]$로 인코딩합니다.
    - IEEE-754 binary16의 `[512, 1024)` 지수 구간(`0x6000`)에서 `1 ULP = 0.5`인 성질을 활용해, `__byte_perm(m4, 0x60006000u, sel)` + `__hsub2(..., 0x60806080u)`(`576.0`) 단 두 단계로 레지스터에서 중심 잔차가 **정확히 `0.0f`**인 `half2` HMMA 프래그먼트를 직접 복원합니다.
 5. **멀티스케일 닫힌 형식(Closed-Form) Conway-Sloane $O(8)$ 비터비 + 인과적 Cholesky LDLQ 인코더**
    - 6점 멀티스케일 후보 탐색 및 2-패스 단조 최소제곱 FP16 스케일 보정이 결합된 닫힌 형식 4-상태 Conway-Sloane CUDA 솔버(`src/vtq_encoder_sm70.cu`)를 통해 `BF16`, `FP16`, `FP32`, `Q8_0` 원본을 직접 초고속 인코딩하며, 활성값 헤시안 기반 Cholesky `LDLQ` 오차 피드백(`vtq128_encode_f32_ldlq`)을 지원합니다.
@@ -56,7 +56,7 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 **VTQ**는 Volta에서의 추론 속도 가속뿐만 아니라, **동일하거나 더 적은 용량으로 표준 GGUF 대비 `1 ~ 1.5단계` 상위 등급의 복원 품질**을 달성합니다.
 1. **최소 스케일 오버헤드 (`0.125 bpw`)**: 128원소 블록당 단일 FP16 스케일만 저장하므로(`0.125 bpw` — 표준 `Q*_0` / `Q*_K`의 서브블록 스케일·오프셋 오버헤드 `0.44 ~ 1.56 bpw` 대비 대폭 절감), 전체 용량의 `94% ~ 98%`를 순수 가중치 정보에 투입합니다.
 2. **정규직교 `R_64` 이상치 평탄화**: 부호화 월시-아다마르 회전이 LLM 특유의 고첨도 채널 이상치(`kurtosis > 90`)를 가우시안 분포로 고르게 분산시켜, `Q4_0` 등 균일 스칼라 양자화에서 발생하는 이상치 블록 동적 범위 붕괴를 원천 차단합니다.
-3. **결합 압신-$E_8$ 격자 + `LDLQ` 헤시안 피드백**: 8차원 고셋 격자 구 채우기 이득과 비균일 가우시안 Lloyd-Max 코드북을 결합하며, 보정 데이터 헤시안(`LDLQ`) 적용 시 레이어 출력 보존율(`WX SQNR`)이 `+2.0 ~ +3.4 dB` 추가 상승합니다.
+3. **결합 압신-$E_8$ 격자 + `LDLQ` 헤시안 피드백**: 8차원 고셋 격자 구 채우기 이득과 비균일 가우시안 Lloyd-Max 코드북을 결합하며, 보정 데이터 헤시안(`LDLQ`) 적용 시 아래 6개 티어의 레이어 출력 보존율(`WX SQNR`)이 `+3.24 ~ +3.60 dB` 추가 상승합니다.
 
 실제 고첨도 LLM MoE 가중치(`kurtosis = 92.8`, 상관 채널 활성값 기준 — 표준 GGUF 참조 `WX SQNR`: `Q2_K 7.39 dB` @ `2.625 bpw`, `Q3_K_M 15.25 dB` @ `3.438 bpw`, `Q4_0 15.56 dB` @ `4.50 bpw`, `Q4_K_M 20.08 dB` @ `4.50 bpw`, `Q5_0 21.97 dB` @ `5.50 bpw`, `Q5_K_M 25.99 dB` @ `5.50 bpw`, `Q6_K 30.53 dB` @ `6.563 bpw`, `Q8_0 40.19 dB` @ `8.50 bpw`)와 직접 대조한 등급 대응표입니다:
 
@@ -73,7 +73,7 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 
 ## Volta `sm_70` 동일 조건 실측 비교: `VTQ-5.1bpw` vs `FITQ-5.1bpw`
 
-**[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** 추론 엔진 및 **`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: HBM2 1053 MHz`, `GPU B: HBM2 1080 MHz`, 전력 제한 스로틀링 배제를 위한 **`350 W`** 설정으로 디코딩 구간 `sw_power_cap < 1%`, 구동 온도 `30–53°C`, `ECC DBE = 0`) 환경에서 **`Qwen4-35B-A3B-KO` (`5.1bpw`)** 모델을 **2-GPU 텐서·전문가 병렬(`TP-2`, 100% VRAM 상주)** 및 **`DFlash2-B16`**(`rows=16`, 워밍업 제외 3회 측정 Best-of-3, `256` 토큰, `ctx=4096`) 동일 조건으로 비교 측정한 결과입니다. *(`6× V100-SXM2-16GB` 확장 시 [`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)로 단일 스트림 `1,002.26 tok/s` 및 `C=16` `2,356.96 tok/s` steady 달성.)*
+**[VoltaXceed](https://github.com/wjsghk7664/VoltaXceed)** ([PR #29](https://github.com/wjsghk7664/VoltaXceed/pull/29)) 추론 엔진 및 **`2× NVIDIA Tesla V100-SXM2-16GB`** (`GPU A: HBM2 1053 MHz`, `GPU B: HBM2 1080 MHz`, 전력 제한 스로틀링 배제를 위한 **`350 W`** 설정으로 디코딩 구간 `sw_power_cap < 1%`, 구동 온도 `30–53°C`, `ECC DBE = 0`) 환경에서 **`Qwen4-35B-A3B-KO` (`5.1bpw`)** 모델을 **2-GPU 텐서·전문가 병렬(`TP-2`, 100% VRAM 상주)** 및 **`DFlash2-B16`**(`rows=16`, 워밍업 제외 3회 측정 Best-of-3, `256` 토큰, `ctx=4096`) 동일 조건으로 비교 측정한 결과입니다. *(`6× V100-SXM2-16GB` 확장 시 VoltaXceed PR #29 + [`VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw`](https://huggingface.co/karwin7664/VX-Qwen4-35B-A3B-KO-VTQ-5.1bpw)로 단일 스트림 `1,002.26 tok/s` 및 `C=16` `2,356.96 tok/s` steady 달성.)*
 
 ### 1. `DFlash2-B16` 풀가속 (`--relax 0.30`, `pf_hi`, `T=0.0`, `C=1`)
 
@@ -110,7 +110,7 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 - **Raw (`R=1`, 무투기) 및 순수 프리필(`vx-prefill`, `pf_hi`)**:
   - Raw 디코딩: NVLink `160.36 tok/s`(`VTQ`) vs `164.69 tok/s`(`FITQ`), PCIe `139.68 tok/s`(`VTQ`) vs `143.59 tok/s`(`FITQ`).
   - 순수 프리필(`4K / 16K / 32K`): NVLink **`6,176.7 / 5,824.4 / 5,762.0 tok/s`**(`VTQ`, `FITQ` `6,375.4 / 5,997.8 / 5,925.0 tok/s` 대비 `~97%` 동급 유지), PCIe **`3,473.7 / 3,355.1 / 3,334.8 tok/s`**(`VTQ`) vs `4,295.7 / 4,117.2 / 4,081.2 tok/s`(`FITQ`).
-  - **핵심 요약**: `VTQ`는 `[8×128]` Quadpair 슈퍼타일에서 중간 FP16 언패킹 스테이징 없이 `mma.sync.aligned.m8n8k4`로 직결되므로, 멀티 행(`rows=16`) 투기적 디코딩에서 **무손실 최고 `663.5 tok/s`(`FITQ` 대비 `+10% ~ +31.7%` 가속)를 달성하면서도 피크 소비 전력은 오히려 `20 ~ 25 W` 더 낮습니다.**
+  - **핵심 요약**: `VTQ`는 `[8×128]` Quadpair 슈퍼타일에서 중간 FP16 언패킹 스테이징 없이 `mma.sync.aligned.m8n8k4`로 직결되므로, 멀티 행(`rows=16`) 투기적 디코딩에서 **엄격 무손실 최고 `663.50 tok/s`(`FITQ-5.1` 대비 `+11.4%`, 무손실 전 워크로드 `-5.1% ~ +27.0%`, 풀가속 `--relax 0.30` 최대 `+31.7%`)를 달성하면서도 피크 소비 전력은 오히려 `20 ~ 25 W` 더 낮습니다.**
 
 ---
 
@@ -152,14 +152,14 @@ make all
 ./vtq_enc_test 0
 
 # CMake 사용 시:
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=70
+cmake -S . -B build -DVTQ_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=70
 cmake --build build --parallel
 ./build/vtq_enc_test 0
 ```
 
 ### 3. `BF16` / `FP16` / `Q8_0` GGUF 마스터 모델을 `VTQ 1.0` GGUF v3로 멀티 GPU 변환
 
-첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 코어 샤드를 자동 탐색하며, 출력 샤드 단위로 스트리밍 변환해 호스트 RAM 점유율을 낮게 유지합니다.
+첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 코어 샤드를 자동 탐색하며, 출력 샤드 단위로 스트리밍 변환해 호스트 RAM 점유율을 낮게 유지합니다(Make 빌드 시 `--lib ./libvtq_enc.so`, CMake 빌드 시 `--lib ./build/libvtq_enc.so` 지정).
 
 ```bash
 python3 tools/convert_qwen4_vtq.py \
