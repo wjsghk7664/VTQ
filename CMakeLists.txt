@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(vtq VERSION 1.0.0 LANGUAGES CXX)
+project(vtq VERSION 1.1.0 LANGUAGES CXX)
 
 option(VTQ_ENABLE_CUDA "Build Volta sm_70 CUDA encoder shared library and GPU self-test" ON)
 option(VTQ_BUILD_TESTS "Build VTQ verification tests" ON)
@@ -65,5 +65,15 @@ if(VTQ_BUILD_TESTS)
         -DVEC=${CMAKE_CURRENT_BINARY_DIR}/vtq_test_vectors.bin
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cross_lang_check.cmake
     )
+    add_test(
+      NAME vtq_1_1_imatrix_and_knapsack
+      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vtq_1_1.py
+    )
+    if(TARGET vtq_enc)
+      set_tests_properties(
+        vtq_1_1_imatrix_and_knapsack
+        PROPERTIES ENVIRONMENT "VTQ_TEST_ENC_LIB=$<TARGET_FILE:vtq_enc>"
+      )
+    endif()
   endif()
 endif()

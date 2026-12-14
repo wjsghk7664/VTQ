@@ -2,7 +2,7 @@
 
 **언어**: [English](README.md) | 한국어 &nbsp;·&nbsp; **포맷 명세**: [FORMAT.ko.md](FORMAT.ko.md) | [FORMAT.md](FORMAT.md) &nbsp;·&nbsp; **라이선스**: [Apache-2.0](LICENSE)
 
-**VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 마이크로아키텍처 전용으로 제1원리(First Principles)부터 클린룸 설계·구현된 가중치 양자화 포맷이자, 헤더 온리 C++17/CUDA `sm_70` 디코더 라이브러리 및 멀티 GPU GGUF v3 변환 엔진입니다.
+**VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 마이크로아키텍처 전용으로 제1원리(First Principles)부터 클린룸 설계·구현된 가중치 양자화 포맷(`VTQ 1.0` 바이너리 명세 + **`VTQ 1.1` 중요도 가중 격자 탐색 및 파레토 배낭 비트 배분 인코더**)이자, 헤더 온리 C++17/CUDA `sm_70` 디코더 라이브러리 및 멀티 GPU GGUF v3 변환 엔진입니다.
 
 ---
 
@@ -46,6 +46,57 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 | `67` | `VTQ_T3P5` | `58 B` | `464 B` (`16B d + 448B`) | `3.625` | `~18.9 dB` | `112 bits` (`LDG.64 + LDG.32 + u16`: `4 × 28b` `CCE8-B4/B3`) |
 | `68` | `VTQ_T4` | `66 B` | `528 B` (`16B d + 512B`) | `4.125` | `~22.3 dB` | `128 bits` (`1× LDG.128`: `4 × 32b` `CCE8-B4`) |
 | `69` | `VTQ_T5` | `82 B` | `656 B` (`16B d + 640B`) | `5.125` | `~28.4 dB` | `160 bits` (`LDG.128 + LDG.32`: `4 × 40b` `CCE8-B5`) |
+
+---
+
+## `VTQ 1.1` 주요 업그레이드: 무오버헤드 `--imatrix` 격자 탐색 및 `--knapsack` 최적 비트 배분
+
+**`VTQ 1.1`**은 기존 GGUF 타입 `64..69` (`VTQ_T2 .. VTQ_T5`)와 **100.0% 동일한 바이너리 와이어 포맷 호환성**을 유지한 채 양자화 솔버와 텐서별 비트율 배분기를 고도화합니다.
+- **추가 메타데이터 `0 B` 및 런타임 오버헤드 `0`**: `include/vtq/vtq.h` 디코더와 기존 `sm_70` HMMA 추론 커널을 단 1줄도 수정하지 않고 `VTQ 1.1` 체크포인트를 100% 동일한 최고 속도로 실행합니다.
+- **`100%` 하위 호환 CLI**: `--imatrix` 및 `--knapsack` 옵션을 생략하면 기존 `VTQ 1.0` 프리셋 동작 및 매니페스트와 완전히 동일하게 작동합니다.
+
+### 1. 크로네커-아다마르(Kronecker-Hadamard) `R_64` 활성값 가중 격자 탐색 (`--imatrix`)
+
+입력 채널별 활성값 제곱평균 중요도 벡터 $h_k = \mathbb{E}[x_k^2] > 0$ (`llama.cpp` 표준 `imatrix.dat`, GGUF `imatrix` `*.in_sum2` / `*.counts`, 또는 `.json` / `.npy` / `.npz` — 1차원 `(K,)` 공유 및 2차원 `(n_experts, K)` 전문가별 MoE 프로파일 지원)가 주어지면, `VTQ 1.1`은 실제 활성값 가중 출력 복원 오차를 직접 최소화합니다:
+
+$$\mathbb{E}\!\left[\|(W - \hat{W})x\|_2^2\right] = \|(W - \hat{W})\operatorname{diag}(\sqrt{h})\|_F^2 = \sum_b \|(u_b - d_b \hat{u}_b)\|_{G_b}^2, \quad G_b = R_{64}\operatorname{diag}(h_b)R_{64}^\top$$
+
+$R_{64} = \frac{1}{8} H_{64} D(s_{64})$의 모든 원소 크기가 $\frac{1}{8}$로 균일하므로 $G_b$의 주대각선 성분은 모두 상수 평균 $\bar{h}_b = \frac{1}{64}\sum_{k=0}^{63} h_{b,k}$로 수렴하며, 단순 회전 공간 대각 가중치는 무가중 양자화와 수학적으로 동일해집니다. `VTQ 1.1`은 $H_{64} = H_8 \otimes H_8 = H_4 \otimes H_{16}$ 크로네커 분해와 $s_k^2 = 1$ 성질을 이용해 비대각 결합을 닫힌 형식으로 풀어냅니다:
+- **정확한 $G_8$ 고셋 $E_8$ 패리티 코드북 재순위화**: 모든 8차원 스텝 부분 계량이 $G_8 = \frac{1}{8} H_8 \operatorname{diag}(\bar{h}^{\text{mod8}}) H_8$ ($\bar{h}^{\text{mod8}}_j = \frac{1}{8}\sum_{c=0}^7 h_{8c+j}$)로 정확히 대각화되어, 스텝 내부 비대각 채널 결합을 반영한 패리티 코드북 후보 재탐색 및 4-상태 트렐리스 DP를 수행합니다.
+- **해석적 $G_{16}^{-1}$ Slice-32 블록 좌표 하강법 (BCD)**: 모든 16차원 하프슬라이스 블록이 닫힌 형식 역행렬 $G_{16}^{-1} = \frac{1}{16} H_{16} \operatorname{diag}(1/\bar{h}^{\text{mod16}}) H_{16}$을 가지므로, 32가중치 슬라이스 내 결합된 8차원 스텝들을 가우스-자이델 BCD로 정밀 보정합니다(`sm_70` 레지스터 상주, 로컬 메모리 스필 `0 B`).
+- **닫힌 형식 입력 공간 가중 FP16 스케일 보정**: $q = R_{64}^\top \hat{u}$ 역회전 후 128원소 슈퍼블록마다 최적 활성값 가중 스케일 $d^* = \operatorname{fp16}\!\left(\frac{\sum_{k=0}^{127} h_k w_k q_k}{\sum_{k=0}^{127} h_k q_k^2}\right)$을 확정합니다.
+
+**`NVIDIA Tesla V100-SXM2-16GB` (`sm_70`)** 실측 단일 텐서 검증 결과 (`./vtq_enc_test 0`, `M=512, K=1024`, 고첨도 채널 활성값 스펙트럼):
+
+| GGUF ID | 포맷명 (`bpw`) | `VTQ 1.0` `h-SQNR` | `VTQ 1.1 --imatrix` `h-SQNR` | 단일 텐서 `h-SQNR` 향상폭 |
+| :---: | :--- | :---: | :---: | :---: |
+| `64` | `VTQ_T2` (`2.125`) | `10.63 dB` | **`19.14 dB`** | **`+8.50 dB`** |
+| `65` | `VTQ_T2P5` (`2.625`) | `13.74 dB` | **`21.89 dB`** | **`+8.14 dB`** |
+| `66` | `VTQ_T3` (`3.125`) | `16.10 dB` | **`25.05 dB`** | **`+8.96 dB`** |
+| `67` | `VTQ_T3P5` (`3.625`) | `18.85 dB` | **`27.84 dB`** | **`+8.99 dB`** |
+| `68` | `VTQ_T4` (`4.125`) | `22.54 dB` | **`31.13 dB`** | **`+8.59 dB`** |
+| `69` | `VTQ_T5` (`5.125`) | `29.00 dB` | **`37.21 dB`** | **`+8.21 dB`** |
+
+### 2. 민감도 기반 파레토 최적 혼합 티어 배낭 배분 (`--knapsack` / `--target-bpw`)
+
+고정된 정규식·역할 테이블에만 의존하는 대신, `--knapsack`은 양자화 대상 텐서마다 6개 후보 티어 $t \in \{\text{T2, T2P5, T3, T3P5, T4, T5}\}$의 실제 복원 왜곡 $E_i(t)$(`--imatrix` 제공 시 활성값 가중 왜곡, 미제공 시 프로베니우스 왜곡)과 바이트 비용 $B_i(t)$을 측정해 `--target-bpw` 예산 내에서 전역 최적 티어 조합을 찾습니다.
+- **`8 B`-GCD 정확 동적 계획법(DP) + 라그랑주 볼록 껍질 폴백**: 모든 VTQ 128원소 블록 크기(`34, 42, 50, 58, 66, 82 B`)가 `VTQ_T2 (34 B)`로부터 정확히 `8 B`의 정수배만큼 증가하는 성질을 이용해 $\gcd_g(8 \cdot N_{\text{blocks},g})$ 단위로 축소된 1차원 다중 선택 배낭(MCKP) DP를 수 밀리초 내에 전역 정수 최적해로 풀어냅니다(초미세 소수-GCD 격자에서는 라그랑주 하부 볼록 껍질 + 여유분/1-스왑 휴리스틱 근사 폴백으로 자동 전환).
+- **MoE `gate/up` 쌍 자동 동기화**: 각 레이어의 `(blk.L.ffn_gate_exps, blk.L.ffn_up_exps)` 쌍을 단일 배낭 의사결정 항목으로 묶어 퓨즈드 `gate+up` 커널의 동일 포맷 불변성을 100% 보장하면서도 레이어별·`ffn_down_exps`별 최적 혼합 비트율을 자유롭게 할당합니다.
+
+### 3. 재현 가능한 다층 MoE 품질 벤치마크 (`tests/test_vtq_1_1.py --benchmark`)
+
+4층 Pre-RMSNorm SwiGLU MoE 트렁크(`12`개 3차원 전문가 텐서, 고첨도 가중치 + 멱법칙 채널 활성값 분산 + 층별 민감도 편차)에서 **바이트 단위까지 정확히 동일한 비트 예산(`bpw`)**으로 측정한 결과입니다:
+
+| 동일 바이트 예산 (`bpw`) | 양자화 방식 | 활성 가중 `h-SQNR` (`dB`) | 다층 출력 `MSE` | 소프트맥스 `KL 발산` (`nats`) |
+| :---: | :--- | :---: | :---: | :---: |
+| **`2.458 bpw`**<br>*(`T2P5` 미만 초저비트)* | `VTQ 1.0` 기본 프리셋<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(고정 티어)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `12.55 dB`<br>`12.61 dB`<br>`21.96 dB`<br>**`25.91 dB` (`+13.36 dB`)** | `3.597e+00`<br>`2.591e+00`<br>`8.390e-01`<br>**`2.124e-01` (`16.9×` 감소)** | `3.359e-01`<br>`2.629e-01`<br>`8.419e-02`<br>**`3.622e-02` (`9.3×` 감소)** |
+| **`2.792 bpw`**<br>*(`2.8bpw` 프리셋)* | `VTQ 1.0` 기본 프리셋<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(고정 티어)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `14.68 dB`<br>`14.99 dB`<br>`24.54 dB`<br>**`28.99 dB` (`+14.31 dB`)** | `2.070e+00`<br>`1.363e+00`<br>`4.244e-01`<br>**`1.189e-01` (`17.4×` 감소)** | `2.378e-01`<br>`1.395e-01`<br>`4.838e-02`<br>**`1.890e-02` (`12.6×` 감소)** |
+| **`3.292 bpw`**<br>*(`3.4bpw` 프리셋)* | `VTQ 1.0` 기본 프리셋<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(고정 티어)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `17.65 dB`<br>`16.83 dB`<br>`27.57 dB`<br>**`32.50 dB` (`+14.85 dB`)** | `1.062e+00`<br>`1.132e+00`<br>`1.850e-01`<br>**`5.613e-02` (`18.9×` 감소)** | `1.028e-01`<br>`1.355e-01`<br>`2.776e-02`<br>**`9.780e-03` (`10.5×` 감소)** |
+| **`3.625 bpw`**<br>*(`3.7bpw` 프리셋)* | `VTQ 1.0` 기본 프리셋<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(고정 티어)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `18.73 dB`<br>`19.47 dB`<br>`29.64 dB`<br>**`34.60 dB` (`+15.87 dB`)** | `8.430e-01`<br>`6.140e-01`<br>`1.355e-01`<br>**`3.796e-02` (`22.2×` 감소)** | `1.010e-01`<br>`5.774e-02`<br>`2.258e-02`<br>**`6.873e-03` (`14.7×` 감소)** |
+| **`4.125 bpw`**<br>*(`4.2bpw` 프리셋)* | `VTQ 1.0` 기본 프리셋<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(고정 티어)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `22.66 dB`<br>`23.36 dB`<br>`32.86 dB`<br>**`36.98 dB` (`+14.32 dB`)** | `4.488e-01`<br>`1.719e-01`<br>`6.140e-02`<br>**`2.442e-02` (`18.4×` 감소)** | `3.153e-02`<br>`2.333e-02`<br>`9.059e-03`<br>**`4.889e-03` (`6.5×` 감소)** |
+| **`4.458 bpw`**<br>*(`4.5bpw` 프리셋)* | `VTQ 1.0` 기본 프리셋<br>`VTQ 1.1 --knapsack` *(Data-Free)*<br>`VTQ 1.1 --imatrix` *(고정 티어)*<br>**`VTQ 1.1 --imatrix + --knapsack`** | `25.63 dB`<br>`23.43 dB`<br>`33.95 dB`<br>**`38.10 dB` (`+12.47 dB`)** | `3.587e-01`<br>`1.548e-01`<br>`5.732e-02`<br>**`1.961e-02` (`18.3×` 감소)** | `2.449e-02`<br>`2.067e-02`<br>`8.198e-03`<br>**`2.981e-03` (`8.2×` 감소)** |
+
+> *Data-Free `--knapsack` 참고*: `--imatrix` 없이 `--knapsack`만 사용할 경우 무가중 프로베니우스 오차 $\|W - \hat{W}\|_F^2$를 최소화하므로 가중치 에너지가 층 민감도와 비례하는 대부분의 예산(`2.46, 2.79, 3.63, 4.13, 4.46 bpw`)에서 출력 MSE가 감소하지만, `3.29 bpw`처럼 강한 비등방 활성값 하에서 `ffn_down_exps` 우선 보호 휴리스틱이 우연히 유리한 구간도 존재합니다. `--imatrix`를 함께 제공하면 내부 격자 탐색과 외부 배낭 왜곡 측정이 모두 실제 채널 활성값 에너지를 반영하여 전 구간에서 **`+12.5 ~ +15.9 dB` `h-SQNR` 향상 및 `16.9× ~ 22.2×` 출력 MSE 감소**를 달성합니다(`VTQ 1.1 @ 2.458 bpw`가 **`-44.9%` 더 작은 용량**으로 무보정 `VTQ 1.0 @ 4.458 bpw`의 품질을 상회).
 
 ---
 
@@ -116,11 +167,12 @@ Ampere(`sm_80+`) 이상을 겨냥한 기존 격자·트렐리스 양자화 포�
 
 ```text
 vtq/
-├── include/vtq/vtq.h          # 헤더 온리 C++17 호스트 및 CUDA sm_70 VTQ 1.0 코덱 + Quadpair 스위즐러
-├── src/vtq_encoder_sm70.cu    # 멀티 GPU Volta CUDA 인코더 (BF16/FP16/FP32/Q8_0 + Cholesky LDLQ) 및 C ABI
-├── python/vtq_codec.py        # 클린룸 NumPy 레퍼런스 인코더/디코더 (Layer-1/Layer-2 + LDLQ 검증)
-├── tools/convert_qwen4_vtq.py # 저메모리 스트리밍 BF16/FP16/FP32/Q8_0 GGUF -> 분할 VTQ 1.0 GGUF v3 변환기
+├── include/vtq/vtq.h          # 헤더 온리 C++17 호스트 및 CUDA sm_70 VTQ 1.0 와이어 코덱 + Quadpair 스위즐러
+├── src/vtq_encoder_sm70.cu    # 멀티 GPU Volta CUDA 인코더 (VTQ 1.0 + VTQ 1.1 --imatrix / eval + LDLQ) 및 C ABI
+├── python/vtq_codec.py        # 클린룸 NumPy 레퍼런스 코덱, imatrix 로더, G8/G16 솔버 및 배낭 DP 배분기
+├── tools/convert_qwen4_vtq.py # 저메모리 스트리밍 GGUF -> 분할 VTQ 1.0 / 1.1 (--imatrix, --knapsack) 변환기
 ├── tests/vtq_host_test.cpp    # 순수 C++17 호스트 검증 및 Python<->C++ 바이너리 벡터 일치 테스트
+├── tests/test_vtq_1_1.py      # VTQ 1.1 와이어 호환성, imatrix 파서, 배낭 전역 최적성 및 다층 MoE 품질 벤치마크
 ├── FORMAT.md / FORMAT.ko.md   # 바이너리 포맷 정규 명세서 (영문 / 국문)
 ├── CMakeLists.txt / Makefile  # CMake 및 Make 빌드 구성 (CUDA sm_70 + 호스트 전용 모드 지원)
 └── LICENSE                    # Apache-2.0 라이선스
@@ -134,6 +186,7 @@ vtq/
 
 ```bash
 python3 python/vtq_codec.py --self-test
+python3 tests/test_vtq_1_1.py --benchmark
 
 cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF
 cmake --build build --parallel
@@ -142,7 +195,7 @@ ctest --test-dir build --output-on-failure
 
 ### 2. Volta `sm_70` CUDA 인코더 라이브러리 및 GPU 셀프 테스트 빌드
 
-`libvtq_enc.so`는 `extern "C"` ABI로 `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_f32_ldlq`를 모두 제공합니다.
+`libvtq_enc.so`는 `extern "C"` ABI로 `vtq128_encode_{bf16,f16,f32,q8_0}`, `vtq128_encode_{bf16,f16,f32,q8_0}_imatrix`, `vtq128_eval_{bf16,f16,f32,q8_0}`, `vtq128_encode_f32_ldlq`를 모두 제공합니다.
 
 ```bash
 # Make 사용 시:
@@ -153,13 +206,25 @@ make all
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=70
 cmake --build build --parallel
 ./build/vtq_enc_test 0
+ctest --test-dir build --output-on-failure
 ```
 
-### 3. `BF16` / `FP16` / `Q8_0` GGUF 마스터 모델을 `VTQ 1.0` GGUF v3로 멀티 GPU 변환
+### 3. `BF16` / `FP16` / `Q8_0` GGUF 마스터 모델을 `VTQ 1.0 / 1.1` GGUF v3로 멀티 GPU 변환
 
 첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 코어 샤드를 자동 탐색하며, 출력 샤드 단위로 스트리밍 변환해 호스트 RAM 점유율을 낮게 유지합니다.
 
 ```bash
+# VTQ 1.1 활성값 중요도 가중(--imatrix) + 파레토 최적 혼합 티어 배낭 배분(--knapsack --target-bpw 2.8, 3.4, 3.7, 4.2, 4.5, 5.1 등):
+python3 tools/convert_qwen4_vtq.py \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
+  --lib ./libvtq_enc.so \
+  --imatrix /path/to/imatrix.gguf \
+  --knapsack \
+  --target-bpw 3.4 \
+  --out-dir /path/to/output-VTQ-3.4bpw \
+  --gpus 0,1,2,3
+
+# Data-Free VTQ 1.0 기본 프리셋 변환 (--imatrix / --knapsack 생략 시 100% 기존 하위 호환 동작):
 python3 tools/convert_qwen4_vtq.py \
   --src /path/to/model-BF16-00001-of-00004.gguf \
   --lib ./libvtq_enc.so \
@@ -181,6 +246,6 @@ python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.
 
 ## 클린룸 출처 및 라이선스
 
-**VTQ 1.0**은 고전 공개 수학 이론(실베스터 월시-아다마르 변환, 8차원 고셋 $E_8$ 격자 및 Conway & Sloane 1982 최근접 격자점 디코딩, Lloyd-Max 비선형 양자화, Cholesky LDL 오차 피드백)과 공개된 NVIDIA Volta `sm_70` PTX ISA 하드웨어 명세만을 기반으로 독자 설계·구현된 클린룸 프로젝트입니다.
+**VTQ (`1.0` 바이너리 명세 및 `1.1` 중요도 가중 / 배낭 배분 인코더)**는 고전 공개 수학 이론(실베스터 및 크로네커 월시-아다마르 변환, 8차원 고셋 $E_8$ 격자 및 Conway & Sloane 1982 최근접 격자점 디코딩, Lloyd-Max 비선형 양자화, 다중 선택 배낭 동적 계획법 및 라그랑주 쌍대성, Cholesky LDL 오차 피드백)과 공개된 NVIDIA Volta `sm_70` PTX ISA 하드웨어 명세만을 기반으로 독자 설계·구현된 클린룸 프로젝트입니다.
 
 본 저장소는 **[Apache License, Version 2.0](LICENSE)** 하에 배포됩니다.
