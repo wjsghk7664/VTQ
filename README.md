@@ -14,7 +14,7 @@ Post-Volta lattice/trellis quantization formats (such as Ampere-targeted `INT8` 
 
 **VTQ 1.0** is designed directly around Volta's native hardware execution model:
 - **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA Tensor Cores** (Quadpair register fragment layout),
-- Concurrent **`INT32` + `FP16x2` + `HMMA`** dual/triple-issue execution pipes (`PRMT` `__byte_perm` + `__hsub2`),
+- **Dedicated `INT32` + `FP16x2` + `HMMA` execution pipelines** (`PRMT` `__byte_perm` + `__hsub2` pipeline overlap),
 - `6 MiB` L2 cache and `96 KiB` shared memory without `cp.async`, and
 - 8-wide x86 **AVX2 (`__m256`)** broadcast FMA symmetry for hybrid CPU+GPU 3-tier execution.
 
@@ -54,7 +54,7 @@ Post-Volta lattice/trellis quantization formats (such as Ampere-targeted `INT8` 
 ## Quality & Size Advantage: Standard GGUF Tier Equivalence (`Q2_K` – `Q8_0`)
 
 Beyond raw Volta Tensor Core throughput, **VTQ delivers `1 to 1.5` higher GGUF quality tiers at a smaller byte footprint** for three structural reasons:
-1. **Minimal Scale Overhead (`0.125 bpw`)**: A single FP16 scale per 128-element superblock costs only `0.125 bpw` (vs. `0.44 – 1.56 bpw` of nested sub-block scales/mins in standard `Q*_0` / `Q*_K` formats), dedicating `94% – 98%` of every byte to actual weight information.
+1. **Minimal Scale Overhead (`0.125 bpw`)**: A single FP16 scale per 128-element superblock costs only `0.125 bpw` (vs. `0.4375 – 0.625 bpw` of sub-block scales/mins across the `Q2_K`–`Q8_0` formats compared below), dedicating `94% – 98%` of every byte to actual weight information.
 2. **Orthonormal `R_64` Outlier Equalization**: Dual-block signed Walsh-Hadamard rotation spreads heavy-tailed LLM channel outliers (`kurtosis > 90`) into near-Gaussian coordinates, preventing the sub-block dynamic-range collapse seen in uniform scalar formats such as `Q4_0`.
 3. **Coupled Companded-$E_8$ Lattice + Optional `LDLQ` Hessian Feedback**: Combine dense 8D Gosset sphere-packing with Gaussian Lloyd-Max quantiles (`+3.24 – 3.60 dB` further layer-output `WX` SQNR gain across the 6 tiers below when calibrated with `LDLQ`).
 
@@ -87,7 +87,7 @@ Measured apples-to-apples in **[VoltaXceed](https://github.com/wjsghk7664/VoltaX
 | **KO Code** | `611.86 tok/s` | **`660.45 tok/s`** | **`+7.9%`** | `510.04 tok/s` | **`557.95 tok/s`** | **`+9.4%`** |
 | **KO JSON** | `431.35 tok/s` | **`568.08 tok/s`** | **`+31.7%`** | `373.84 tok/s` | **`452.85 tok/s`** | **`+21.1%`** |
 | **KO Prose** | `282.24 tok/s` | `280.02 tok/s` | `-0.8%` | `245.63 tok/s` | **`277.44 tok/s`** | **`+13.0%`** |
-| **Peak Card Power** | `322.6 / 341.7 W` | **`299.0 / 318.7 W`** | **`-23.0 W`** | `280.3 / 307.3 W` | **`260.4 / 297.7 W`** | **`-19.9 W`** |
+| **Peak Card Power** | `322.6 / 341.7 W` | **`299.0 / 318.7 W`** | **`-23.0 W`** | `280.3 / 307.3 W` | **`260.4 / 297.7 W`** | **`-9.6 W`** |
 
 ### 2. `DFlash2-B16` Exact Lossless (`--no-relax`, `invariance_mismatches = 0`, `C=1`)
 
@@ -105,12 +105,12 @@ Measured apples-to-apples in **[VoltaXceed](https://github.com/wjsghk7664/VoltaX
 | **KO Struct (`T=0.7`)** | `556.95` ($\tau=9.11$) | **`614.76`** ($\tau=9.11$) | **`+10.4%`** | `472.14` ($\tau=8.90$) | **`498.37`** ($\tau=8.90$) | **`+5.6%`** |
 | **KO Code (`T=0.7`)** | `526.17` ($\tau=8.23$) | **`586.11`** ($\tau=8.60$) | **`+11.4%`** | `398.53` ($\tau=6.89$) | **`506.24`** ($\tau=8.90$) | **`+27.0%`** |
 | **KO JSON Free (`T=0.7`)** | `410.45` ($\tau=5.93$) | **`491.21`** ($\tau=6.59$) | **`+19.7%`** | `346.14` ($\tau=5.93$) | **`410.47`** ($\tau=6.32$) | **`+18.6%`** |
-| **Peak Card Power** | `327.0 / 348.9 W` | **`304.2 / 324.4 W`** | **`-24.5 W`** | `286.7 / 314.9 W` | **`262.1 / 296.0 W`** | **`-24.6 W`** |
+| **Peak Card Power** | `327.0 / 348.9 W` | **`304.2 / 324.4 W`** | **`-24.5 W`** | `286.7 / 314.9 W` | **`262.1 / 296.0 W`** | **`-18.9 W`** |
 
 - **Raw (`R=1`, `--no-drafter`) & Pure Prefill (`vx-prefill`, `pf_hi`)**:
   - Raw decode: NVLink `160.36 tok/s` (`VTQ`) vs `164.69 tok/s` (`FITQ`); PCIe `139.68 tok/s` (`VTQ`) vs `143.59 tok/s` (`FITQ`).
   - Pure Prefill (`4K / 16K / 32K`): NVLink **`6,176.7 / 5,824.4 / 5,762.0 tok/s`** (`VTQ`, `~97%` of `FITQ`'s `6,375.4 / 5,997.8 / 5,925.0 tok/s`); PCIe **`3,473.7 / 3,355.1 / 3,334.8 tok/s`** (`VTQ`) vs `4,295.7 / 4,117.2 / 4,081.2 tok/s` (`FITQ`).
-  - **Key Takeaway**: Because `VTQ`'s pre-swizzled `[8×128]` Quadpair tiles feed `mma.sync.aligned.m8n8k4` directly without intermediate FP16 dequantization staging, multi-row (`rows=16`) speculative decoding achieves **up to `663.50 tok/s` strict lossless (`+11.4%` vs `FITQ-5.1`, spanning `-5.1%` to `+27.0%` across lossless workloads, and up to `+31.7%` under `--relax 0.30` Full-Acceleration) while drawing `20 ~ 25 W` less peak GPU power**.
+  - **Key Takeaway**: Because `VTQ`'s pre-swizzled `[8×128]` Quadpair tiles feed `mma.sync.aligned.m8n8k4` directly without intermediate FP16 dequantization staging, multi-row (`rows=16`) speculative decoding achieves **up to `663.50 tok/s` strict lossless (`+11.4%` vs `FITQ-5.1`, spanning `-5.1%` to `+27.0%` across lossless workloads, and up to `+31.7%` under `--relax 0.30` Full-Acceleration) while drawing `9.6 ~ 24.5 W` less peak GPU power**.
 
 ---
 
