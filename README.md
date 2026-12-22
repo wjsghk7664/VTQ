@@ -10,7 +10,9 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-yellow.svg" alt="Apache-2.0" /></a>
 </p>
 
-**VTQ** is a clean-room weight quantization format, header-only C++17/CUDA `sm_70` decoder library, and multi-GPU GGUF v3 conversion engine built from first principles for **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)**.
+**VTQ** is a clean-room weight quantization format built from first principles for **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)**.
+
+It ships a header-only C++17/CUDA `sm_70` decoder library alongside a multi-GPU GGUF v3 conversion engine.
 
 **Jump to:** [Build & Quick Start](#build--quick-start) · [Why VTQ?](#why-vtq) · [Format Ladder](#format-ladder-gguf-band-6469) · [GGUF Quality Equivalence](#quality--size-advantage-vs-standard-gguf) · [V100 Benchmarks](#empirical-volta-sm_70-benchmark-vtq-51-vs-fitq-51) · [Spec (`FORMAT.md`)](FORMAT.md)
 
@@ -63,14 +65,19 @@ python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.
 ```
 
 > [!NOTE]
-> **Migrating legacy flat checkpoints:** Legacy directories whose `.gguf` shards live directly at the root of `--out-dir` (without `.vtq_versions/`) cannot be overwritten in-place. Publish into a fresh versioned `--out-dir` and switch to `--exec-serving` or `--resolve-serving-path`.
+> **Migrating legacy flat checkpoints**
+>
+> Legacy directories whose `.gguf` shards live directly at the root of `--out-dir` (without `.vtq_versions/`) cannot be overwritten in-place.
+>
+> Publish into a fresh versioned `--out-dir` and switch to `--exec-serving` or `--resolve-serving-path`.
 
 ---
 
 ## Why VTQ?
 
-Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.async`, `redux.sync`) and emit non-integer-centered `uint8` codes that require extra FP16 staging or `xsum` residual planes on Volta.
-**VTQ 1.0** targets Volta's native hardware directly:
+Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.async`, `redux.sync`) and emit non-integer-centered `uint8` codes.
+
+On Volta, that forces extra FP16 staging or `xsum` residual planes — whereas **VTQ 1.0** targets Volta's native hardware directly:
 
 - **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA Tensor Cores** (direct Quadpair fragment layout).
 - **Concurrent `INT32` + `FP16x2` + `HMMA` issue pipes** (`PRMT` `__byte_perm` + `__hsub2`).
@@ -81,15 +88,18 @@ Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.as
 
 1. **Two-Layer All-Topology Layout (`128-Elem GGUF Block` $\leftrightarrow$ `[8×128]` Quadpair Super-Tile)**
    - **Disk (`Layer 1`)**: Row-independent 128-elem blocks (`34..82 B`) stay 100% byte-sliceable across offload, `PP`, and `TP+EP` without re-encoding.
-   - **Memory (`Layer 2`)**: $O(1)$ load-time `memcpy` swizzle (`pack_vtq_matrix_qp`) interleaves 8 rows into `mma.m8n8k4` lane order with `0 B` overhead (`16 B` FP16 Scale Plane + `64 B`-aligned Payload Planes).
+   - **Memory (`Layer 2`)**: $O(1)$ load-time `memcpy` swizzle (`pack_vtq_matrix_qp`) maps 8 rows to `mma.m8n8k4` lanes with `0 B` overhead (`16 B` FP16 Scale + `64 B`-aligned Payloads).
 2. **Half-Warp `R_64` Orthonormal Walsh-Hadamard Basis**
    - Splits 128 elements into two 64-elem signed WHT blocks (`1/8 = 2^-3` exact scaling), rotating across one warp in **4 `__shfl_xor_sync` steps** (`mask = 1, 2, 4, 8`).
 3. **`0-IMUL` 4-State Coupled Companded-$E_8$ (`CCE8`) Codebooks**
-   - Combines 8D Gosset lattice ($E_8 = D_8 \cup (D_8 + \frac{1}{2})$), Gaussian Lloyd-Max quantiles, and intra-lane 4-state shell coupling (zero cross-lane shuffles, zero 32-bit `IMUL`).
+   - Combines 8D Gosset lattice ($E_8 = D_8 \cup (D_8 + \frac{1}{2})$), Gaussian Lloyd-Max quantiles, and intra-lane 4-state shell coupling.
+   - Requires zero cross-lane shuffles and zero 32-bit `IMUL` instructions.
 4. **`0x6000` Half-ULP Direct-HMMA Reconstruction (`0 B` `xsum`)**
-   - Encodes half-integers $v \in [-63.0, +63.5]$ as $m = 2(v + 64) \in [2..254]$; exploiting binary16 `1 ULP = 0.5` in `[512, 1024)` (`0x6000`), `__byte_perm` + `__hsub2(..., 0x60806080u)` produces exact zero-centered `half2` fragments in registers.
+   - Encodes half-integers $v \in [-63.0, +63.5]$ as $m = 2(v + 64) \in [2..254]$, exploiting binary16 `1 ULP = 0.5` in `[512, 1024)` (`0x6000`).
+   - `__byte_perm` + `__hsub2(..., 0x60806080u)` produces exact zero-centered `half2` fragments directly in registers.
 5. **Closed-Form Conway-Sloane $O(8)$ Viterbi + Cholesky LDLQ Encoder**
-   - Multi-GPU CUDA solver (`src/vtq_encoder_sm70.cu`) with 6-point multi-scale search, 2-pass monotonic FP16 scale refit, and optional causal `LDLQ` Hessian feedback (`vtq128_encode_f32_ldlq`).
+   - Multi-GPU CUDA solver (`src/vtq_encoder_sm70.cu`) with 6-point multi-scale search and 2-pass monotonic FP16 scale refit.
+   - Supports optional causal `LDLQ` Hessian feedback (`vtq128_encode_f32_ldlq`).
 
 ---
 
@@ -109,6 +119,7 @@ Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.as
 ## Quality & Size Advantage vs Standard GGUF
 
 **VTQ delivers `1 to 1.5` higher GGUF quality tiers at a smaller footprint**:
+
 - **Minimal Scale Overhead (`0.125 bpw`)**: `94–98%` of every byte holds weights (vs `0.44–1.56 bpw` overhead in `Q*_0`/`Q*_K`).
 - **`R_64` Outlier Equalization**: Spreads heavy-tailed LLM outliers (`kurtosis > 90`) into near-Gaussian coordinates.
 - **`CCE8` Lattice + Optional `LDLQ`**: Adds **`+2.0 to +3.4 dB`** layer-output `WX SQNR` with Hessian calibration.
@@ -122,16 +133,24 @@ Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.as
 | **`VTQ_T2P5`** | **`2.625`** | **`13.15 dB`** | **`16.55 dB`** | `Q3_K_M`–`Q4_0` at `Q2_K` size | Same `2.625 bpw` as `Q2_K` with **`+5.8 to +9.2 dB`** higher SQNR |
 | **`VTQ_T2`** | **`2.125`** | **`10.53 dB`** | **`14.13 dB`** | Above `Q2_K` *(near `Q3_K_M` w/ LDLQ)* | **`-19.0%`** smaller than `Q2_K` |
 
-> *Reference `WX SQNR` on heavy-tailed LLM MoE weights (`kurtosis = 92.8`): `Q2_K 7.39 dB` (`2.625`), `Q3_K_M 15.25` (`3.438`), `Q4_0 15.56` (`4.50`), `Q4_K_M 20.08` (`4.50`), `Q5_0 21.97` (`5.50`), `Q5_K_M 25.99` (`5.50`), `Q6_K 30.53` (`6.563`), `Q8_0 40.19 dB` (`8.50 bpw`).*
+> **Reference `WX SQNR`** on heavy-tailed LLM MoE weights (`kurtosis = 92.8`):
+>
+> - `Q2_K`: `7.39 dB` (`2.625`) · `Q3_K_M`: `15.25` (`3.438`) · `Q4_0`: `15.56` (`4.50`) · `Q4_K_M`: `20.08` (`4.50`)
+>
+> - `Q5_0`: `21.97` (`5.50`) · `Q5_K_M`: `25.99` (`5.50`) · `Q6_K`: `30.53` (`6.563`) · `Q8_0`: `40.19 dB` (`8.50 bpw`)
 
 ---
 
 ## Empirical Volta `sm_70` Benchmark: `VTQ-5.1` vs `FITQ-5.1`
 
-Measured apples-to-apples on **`2× Tesla V100-SXM2-16GB`** (`GPU A: 1053 MHz`, `GPU B: 1080 MHz`, `350 W` cap, `30–53°C`, `ECC DBE = 0`) running **`Qwen4-35B-A3B-KO` (`5.1bpw`)** in `TP-2` (`100%` VRAM) with **`DFlash2-B16`** (`rows=16`, Best-of-3, `256` tokens, `ctx=4096`).
+Apples-to-apples benchmark on **`2× Tesla V100-SXM2-16GB`** running **`Qwen4-35B-A3B-KO` (`5.1bpw`)** in `TP-2` (`100%` VRAM):
 
-- **Key Takeaway**: Direct `[8×128]` Quadpair → `m8n8k4` execution achieves up to **`663.5 tok/s` lossless (`+10% ~ +31.7%` faster than `FITQ`) while drawing `20–25 W` less GPU power**.
-- **Raw (`R=1`) & Pure Prefill (`4K / 16K / 32K`)**: Raw decode `160.36` vs `164.69` (NVLink), `139.68` vs `143.59` (PCIe); Pure Prefill **`6,176.7 / 5,824.4 / 5,762.0 tok/s`** (NVLink, `~97%` of `FITQ`'s `6,375.4 / 5,997.8 / 5,925.0`), **`3,473.7 / 3,355.1 / 3,334.8`** (PCIe vs `4,295.7 / 4,117.2 / 4,081.2`).
+- **Hardware & Run Setup**: `GPU A: 1053 MHz`, `GPU B: 1080 MHz`, `350 W` cap, `30–53°C`, `ECC DBE = 0`; **`DFlash2-B16`** (`rows=16`, Best-of-3, `256` tokens, `ctx=4096`).
+- **Key Takeaway**: Direct `[8×128]` Quadpair → `m8n8k4` reaches **`663.5 tok/s` lossless** (`+10% ~ +31.7%` faster than `FITQ`) at **`20–25 W` lower GPU power**.
+- **Raw Decode (`R=1`)**: `160.36` vs `164.69 tok/s` (NVLink); `139.68` vs `143.59 tok/s` (PCIe).
+- **Pure Prefill (`4K / 16K / 32K`)**:
+  - **NVLink**: **`6,176.7 / 5,824.4 / 5,762.0 tok/s`** (`~97%` of `FITQ`'s `6,375.4 / 5,997.8 / 5,925.0`).
+  - **PCIe**: **`3,473.7 / 3,355.1 / 3,334.8 tok/s`** (vs `FITQ` `4,295.7 / 4,117.2 / 4,081.2`).
 
 ### 1. `DFlash2-B16` Exact Lossless (`--no-relax`, `invariance_mismatches = 0`, `C=1`)
 
@@ -185,6 +204,8 @@ vtq/
 
 ## Clean-Room Provenance & License
 
-**VTQ 1.0** is an original specification and clean-room implementation built solely on public-domain mathematics (Sylvester Walsh-Hadamard transforms, 8D Gosset $E_8$ lattice & Conway-Sloane 1982 decoding, Lloyd-Max quantization, Cholesky LDL error feedback) and public NVIDIA Volta `sm_70` PTX ISA semantics.
+**VTQ 1.0** is an original specification and clean-room implementation built solely on public-domain mathematics and public NVIDIA Volta `sm_70` PTX ISA semantics.
+
+Its design draws exclusively on Sylvester Walsh-Hadamard transforms, 8D Gosset $E_8$ lattice (Conway-Sloane 1982 decoding), Lloyd-Max quantization, and Cholesky LDL error feedback.
 
 Released under the **[Apache License, Version 2.0](LICENSE)**.

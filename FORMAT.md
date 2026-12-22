@@ -10,10 +10,12 @@
 
 1. **Layer 1 — Canonical 128-Element GGUF Disk Block (`34 .. 82 B`)**
    - Row-independent 128-element superblock (`[2B IEEE-754 FP16 scale d] + [4 × 32-weight slices q = 0..3]`).
-   - 100% byte-sliceable without re-encoding across single-GPU 3-tier offload, Pipeline Parallel (`PP`), Tensor/Expert Parallel (`TP+EP` row/column sharding), asymmetric VRAM topologies, and GDN head splits.
+   - 100% byte-sliceable without re-encoding across single-GPU 3-tier offload, Pipeline Parallel (`PP`), and Tensor/Expert Parallel (`TP+EP` row/column sharding).
+   - Also supports asymmetric VRAM topologies and GDN head splits without re-encoding.
 2. **Layer 2 — In-Memory Pre-Swizzled `[M = 8 × K = 128]` Volta Quadpair Super-Tile (`272 .. 656 B`)**
    - Formed at load time via $O(1)$ pure-`memcpy` byte swizzling (`pack_vtq_matrix_qp` / `unpack_vtq_row_qp`; tail rows when $M \bmod 8 \neq 0$ remain in canonical row-major layout).
-   - Every super-tile begins with a **16-byte FP16 Scale Plane** (`uint16_t d[8]`), followed by **64-byte-aligned warp-coalesced Payload Planes** indexed directly by Volta `mma.sync.aligned.m8n8k4` lane `0..31`.
+   - Begins with a **16-byte FP16 Scale Plane** (`uint16_t d[8]`).
+   - Followed by **64-byte-aligned warp-coalesced Payload Planes** indexed directly by Volta `mma.sync.aligned.m8n8k4` lane `0..31`.
 
 ---
 
@@ -24,27 +26,34 @@ Within each 128-element block, columns `0..63` (`b64 = 0`) and `64..127` (`b64 =
 $$\tilde{w} = R_{64}(w) = \frac{1}{8} H_{64} \left( s_{64} \odot w \right), \qquad w = R_{64}^T(\tilde{w}) = s_{64} \odot \left( \frac{1}{8} H_{64} \tilde{w} \right)$$
 
 where:
+
 - $H_{64}$ is the unnormalized $64 \times 64$ Sylvester Walsh-Hadamard matrix (exact $1/8 = 2^{-3}$ normalization introduces zero IEEE-754 mantissa rounding), and
 - $s_{64} \in \{-1, +1\}^{64}$ is defined by the balanced 64-bit sign mask `S64 = {0xD4B26E19u, 0x71E8A34Du}` (bit `1` $\to -1$, bit `0` $\to +1$).
 
-On Volta `sm_70`, `rot128_2x64_in_reg` transforms an entire 128-element activation vector across one 32-lane warp (two 16-lane half-warps) using only **4 `__shfl_xor_sync` steps (`mask = 1, 2, 4, 8`)** and **0 B of shared memory**.
+On Volta `sm_70`, `rot128_2x64_in_reg` transforms an entire 128-element activation vector across one 32-lane warp (two 16-lane half-warps):
+
+- Uses only **4 `__shfl_xor_sync` steps (`mask = 1, 2, 4, 8`)** and **0 B of shared memory**.
 
 ---
 
 ## 3. Volta `mma.m8n8k4` Quadpair Lane Ownership
 
 For warp lane `lane` $\in \{0..31\}$:
+
 - **Quadpair slice**: `q = (lane >> 2) & 3` $\in \{0, 1, 2, 3\}$
 - **Tile row index**: `j = (lane & 3) + 4 * (lane >> 4)` $\in \{0..7\}$
 - **Inverse bijection**: `lane = ((j >> 2) << 4) | (q << 2) | (j & 3)`
 
 Lane `lane` owns **32 rotated weights** of row `j`, organized as **4 sequential 8-element $E_8$ steps (`step = 0..3`)**:
+
 - `step 0`: columns `16 * q + 0 .. 16 * q + 7` (inside `b64 = 0`)
 - `step 1`: columns `16 * q + 8 .. 16 * q + 15` (inside `b64 = 0`)
 - `step 2`: columns `64 + 16 * q + 0 .. 64 + 16 * q + 7` (inside `b64 = 1`)
 - `step 3`: columns `64 + 16 * q + 8 .. 64 + 16 * q + 15` (inside `b64 = 1`)
 
-Because the 4-state trellis starts at `state = 0` at `step = 0` and evolves purely across `step 0 -> 1 -> 2 -> 3` within each `q` slice owned by a single lane, **decoding requires zero cross-lane shuffles, zero `__syncwarp` barriers, and zero shared-memory staging**.
+The 4-state trellis starts at `state = 0` at `step = 0` and evolves purely across `step 0 -> 1 -> 2 -> 3` within each single-lane `q` slice.
+
+As a result, **decoding requires zero cross-lane shuffles, zero `__syncwarp` barriers, and zero shared-memory staging**.
 
 ---
 
@@ -70,7 +79,9 @@ Every codebook byte $m \in [2..254]$ encodes an exact signed half-integer quanti
 
 $$v = 0.5 \times (m - 128) = \text{fp16}(\text{0x6000} \mid m) - \text{fp16}(\text{0x6080})$$
 
-Because IEEE-754 binary16 has $1\text{ ULP} = 0.5$ across the $[512, 1024)$ exponent band (`0x6000`) and $\text{0x6080} = 576.0 = 512.0 + 0.5 \times 128$, one `__byte_perm(m4, 0x60006000u, sel)` followed by `__hsub2(..., 0x60806080u)` constructs exact zero-centered `half2` HMMA fragments directly in registers:
+In IEEE-754 binary16, the $[512, 1024)$ exponent band (`0x6000`) has $1\text{ ULP} = 0.5$, and $\text{0x6080} = 576.0 = 512.0 + 0.5 \times 128$.
+
+Therefore, one `__byte_perm(m4, 0x60006000u, sel)` plus `__hsub2(..., 0x60806080u)` constructs exact zero-centered `half2` HMMA fragments directly in registers:
 
 $$\hat{\tilde{w}}_{j, k} = v_{j, k} \cdot \text{f32}(d_j), \qquad \text{Residual Centre Error} \equiv 0.0$$
 
@@ -97,9 +108,15 @@ Each 128-element block begins with `uint16_t d` (`[0..1]`, IEEE-754 FP16 scale),
 
 Every super-tile begins with `[0 .. 15]`: `uint16_t d[8]` (`16 B`), followed by 64-byte-aligned warp-coalesced planes indexed by `lane` $\in \{0..31\}$:
 
-- **`VTQ_T2` (`64`, `272 B`)**: `[16 .. 271]` (`256 B`): `uint2 p64[32]` (`1× LDG.64` per lane; 4 × `16-bit` step words: `bit 0 = c`, `bits 1..14 = u0..u6`, `bit 15 = u7_hi`).
-- **`VTQ_T2P5` (`65`, `336 B`)**: `[16 .. 271]` (`256 B`): `uint2 base64[32]` + `[272 .. 335]` (`64 B`): `uint16_t hi16[32]` (MSB bit 2 of `u0..u3` for steps `0..3`).
-- **`VTQ_T3` (`66`, `400 B`)**: `[16 .. 271]` (`256 B`): `uint2 lo64[32]` + `[272 .. 399]` (`128 B`): `uint32_t hi32[32]` (4 × `24-bit` step words: `bit 0 = c`, `bits 1..21 = u0..u6`, `bits 22..23 = u7_hi`).
-- **`VTQ_T3P5` (`67`, `464 B`)**: `[16 .. 271]` (`256 B`): `uint2 lo64[32]` + `[272 .. 399]` (`128 B`): `uint32_t mid32[32]` + `[400 .. 463]` (`64 B`): `uint16_t hi16[32]` (MSB bit 3 of `u0..u3` for steps `0..3`).
-- **`VTQ_T4` (`68`, `528 B`)**: `[16 .. 527]` (`512 B`): `uint4 p128[32]` (`1× LDG.128` per lane; 4 × `32-bit` step words: `bit 0 = c`, `bits 1..28 = u0..u6`, `bits 29..31 = u7_hi`).
-- **`VTQ_T5` (`69`, `656 B`)**: `[16 .. 527]` (`512 B`): `uint4 lo128[32]` + `[528 .. 655]` (`128 B`): `uint32_t hi32[32]` (`LDG.128 + LDG.32` per lane; 4 × `40-bit` step words: `bit 0 = c`, `bits 1..35 = u0..u6`, `bits 36..39 = u7_hi`).
+- **`VTQ_T2` (`64`, `272 B`)**: `[16 .. 271]` (`256 B`): `uint2 p64[32]` (`1× LDG.64` per lane).
+  - 4 × `16-bit` step words: `bit 0 = c`, `bits 1..14 = u0..u6`, `bit 15 = u7_hi`.
+- **`VTQ_T2P5` (`65`, `336 B`)**: `[16 .. 271]` (`256 B`): `uint2 base64[32]` + `[272 .. 335]` (`64 B`): `uint16_t hi16[32]`.
+  - `hi16` stores MSB bit 2 of `u0..u3` for steps `0..3`.
+- **`VTQ_T3` (`66`, `400 B`)**: `[16 .. 271]` (`256 B`): `uint2 lo64[32]` + `[272 .. 399]` (`128 B`): `uint32_t hi32[32]`.
+  - 4 × `24-bit` step words: `bit 0 = c`, `bits 1..21 = u0..u6`, `bits 22..23 = u7_hi`.
+- **`VTQ_T3P5` (`67`, `464 B`)**: `[16 .. 271]` (`256 B`): `uint2 lo64[32]` + `[272 .. 399]` (`128 B`): `uint32_t mid32[32]` + `[400 .. 463]` (`64 B`): `uint16_t hi16[32]`.
+  - `hi16` stores MSB bit 3 of `u0..u3` for steps `0..3`.
+- **`VTQ_T4` (`68`, `528 B`)**: `[16 .. 527]` (`512 B`): `uint4 p128[32]` (`1× LDG.128` per lane).
+  - 4 × `32-bit` step words: `bit 0 = c`, `bits 1..28 = u0..u6`, `bits 29..31 = u7_hi`.
+- **`VTQ_T5` (`69`, `656 B`)**: `[16 .. 527]` (`512 B`): `uint4 lo128[32]` + `[528 .. 655]` (`128 B`): `uint32_t hi32[32]` (`LDG.128 + LDG.32` per lane).
+  - 4 × `40-bit` step words: `bit 0 = c`, `bits 1..35 = u0..u6`, `bits 36..39 = u7_hi`.
