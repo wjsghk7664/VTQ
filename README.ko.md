@@ -1,7 +1,7 @@
 # VTQ — Volta Tensor-Core 격자 양자화 (`sm_70`)
 
 <p align="center">
-  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong>
+  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 <p align="center">
