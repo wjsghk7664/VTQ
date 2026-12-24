@@ -1,7 +1,7 @@
 # VTQ — Volta Tensor Core 格点量化 (`sm_70`)
 
 <p align="center">
-  <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong>
+  <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
