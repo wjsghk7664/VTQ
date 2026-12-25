@@ -1,20 +1,20 @@
-# VTQ — Volta Tensor-Core Lattice Quantization (`sm_70`)
+# VTQ — Tensor-Core Lattice Quantization (`sm_70` – `sm_120`)
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
-  <a href="FORMAT.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%28FORMAT.md%29-2563EB.svg" alt="Spec VTQ 1.0" /></a>
-  <a href="#build--quick-start"><img src="https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg" alt="Target Volta sm_70" /></a>
+  <a href="FORMAT.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%2F%201.1%20%28FORMAT.md%29-2563EB.svg" alt="Spec VTQ 1.0 / 1.1" /></a>
+  <a href="#build--quick-start"><img src="https://img.shields.io/badge/CUDA%20Archs-sm__70%20%7C%2075%20%7C%2080%20%7C%2086%20%7C%2089%20%7C%20120-76B900.svg" alt="CUDA Archs sm_70 to sm_120" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-yellow.svg" alt="Apache-2.0" /></a>
 </p>
 
-**VTQ** is a clean-room weight quantization format built from first principles for **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)**.
+**VTQ** is a clean-room weight quantization format built from first principles for **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)** and generalized in **VTQ 1.1** across modern CUDA architectures (**`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120` / `sm_120a`**) with 100% bit-exact parity with the VTQ 1.0 `VTQ_T2..VTQ_T5` specification (GGUF types `64..69`).
 
-It ships a header-only C++17/CUDA `sm_70` decoder library alongside a multi-GPU GGUF v3 conversion engine.
+It ships a header-only C++17/CUDA decoder library, a zero-stack (`STACK:0`, `LOCAL:0`) multi-architecture CUDA encoder library, a zero-`llama.cpp` direct HuggingFace `safetensors` → VTQ GGUF v3 converter covering 5 model families, and a sensitivity-aware mixed-precision auto-allocator (`--auto-mixed-bpw`).
 
-**Jump to:** [Build & Quick Start](#build--quick-start) · [Why VTQ?](#why-vtq) · [Format Ladder](#format-ladder-gguf-band-6469) · [GGUF Quality Equivalence](#quality--size-advantage-vs-standard-gguf) · [V100 Benchmarks](#empirical-volta-sm_70-benchmark-vtq-51-vs-fitq-51) · [Spec (`FORMAT.md`)](FORMAT.md)
+**Jump to:** [Build & Quick Start](#build--quick-start) · [Direct HF Converters](#3-direct-huggingface-safetensors--vtq-gguf-v3-zero-llamacpp) · [Auto-Mixed BPW](#4-sensitivity-aware-mixed-precision-auto-allocator---auto-mixed-bpw) · [Why VTQ?](#why-vtq) · [Format Ladder](#format-ladder-gguf-band-6469) · [GGUF Quality Equivalence](#quality--size-advantage-vs-standard-gguf) · [V100 Benchmarks](#empirical-volta-sm_70-benchmark-vtq-51-vs-fitq-51) · [Spec (`FORMAT.md`)](FORMAT.md)
 
 ---
 
@@ -24,35 +24,88 @@ It ships a header-only C++17/CUDA `sm_70` decoder library alongside a multi-GPU 
 
 ```bash
 python3 python/vtq_codec.py --self-test
+python3 -m unittest discover -s tests -p "test_*.py" -v
 
-cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF
+cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF -DVTQ_WERROR=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### 2. Build Volta `sm_70` CUDA Encoder Library & GPU Self-Test
+### 2. Multi-Architecture CUDA Encoder Library (`sm_70;75;80;86;89;120` / `120a`)
 
-Exports `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, and `vtq128_encode_f32_ldlq` via `extern "C"`:
+Exports `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_mxfp4`, and `vtq128_encode_f32_ldlq` via `extern "C"`. Every kernel compiles warnings-free (`-DVTQ_WERROR=ON`) with `STACK:0` and `LOCAL:0` across all 6 architectures:
 
 ```bash
-# Via Make
-make all
-./vtq_enc_test 0
-
-# Or via CMake
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=70
+# Via CMake (default builds all 6 architectures: 70;75;80;86;89;120)
+cmake -S . -B build -DVTQ_CUDA_ARCHS="70;75;80;86;89;120" -DVTQ_WERROR=ON
 cmake --build build --parallel
 ./build/vtq_enc_test 0
+
+# Blackwell architecture-accelerated target (sm_120a)
+cmake -S . -B build-120a -DVTQ_CUDA_ARCHS="70;75;80;86;89;120a" -DVTQ_WERROR=ON
+cmake --build build-120a --parallel
+
+# Or via Make (defaults to VTQ_CUDA_ARCHS="70 75 80 86 89 120"; supports legacy CUDA_ARCH=sm_70)
+make all
+./vtq_enc_test 0
 ```
 
-### 3. Convert a `BF16` / `FP16` / `Q8_0` GGUF Master to Multi-Shard `VTQ 1.0`
+### 3. Direct HuggingFace `safetensors` → `VTQ` GGUF v3 (Zero `llama.cpp`)
 
-Passing shard 1 (`*-00001-of-0000N.gguf`) auto-discovers sibling shards and streams conversion with bounded host RAM:
+`tools/convert_hf_to_vtq.py` converts single or sharded HuggingFace / native `safetensors` (`BF16`, `FP16`, `FP32`, `FP8 E4M3FN` + block scales, and OCP `MXFP4` E2M1 + UE8M0) directly into sharded VTQ GGUF v3 without `llama.cpp` or PyTorch. Pass `--lib ./libvtq_enc.so --gpus 0,1,...` for multi-GPU CUDA encoding, or omit `--lib` for the bit-exact CPU-only NumPy backend:
+
+| `--arch` | Model Family | Key Native Features Handled |
+| :--- | :--- | :--- |
+| `qwen4exp` | **Qwen4-35B-A3B** / Qwen3.8-Flash-Next | Hybrid GDN (`-exp(A_log)`) + QSA + Indexer + HyperConnections + 3D MoE + PLE |
+| `hy_v4_flash` | **Hy4.1-flash** | Hybrid Gated-MLA (DSA/SWA), `kv_b_proj` → `attn_k_b`/`attn_v_b` split, iHC, LatentMoE, Engram |
+| `mistral5` | **Mistral-5** (`Nano-95B` & `Flash-422B`) | `params.json`/`config.json`, `tekken.json`, GDP + DSA + WideRes, uniform & ragged dead-neuron-pruned `ffn_exp_ff` (128-aligned) + MXFP4 |
+| `deepseek_v41` | **DeepSeek-V4.1** (`ds41`) | CSA2 + mHC + FP8 32×32 dense projections + MXFP4/BF16 routed MoE (`w1/w3/w2`) + Engram |
+| `gemma4` | **Gemma-4** (`26B-A4B` MoE & Dense) | SWA + Global `K==V` (`v_proj` omission), proportional RoPE, direct RMSNorm, router/expert scales, `layer_scalar` |
+
+```bash
+# Auto-detect architecture and convert directly from HF safetensors (GPU accelerated)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# CPU-only bit-exact conversion (omit --lib)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-4.1bpw \
+  --arch auto --tier 4.1bpw
+```
+
+### 4. Sensitivity-Aware Mixed-Precision Auto-Allocator (`--auto-mixed-bpw`)
+
+Synthesizes per-layer / per-expert mixed VTQ recipes (`VTQ_T2..VTQ_T5`, e.g., `422B VTQ-mixed-160g`) automatically from a `--target-bpw` or `--target-gb` budget while strictly protecting norms, biases, routers, embeddings, `lm_head`, hyper-connection/wide-residual control weights, and non-128-aligned tensors, and keeping paired `ffn_gate_exps`/`ffn_up_exps` tensors tier-matched:
+
+```bash
+# Synthesize a 160 GB mixed-precision VTQ checkpoint directly from HF safetensors
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/Mistral5-Flash-422B \
+  --out-dir /path/to/Mistral5-Flash-422B-VTQ-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# Or target an exact effective BPW with an optional activation/Hessian sensitivity JSON profile
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+```
+
+### 5. Convert an Existing `BF16` / `FP16` / `Q8_0` GGUF Master to Versioned `VTQ`
+
+Passing shard 1 (`*-00001-of-0000N.gguf`) auto-discovers sibling shards and streams conversion with bounded host RAM (supports both legacy manual `--tier` flags and `--auto-mixed-bpw --target-bpw/--target-gb`):
 
 ```bash
 python3 tools/convert_qwen4_vtq.py \
   --src /path/to/model-BF16-00001-of-00004.gguf \
-  --lib ./libvtq_enc.so \
+  --lib ./build/libvtq_enc.so \
   --out-dir /path/to/output-VTQ-5.1bpw \
   --tier 5.1bpw --gpus 0,1,2,3
 
@@ -77,7 +130,7 @@ python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.
 
 Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.async`, `redux.sync`) and emit non-integer-centered `uint8` codes.
 
-On Volta, that forces extra FP16 staging or `xsum` residual planes — whereas **VTQ 1.0** targets Volta's native hardware directly:
+On Volta, that forces extra FP16 staging or `xsum` residual planes — whereas **VTQ 1.0/1.1** targets Volta's native hardware directly while encoding cleanly across `sm_70` through `sm_120`:
 
 - **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA Tensor Cores** (direct Quadpair fragment layout).
 - **Concurrent `INT32` + `FP16x2` + `HMMA` issue pipes** (`PRMT` `__byte_perm` + `__hsub2`).
@@ -97,9 +150,9 @@ On Volta, that forces extra FP16 staging or `xsum` residual planes — whereas *
 4. **`0x6000` Half-ULP Direct-HMMA Reconstruction (`0 B` `xsum`)**
    - Encodes half-integers $v \in [-63.0, +63.5]$ as $m = 2(v + 64) \in [2..254]$, exploiting binary16 `1 ULP = 0.5` in `[512, 1024)` (`0x6000`).
    - `__byte_perm` + `__hsub2(..., 0x60806080u)` produces exact zero-centered `half2` fragments directly in registers.
-5. **Closed-Form Conway-Sloane $O(8)$ Viterbi + Cholesky LDLQ Encoder**
-   - Multi-GPU CUDA solver (`src/vtq_encoder_sm70.cu`) with 6-point multi-scale search and 2-pass monotonic FP16 scale refit.
-   - Supports optional causal `LDLQ` Hessian feedback (`vtq128_encode_f32_ldlq`).
+5. **Zero-Stack Closed-Form Conway-Sloane $O(8)$ Viterbi + Cholesky LDLQ Encoder**
+   - Multi-architecture CUDA solver (`src/vtq_encoder_sm70.cu`, `STACK:0`/`LOCAL:0` across `sm_70..sm_120`/`120a`) with 6-point multi-scale search and 2-pass monotonic FP16 scale refit.
+   - Supports direct `BF16`, `FP16`, `FP32`, `Q8_0`, OCP `MXFP4`, and optional causal `LDLQ` Hessian feedback (`vtq128_encode_f32_ldlq`).
 
 ---
 
@@ -190,13 +243,18 @@ Apples-to-apples benchmark on **`2× Tesla V100-SXM2-16GB`** running **`Qwen4-35
 
 ```text
 vtq/
-├── include/vtq/vtq.h          # Header-only C++17 host & CUDA sm_70 VTQ 1.0 codec + Quadpair swizzler
-├── src/vtq_encoder_sm70.cu    # Multi-GPU Volta CUDA encoder (BF16/FP16/FP32/Q8_0 + Cholesky LDLQ) & C ABI
+├── include/vtq/vtq.h          # Header-only C++17 host & CUDA VTQ 1.0/1.1 codec + Quadpair swizzler
+├── src/vtq_encoder_sm70.cu    # Zero-stack multi-arch CUDA encoder (sm_70..120/120a: BF16/FP16/FP32/Q8_0/MXFP4 + LDLQ)
 ├── python/vtq_codec.py        # Clean-room NumPy reference encoder/decoder (Layer-1/Layer-2 + LDLQ)
-├── tools/convert_qwen4_vtq.py # Low-RAM streaming GGUF -> sharded VTQ 1.0 GGUF v3 converter
-├── tests/vtq_host_test.cpp    # C++17 host verification + Python<->C++ canonical parity test
+├── python/vtq_mixed_alloc.py  # Sensitivity-aware mixed-precision rate-distortion bit-budget allocator (--auto-mixed-bpw)
+├── tools/vtq_hf_common.py     # Zero-llama.cpp pure-Python safetensors/GGUF v3/tokenizer/Q8_0/MXFP4/FP8 engine
+├── tools/convert_hf_to_vtq.py # Direct HF safetensors -> VTQ GGUF v3 converter (qwen4exp/hy_v4_flash/mistral5/deepseek_v41/gemma4)
+├── tools/convert_qwen4_vtq.py # Low-RAM streaming GGUF -> versioned sharded VTQ GGUF v3 converter
+├── tests/vtq_host_test.cpp    # C++17 host verification + Python<->C++ canonical bit-exact parity test
+├── tests/test_vtq_v11.py      # End-to-end verification for all 6 VTQ tiers, 5 HF model families, and --auto-mixed-bpw
 ├── FORMAT.md / FORMAT.ko.md   # Normative binary specification (English / Korean)
-├── CMakeLists.txt / Makefile  # CMake & Make build definitions (CUDA sm_70 + host-only mode)
+├── CMakeLists.txt / Makefile  # Multi-arch CMake & Make build definitions (VTQ_CUDA_ARCHS + VTQ_WERROR + host-only mode)
+├── NOTICE                     # Clean-room provenance & algorithmic acknowledgments
 └── LICENSE                    # Apache-2.0 License
 ```
 
@@ -204,8 +262,8 @@ vtq/
 
 ## Clean-Room Provenance & License
 
-**VTQ 1.0** is an original specification and clean-room implementation built solely on public-domain mathematics and public NVIDIA Volta `sm_70` PTX ISA semantics.
+**VTQ 1.0 / 1.1** is an original specification and clean-room implementation built solely on public-domain mathematics and public NVIDIA PTX ISA semantics.
 
-Its design draws exclusively on Sylvester Walsh-Hadamard transforms, 8D Gosset $E_8$ lattice (Conway-Sloane 1982 decoding), Lloyd-Max quantization, and Cholesky LDL error feedback.
+Its design draws on Sylvester Walsh-Hadamard transforms, 8D Gosset $E_8$ lattice (Conway-Sloane 1982 decoding), Lloyd-Max quantization, Cholesky LDL error feedback, and Lagrangian rate-distortion bit allocation (with sensitivity-guided mixed-precision workflow conceptually inspired by `Morrowmake/fitq`, Apache-2.0; see [`NOTICE`](NOTICE)).
 
 Released under the **[Apache License, Version 2.0](LICENSE)**.

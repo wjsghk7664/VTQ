@@ -4269,6 +4269,14 @@ def main():
     ap.add_argument("--lib", default="", help="Path to compiled libvtq_enc.so / vtq_enc.dll")
     ap.add_argument("--out-dir", default="", help="Output directory for versioned VTQ GGUF v3 checkpoint")
     ap.add_argument("--tier", default="5.1bpw", choices=list(TIERS.keys()))
+    ap.add_argument("--auto-mixed-bpw", action="store_true",
+                    help="Synthesize per-layer mixed VTQ_T2..T5 MoE tiers automatically from --target-bpw or --target-gb")
+    ap.add_argument("--target-bpw", type=float, default=None,
+                    help="Target effective trunk BPW when --auto-mixed-bpw is set")
+    ap.add_argument("--target-gb", type=float, default=None,
+                    help="Target total core size in SI GB when --auto-mixed-bpw is set")
+    ap.add_argument("--sensitivity-json", default="",
+                    help="Optional JSON sensitivity profile for --auto-mixed-bpw")
     ap.add_argument("--gpus", default="0,1,2,3", help="Comma-separated visible GPU indices (0-based)")
     ap.add_argument("--preserve-prefix", default="",
                     help="Optional comma-separated tensor prefixes to leave untouched (default: auto-detect embedded MTP block)")
@@ -4449,21 +4457,131 @@ def main():
         total_jobs = 0
         src_types_seen = set()
         required_src_types: set[int] = set()
-        for t in tensors:
-            out_t = classify_moe_tensor(t["name"], t["type"], t["dims"], tier_cfg, preserve_prefixes)
-            out_nb = ggml_nbytes(t["dims"], out_t)
-            rec = dict(t)
-            rec["out_type"] = out_t
-            rec["out_nbytes"] = out_nb
-            planned.append(rec)
-            if out_t != t["type"]:
-                total_jobs += 1
-                required_src_types.add(t["type"])
-                src_types_seen.add(ENCODABLE_SRC_TYPES[t["type"]])
-            elif (_is_moe_gu_tensor(t["name"]) or _is_moe_dn_tensor(t["name"])) and not _matches_preserve_prefix(
-                t["name"], preserve_prefixes
-            ):
-                src_types_seen.add(GGML_TYPE_NAMES.get(t["type"], f"ggml_type={t['type']}"))
+        mixed_plan_report = None
+        if args.auto_mixed_bpw:
+            if (args.target_bpw is None) == (args.target_gb is None):
+                raise ValueError("--auto-mixed-bpw requires exactly one of --target-bpw or --target-gb")
+            py_dir = str(Path(__file__).resolve().parent.parent / "python")
+            if py_dir not in sys.path:
+                sys.path.insert(0, py_dir)
+            import vtq_mixed_alloc as vma
+
+            prof = vma.load_sensitivity_json(args.sensitivity_json) if args.sensitivity_json else {}
+            tensor_scores = prof.get("tensor_scores", {})
+            act_energies = prof.get("act_energy", {})
+            pinned = prof.get("pinned_tiers", {})
+            n_layers_est = max((vma.parse_layer_index(str(t["name"])) for t in tensors), default=-1) + 1
+
+            t_by_name = {t["name"]: t for t in tensors}
+            paired_up_skip: set[str] = set()
+            pair_members: dict[str, tuple[str, str]] = {}
+            for t in tensors:
+                role_s = _canonical_tensor_role(str(t["name"]))
+                if role_s.endswith(".ffn_gate_exps"):
+                    up_cand = role_s[: -len(".ffn_gate_exps")] + ".ffn_up_exps.weight"
+                    if up_cand in t_by_name and tuple(t_by_name[up_cand]["dims"]) == tuple(t["dims"]):
+                        paired_up_skip.add(up_cand)
+                        pair_members[t["name"]] = (t["name"], up_cand)
+
+            alloc_units = []
+            for t in tensors:
+                if t["name"] in paired_up_skip:
+                    continue
+                is_pair = t["name"] in pair_members
+                up_t = t_by_name[pair_members[t["name"]][1]] if is_pair else None
+                n_params = int(math.prod(t["dims"])) if t["dims"] else 0
+                if up_t is not None:
+                    n_params += int(math.prod(up_t["dims"])) if up_t["dims"] else 0
+
+                is_moe = (_is_moe_gu_tensor(t["name"]) or _is_moe_dn_tensor(t["name"]))
+                can_vtq = (
+                    is_moe
+                    and not _matches_preserve_prefix(t["name"], preserve_prefixes)
+                    and bool(t["dims"])
+                    and (t["dims"][0] % 128 == 0)
+                    and (t["type"] in ENCODABLE_SRC_TYPES)
+                )
+                layer_idx = vma.parse_layer_index(str(t["name"]))
+                if not can_vtq:
+                    alloc_units.append(vma.AllocUnit(
+                        name=t["name"],
+                        n_params=n_params,
+                        role="protected",
+                        layer=layer_idx,
+                        protected=True,
+                        protected_dtype=t["type"] if t["type"] in vma.TIER_META else vma.GGML_TYPE_BF16,
+                        sensitivity=1.0,
+                        allowed_tiers=(t["type"] if t["type"] in vma.TIER_META else vma.GGML_TYPE_BF16,),
+                    ))
+                else:
+                    role_k = "moe_down" if _is_moe_dn_tensor(t["name"]) else "moe_gate_up"
+                    sens = vma.compute_weight_sensitivity(
+                        None,
+                        role=role_k,
+                        layer=layer_idx,
+                        n_layers=max(1, n_layers_est),
+                        act_energy=act_energies.get(t["name"]),
+                        external_score=tensor_scores.get(t["name"]),
+                    )
+                    alloc_units.append(vma.AllocUnit(
+                        name=t["name"],
+                        n_params=n_params,
+                        role=role_k,
+                        layer=layer_idx,
+                        protected=False,
+                        protected_dtype=t["type"],
+                        sensitivity=sens,
+                        allowed_tiers=vma.VTQ_TIER_IDS,
+                    ))
+
+            mplan = vma.allocate_mixed_vtq_plan(
+                alloc_units,
+                target_bpw=args.target_bpw,
+                target_gb=args.target_gb,
+                pinned_tiers=pinned,
+            )
+            mixed_plan_report = mplan.to_report_dict()
+            out_type_map: dict[str, int] = {}
+            for t in tensors:
+                if t["name"] in paired_up_skip:
+                    continue
+                dec = mplan.decisions[t["name"]]
+                assigned = t["type"] if dec.protected else dec.assigned_dtype
+                out_type_map[t["name"]] = assigned
+                if t["name"] in pair_members:
+                    out_type_map[pair_members[t["name"]][1]] = assigned
+
+            for t in tensors:
+                out_t = out_type_map[t["name"]]
+                out_nb = ggml_nbytes(t["dims"], out_t)
+                rec = dict(t)
+                rec["out_type"] = out_t
+                rec["out_nbytes"] = out_nb
+                planned.append(rec)
+                if out_t != t["type"]:
+                    total_jobs += 1
+                    required_src_types.add(t["type"])
+                    src_types_seen.add(ENCODABLE_SRC_TYPES[t["type"]])
+                elif (_is_moe_gu_tensor(t["name"]) or _is_moe_dn_tensor(t["name"])) and not _matches_preserve_prefix(
+                    t["name"], preserve_prefixes
+                ):
+                    src_types_seen.add(GGML_TYPE_NAMES.get(t["type"], f"ggml_type={t['type']}"))
+        else:
+            for t in tensors:
+                out_t = classify_moe_tensor(t["name"], t["type"], t["dims"], tier_cfg, preserve_prefixes)
+                out_nb = ggml_nbytes(t["dims"], out_t)
+                rec = dict(t)
+                rec["out_type"] = out_t
+                rec["out_nbytes"] = out_nb
+                planned.append(rec)
+                if out_t != t["type"]:
+                    total_jobs += 1
+                    required_src_types.add(t["type"])
+                    src_types_seen.add(ENCODABLE_SRC_TYPES[t["type"]])
+                elif (_is_moe_gu_tensor(t["name"]) or _is_moe_dn_tensor(t["name"])) and not _matches_preserve_prefix(
+                    t["name"], preserve_prefixes
+                ):
+                    src_types_seen.add(GGML_TYPE_NAMES.get(t["type"], f"ggml_type={t['type']}"))
 
         _validate_planned_moe_pairs(planned)
         _, enc_fns = bind_encoder_lib(str(lib_path.resolve()), required_src_types)
@@ -4856,7 +4974,8 @@ def main():
             "version_id": ver_id,
             "version_dir": f".vtq_versions/{ver_id}",
             "serving_entrypoint": serving_entry_rel,
-            "tier": args.tier,
+            "tier": "auto_mixed_bpw" if args.auto_mixed_bpw else args.tier,
+            **({"mixed_allocation": mixed_plan_report} if mixed_plan_report is not None else {}),
             "source_types": sorted(src_types_seen),
             "preserved_prefixes": list(preserve_prefixes),
             "recipe": {

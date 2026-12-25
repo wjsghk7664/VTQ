@@ -1,12 +1,21 @@
-NVCC      ?= nvcc
-CXX       ?= g++
-CUDA_ARCH ?= sm_70
-NVCCFLAGS ?= -O3 -std=c++17 -arch=$(CUDA_ARCH)
-CXXFLAGS  ?= -O3 -std=c++17 -Wall -Wextra -Wpedantic
+NVCC           ?= nvcc
+CXX            ?= g++
+VTQ_CUDA_ARCHS ?= 70 75 80 86 89 120
+# Optional single-arch override (e.g. `make CUDA_ARCH=sm_70` for VTQ 1.0 compatibility)
+ifdef CUDA_ARCH
+  _ARCH_CLEAN  := $(patsubst sm_%,%,$(CUDA_ARCH))
+  NVCC_GENCODE := -gencode arch=compute_$(_ARCH_CLEAN),code=sm_$(_ARCH_CLEAN)
+else
+  NVCC_GENCODE := $(foreach a,$(VTQ_CUDA_ARCHS),-gencode arch=compute_$(patsubst sm_%,%,$(a)),code=sm_$(patsubst sm_%,%,$(a)))
+endif
+NVCCFLAGS      ?= -O3 -std=c++17 -Wno-deprecated-gpu-targets -Xcompiler -Wall,-Wextra $(NVCC_GENCODE)
+CXXFLAGS       ?= -O3 -std=c++17 -Wall -Wextra -Wpedantic
 
 .PHONY: all cuda host-test py-test test clean
 
 all: libvtq_enc.so vtq_enc_test vtq_host_test
+
+cuda: libvtq_enc.so vtq_enc_test
 
 libvtq_enc.so: src/vtq_encoder_sm70.cu include/vtq/vtq.h
 	$(NVCC) $(NVCCFLAGS) --shared -Xcompiler -fPIC -Iinclude src/vtq_encoder_sm70.cu -o $@
@@ -22,6 +31,7 @@ host-test: vtq_host_test
 
 py-test:
 	python3 python/vtq_codec.py --self-test
+	python3 -m unittest discover -s tests -p "test_*.py" -v
 
 test: host-test py-test
 	@if [ -x ./vtq_enc_test ]; then ./vtq_enc_test; fi

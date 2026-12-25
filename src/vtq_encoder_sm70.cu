@@ -1,6 +1,8 @@
-// Multi-GPU Volta sm_70 Native VTQ 1.0 Encoder (Canonical GGUF Types 64..69: VTQ_T2 .. VTQ_T5)
+// Multi-Architecture Native VTQ 1.1 CUDA Encoder (sm_70; sm_75; sm_80; sm_86; sm_89; sm_120/120a)
+// Canonical GGUF Types 64..69: VTQ_T2 .. VTQ_T5 (100% bit-exact with VTQ 1.0 sm_70 specification)
 //
-// Encodes BF16, FP16, FP32, or Q8_0 matrices [N, K] (K % 128 == 0) into all-topology canonical 128-element VTQ blocks:
+// Encodes BF16, FP16, FP32, Q8_0, or OCP MXFP4 matrices [N, K] (K % 128 == 0) into all-topology
+// canonical 128-element VTQ blocks:
 //   64 VTQ_T2   : 34 B / 128 elems (2.125 bpw, 4-State Coupled Companded-E8 B=2)
 //   65 VTQ_T2P5 : 42 B / 128 elems (2.625 bpw, 4-State Coupled Companded-E8 B=3/2)
 //   66 VTQ_T3   : 50 B / 128 elems (3.125 bpw, 4-State Coupled Companded-E8 B=3)
@@ -9,9 +11,10 @@
 //   69 VTQ_T5   : 82 B / 128 elems (5.125 bpw, 4-State Coupled Companded-E8 B=5)
 //
 // Features:
+//   - Zero-stack (`STACK:0`, `LOCAL:0`) register-packed Viterbi solver across sm_70..sm_120/120a
 //   - 6-candidate multi-scale grid + 2-pass monotonic least-squares FP16 scale selector
 //   - Direct BF16 (`vtq128_encode_bf16`), FP16 (`vtq128_encode_f16`), FP32 (`vtq128_encode_f32`),
-//     and Q8_0 (`vtq128_encode_q8_0`) GPU encoders
+//     Q8_0 (`vtq128_encode_q8_0`), and OCP MXFP4 (`vtq128_encode_mxfp4`) GPU encoders
 //   - Activation-aware causal Cholesky LDLQ Hessian feedback GPU encoder (`vtq128_encode_f32_ldlq`)
 //
 // Copyright 2026 VTQ Contributors
@@ -56,7 +59,7 @@ __host__ __device__ constexpr float tier_vmax() {
   else return 61.5f;
 }
 
-// Constant-memory byte tables for zero-spill 1-cycle Volta constant-cache lookup + O(B) binary search in encoder:
+// Constant-memory byte tables for zero-spill 1-cycle constant-cache lookup + O(B) binary search in encoder:
 __constant__ uint8_t c_vtq_b2[8][4] = {
     {0x46, 0x6C, 0x87, 0xA4}, {0x5C, 0x79, 0x94, 0xBA}, {0x3F, 0x69, 0x87, 0xA9}, {0x57, 0x79, 0x97, 0xC1},
     {0x37, 0x66, 0x88, 0xAE}, {0x52, 0x78, 0x9A, 0xC9}, {0x2F, 0x63, 0x89, 0xB3}, {0x4D, 0x77, 0x9D, 0xD1},
@@ -88,6 +91,18 @@ __constant__ uint8_t c_vtq_b5[8][32] = {
     {0x14, 0x25, 0x32, 0x3C, 0x44, 0x4B, 0x52, 0x58, 0x5D, 0x63, 0x68, 0x6C, 0x71, 0x76, 0x7A, 0x7F, 0x83, 0x88, 0x8D, 0x91, 0x96, 0x9B, 0xA0, 0xA5, 0xAB, 0xB1, 0xB8, 0xC0, 0xC9, 0xD4, 0xE2, 0xFB},
 };
 
+// OCP MXFP4 (FP4 E2M1) decode LUT:
+__constant__ float c_e2m1_lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+};
+
+__device__ __forceinline__ float ue8m0_to_f32(uint8_t exp_bits) {
+  if (exp_bits == 0xFFu) return __uint_as_float(0x7FC00000u);  // NaN
+  if (exp_bits == 0x00u) return __uint_as_float(0x00400000u);  // 2^-127 subnormal
+  return __uint_as_float(static_cast<uint32_t>(exp_bits) << 23);
+}
+
 template <int B>
 __device__ __forceinline__ float level_val(int bank, int idx) {
   uint8_t m = 128u;
@@ -98,47 +113,97 @@ __device__ __forceinline__ float level_val(int bank, int idx) {
   return 0.5f * static_cast<float>(static_cast<int>(m) - 128);
 }
 
+template <int B>
+__device__ __forceinline__ uint8_t bank_byte(int bank, int idx) {
+  if constexpr (B == 2) return c_vtq_b2[bank & 7][idx];
+  else if constexpr (B == 3) return c_vtq_b3[bank & 7][idx];
+  else if constexpr (B == 4) return c_vtq_b4[bank & 7][idx];
+  else return c_vtq_b5[bank & 7][idx];
+}
+
 // O(B) branchless binary search for best even index (u % 2 == 0) and best odd index (u % 2 == 1) in monotone bank:
 template <int B>
 __device__ __forceinline__ void best_even_odd_1d(
     float x, float w_metric, int bank, uint8_t& ie, float& de, uint8_t& io, float& do_err) {
   constexpr int HALF_M = 1 << (B - 1);
   const float t2m = 4.0f * x + 256.0f;
-  const uint8_t* row = (B == 2) ? c_vtq_b2[bank & 7]
-                     : ((B == 3) ? c_vtq_b3[bank & 7]
-                     : ((B == 4) ? c_vtq_b4[bank & 7] : c_vtq_b5[bank & 7]));
 
   int ke = 0, ko = 0;
 #pragma unroll
   for (int step = HALF_M >> 1; step > 0; step >>= 1) {
     const int ce = ke + step;
-    const float mid_e = static_cast<float>(static_cast<int>(row[2 * (ce - 1)]) + static_cast<int>(row[2 * ce]));
+    const float mid_e = static_cast<float>(static_cast<int>(bank_byte<B>(bank, 2 * (ce - 1))) +
+                                           static_cast<int>(bank_byte<B>(bank, 2 * ce)));
     if (t2m > mid_e) ke = ce;
     const int co = ko + step;
-    const float mid_o = static_cast<float>(static_cast<int>(row[2 * (co - 1) + 1]) + static_cast<int>(row[2 * co + 1]));
+    const float mid_o = static_cast<float>(static_cast<int>(bank_byte<B>(bank, 2 * (co - 1) + 1)) +
+                                           static_cast<int>(bank_byte<B>(bank, 2 * co + 1)));
     if (t2m > mid_o) ko = co;
   }
   ie = static_cast<uint8_t>(2 * ke);
   io = static_cast<uint8_t>(2 * ko + 1);
-  const float ve = 0.5f * static_cast<float>(static_cast<int>(row[ie]) - 128);
-  const float vo = 0.5f * static_cast<float>(static_cast<int>(row[io]) - 128);
+  const float ve = 0.5f * static_cast<float>(static_cast<int>(bank_byte<B>(bank, ie)) - 128);
+  const float vo = 0.5f * static_cast<float>(static_cast<int>(bank_byte<B>(bank, io)) - 128);
   de = w_metric * (x - ve) * (x - ve);
   do_err = w_metric * (x - vo) * (x - vo);
 }
 
-// Exact O(8) Closed-Form Conway-Sloane solver for all 4 outgoing states out_s = (u0&1) | ((u1&1)<<1):
+// Zero-array O(8) Closed-Form Conway-Sloane forward error evaluator (all 4 outgoing states out_s = 0..3):
 template <int B_HI, int B_LO>
-__device__ __forceinline__ void solve_step_4out_w(
-    const float (&x)[8], const float (&wm)[8], int bank, float (&out_err)[4], uint8_t (&out_u)[4][8]) {
-  uint8_t ie[8], io[8];
-  float de[8], od[8];
-#pragma unroll
-  for (int i = 0; i < 4; ++i) best_even_odd_1d<B_HI>(x[i], wm[i], bank, ie[i], de[i], io[i], od[i]);
-#pragma unroll
-  for (int i = 4; i < 8; ++i) best_even_odd_1d<B_LO>(x[i], wm[i], bank, ie[i], de[i], io[i], od[i]);
+__device__ __forceinline__ void solve_step_4out_err_w(
+    const float (&x)[8], const float (&wm)[8], int bank,
+    float& err0, float& err1, float& err2, float& err3) {
+  uint8_t ie0, io0, ie1, io1;
+  float de0, od0, de1, od1;
+  best_even_odd_1d<B_HI>(x[0], wm[0], bank, ie0, de0, io0, od0);
+  best_even_odd_1d<B_HI>(x[1], wm[1], bank, ie1, de1, io1, od1);
 
-  uint8_t u_tb[6], u_ta[6];
   float tail_sum = 0.0f;
+  int tail_par = 0;
+  float min_pen = 1e30f;
+
+#pragma unroll
+  for (int t = 0; t < 6; ++t) {
+    const int i = t + 2;
+    uint8_t ie_i, io_i;
+    float de_i, od_i;
+    if (t < 2) {
+      best_even_odd_1d<B_HI>(x[i], wm[i], bank, ie_i, de_i, io_i, od_i);
+    } else {
+      best_even_odd_1d<B_LO>(x[i], wm[i], bank, ie_i, de_i, io_i, od_i);
+    }
+    const bool pick_o = od_i < de_i;
+    const uint8_t u_tb = pick_o ? io_i : ie_i;
+    const float db = pick_o ? od_i : de_i;
+    const float da = pick_o ? de_i : od_i;
+    tail_sum += db;
+    tail_par ^= static_cast<int>(u_tb & 1u);
+    const float pen = da - db;
+    if (pen < min_pen) min_pen = pen;
+  }
+
+  const float pen_same = (tail_par != 0) ? min_pen : 0.0f;
+  const float pen_diff = (tail_par != 1) ? min_pen : 0.0f;
+  err0 = (de0 + de1) + tail_sum + pen_same;  // os=0: p0=0, p1=0
+  err1 = (od0 + de1) + tail_sum + pen_diff;  // os=1: p0=1, p1=0
+  err2 = (de0 + od1) + tail_sum + pen_diff;  // os=2: p0=0, p1=1
+  err3 = (od0 + od1) + tail_sum + pen_same;  // os=3: p0=1, p1=1
+}
+
+// Zero-array O(8) Closed-Form Conway-Sloane winning-path code reconstructor (packs u[0..7] into uint64_t):
+template <int B_HI, int B_LO>
+__device__ __forceinline__ uint64_t solve_step_1out_u_w(
+    const float (&x)[8], const float (&wm)[8], int bank, int os) {
+  uint8_t ie0, io0, ie1, io1;
+  float de0, od0, de1, od1;
+  best_even_odd_1d<B_HI>(x[0], wm[0], bank, ie0, de0, io0, od0);
+  best_even_odd_1d<B_HI>(x[1], wm[1], bank, ie1, de1, io1, od1);
+
+  const int p0 = os & 1;
+  const int p1 = (os >> 1) & 1;
+  uint64_t pk_b = static_cast<uint64_t>(p0 ? io0 : ie0) | (static_cast<uint64_t>(p1 ? io1 : ie1) << 8);
+  uint64_t pk_a = pk_b;
+
   int tail_par = 0;
   float min_pen = 1e30f;
   int fix_col = 0;
@@ -146,13 +211,21 @@ __device__ __forceinline__ void solve_step_4out_w(
 #pragma unroll
   for (int t = 0; t < 6; ++t) {
     const int i = t + 2;
-    const bool pick_o = od[i] < de[i];
-    u_tb[t] = pick_o ? io[i] : ie[i];
-    u_ta[t] = pick_o ? ie[i] : io[i];
-    const float db = pick_o ? od[i] : de[i];
-    const float da = pick_o ? de[i] : od[i];
-    tail_sum += db;
-    tail_par ^= static_cast<int>(u_tb[t] & 1u);
+    uint8_t ie_i, io_i;
+    float de_i, od_i;
+    if (t < 2) {
+      best_even_odd_1d<B_HI>(x[i], wm[i], bank, ie_i, de_i, io_i, od_i);
+    } else {
+      best_even_odd_1d<B_LO>(x[i], wm[i], bank, ie_i, de_i, io_i, od_i);
+    }
+    const bool pick_o = od_i < de_i;
+    const uint8_t u_tb = pick_o ? io_i : ie_i;
+    const uint8_t u_ta = pick_o ? ie_i : io_i;
+    const float db = pick_o ? od_i : de_i;
+    const float da = pick_o ? de_i : od_i;
+    pk_b |= static_cast<uint64_t>(u_tb) << (8 * i);
+    pk_a |= static_cast<uint64_t>(u_ta) << (8 * i);
+    tail_par ^= static_cast<int>(u_tb & 1u);
     const float pen = da - db;
     if (pen < min_pen) {
       min_pen = pen;
@@ -160,100 +233,136 @@ __device__ __forceinline__ void solve_step_4out_w(
     }
   }
 
-#pragma unroll
-  for (int os = 0; os < 4; ++os) {
-    const int p0 = os & 1;
-    const int p1 = (os >> 1) & 1;
-    out_u[os][0] = p0 ? io[0] : ie[0];
-    out_u[os][1] = p1 ? io[1] : ie[1];
-    const float d01 = (p0 ? od[0] : de[0]) + (p1 ? od[1] : de[1]);
-    const bool mismatch = (tail_par != (p0 ^ p1));
-    out_err[os] = d01 + tail_sum + (mismatch ? min_pen : 0.0f);
-#pragma unroll
-    for (int t = 0; t < 6; ++t) {
-      out_u[os][t + 2] = (mismatch && t == fix_col) ? u_ta[t] : u_tb[t];
-    }
+  if (tail_par != (p0 ^ p1)) {
+    const int shift = 8 * (fix_col + 2);
+    const uint64_t mask = 0xFFull << shift;
+    pk_b = (pk_b & ~mask) | (pk_a & mask);
+  }
+  return pk_b;
+}
+
+template <bool CANON_STRIDE>
+__device__ __forceinline__ void load_step8(const float* base, int q, int st, float (&out)[8]) {
+  if constexpr (CANON_STRIDE) {
+    const int col = (st < 2) ? (16 * q + 8 * st) : (64 + 16 * q + 8 * (st - 2));
+    const float4 v0 = __ldg(reinterpret_cast<const float4*>(base + col));
+    const float4 v1 = __ldg(reinterpret_cast<const float4*>(base + col + 4));
+    out[0] = v0.x; out[1] = v0.y; out[2] = v0.z; out[3] = v0.w;
+    out[4] = v1.x; out[5] = v1.y; out[6] = v1.z; out[7] = v1.w;
+  } else {
+    const float4 v0 = *reinterpret_cast<const float4*>(base + st * 8);
+    const float4 v1 = *reinterpret_cast<const float4*>(base + st * 8 + 4);
+    out[0] = v0.x; out[1] = v0.y; out[2] = v0.z; out[3] = v0.w;
+    out[4] = v1.x; out[5] = v1.y; out[6] = v1.z; out[7] = v1.w;
   }
 }
 
-template <int B_HI, int B_LO>
-__device__ __forceinline__ bool viterbi4_slice32_w(
-    const float (&raw_x)[4][8], const float (&wm)[4][8], float inv_d,
-    uint8_t (&best_c)[4], uint8_t (&best_u)[4][8], float (&best_y)[4][8]) {
+// Zero-stack 4-state Viterbi over a 32-weight slice (4 steps x 8 E8 coordinates).
+// Outputs:
+//   - best_c_mask: bit `st` holds best_c[st] in {0,1}
+//   - u0..u3: packed uint64_t where byte `i` holds best_u[st][i]
+template <int B_HI, int B_LO, bool UNIT_W, bool CANON_STRIDE>
+__device__ __forceinline__ bool viterbi4_slice32_stream(
+    const float* raw_x_base, const float* wm_base, int q, float inv_d,
+    uint32_t& best_c_mask, uint64_t& u0, uint64_t& u1, uint64_t& u2, uint64_t& u3) {
   if (!isfinite(inv_d)) return false;
-  float dp[4] = {0.0f, 1e30f, 1e30f, 1e30f};
-  uint8_t bp_prev[4][4] = {};
-  uint8_t bp_c[4][4] = {};
-  uint8_t bp_u[4][4][8] = {};
+
+  float dp0 = 0.0f, dp1 = 1e30f, dp2 = 1e30f, dp3 = 1e30f;
+  uint32_t bp_prev_bits = 0u;  // 2 bits per (st, os): shift = 2 * (4*st + os)
+  uint32_t bp_c_bits = 0u;     // 1 bit  per (st, os): shift = (4*st + os)
 
   for (int st = 0; st < 4; ++st) {
-    float xs[8];
+    float rx8[8], xs[8], wm8[8];
+    load_step8<CANON_STRIDE>(raw_x_base, q, st, rx8);
+    if constexpr (UNIT_W) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      xs[i] = raw_x[st][i] * inv_d;
-      if (!isfinite(xs[i]) || !isfinite(wm[st][i]) || wm[st][i] < 0.0f) return false;
+      for (int i = 0; i < 8; ++i) wm8[i] = 1.0f;
+    } else {
+      load_step8<false>(wm_base, 0, st, wm8);
     }
 
-    float next_dp[4] = {1e30f, 1e30f, 1e30f, 1e30f};
-    for (int s = 0; s < 4; ++s) {
-      if (dp[s] >= 1e29f) continue;
-      float e0[4], e1[4];
-      uint8_t u0[4][8], u1[4][8];
-      solve_step_4out_w<B_HI, B_LO>(xs, wm[st], 2 * s + 0, e0, u0);
-      solve_step_4out_w<B_HI, B_LO>(xs, wm[st], 2 * s + 1, e1, u1);
 #pragma unroll
-      for (int os = 0; os < 4; ++os) {
-        const bool win1 = e1[os] < e0[os];
-        const float cand = dp[s] + (win1 ? e1[os] : e0[os]);
-        if (cand < next_dp[os]) {
-          next_dp[os] = cand;
-          bp_prev[st][os] = static_cast<uint8_t>(s);
-          bp_c[st][os] = win1 ? 1u : 0u;
-#pragma unroll
-          for (int i = 0; i < 8; ++i) bp_u[st][os][i] = win1 ? u1[os][i] : u0[os][i];
-        }
+    for (int i = 0; i < 8; ++i) {
+      xs[i] = rx8[i] * inv_d;
+      if (!isfinite(xs[i])) return false;
+      if constexpr (!UNIT_W) {
+        if (!isfinite(wm8[i]) || wm8[i] < 0.0f) return false;
       }
     }
-#pragma unroll
-    for (int os = 0; os < 4; ++os) dp[os] = next_dp[os];
+
+    float ndp0 = 1e30f, ndp1 = 1e30f, ndp2 = 1e30f, ndp3 = 1e30f;
+    for (int s = 0; s < 4; ++s) {
+      const float dp_s = (s == 0) ? dp0 : ((s == 1) ? dp1 : ((s == 2) ? dp2 : dp3));
+      if (dp_s >= 1e29f) continue;
+
+      float e0_0, e0_1, e0_2, e0_3;
+      float e1_0, e1_1, e1_2, e1_3;
+      solve_step_4out_err_w<B_HI, B_LO>(xs, wm8, 2 * s + 0, e0_0, e0_1, e0_2, e0_3);
+      solve_step_4out_err_w<B_HI, B_LO>(xs, wm8, 2 * s + 1, e1_0, e1_1, e1_2, e1_3);
+
+      auto relax = [&](int os, float e0v, float e1v, float& ndp_ref) {
+        const bool win1 = e1v < e0v;
+        const float cand = dp_s + (win1 ? e1v : e0v);
+        if (cand < ndp_ref) {
+          ndp_ref = cand;
+          const int bit_c = st * 4 + os;
+          const int bit_p = bit_c * 2;
+          bp_prev_bits = (bp_prev_bits & ~(3u << bit_p)) | (static_cast<uint32_t>(s) << bit_p);
+          bp_c_bits = (bp_c_bits & ~(1u << bit_c)) | (static_cast<uint32_t>(win1 ? 1u : 0u) << bit_c);
+        }
+      };
+      relax(0, e0_0, e1_0, ndp0);
+      relax(1, e0_1, e1_1, ndp1);
+      relax(2, e0_2, e1_2, ndp2);
+      relax(3, e0_3, e1_3, ndp3);
+    }
+    dp0 = ndp0; dp1 = ndp1; dp2 = ndp2; dp3 = ndp3;
   }
 
   int cur_s = 0;
-  float best_final = dp[0];
-  for (int s = 1; s < 4; ++s) {
-    if (dp[s] < best_final) { best_final = dp[s]; cur_s = s; }
-  }
+  float best_final = dp0;
+  if (dp1 < best_final) { best_final = dp1; cur_s = 1; }
+  if (dp2 < best_final) { best_final = dp2; cur_s = 2; }
+  if (dp3 < best_final) { best_final = dp3; cur_s = 3; }
   if (!(best_final < 1e29f)) return false;
+
+  best_c_mask = 0u;
+  uint32_t path_sin = 0u;   // 2 bits per st
+  uint32_t path_sout = 0u;  // 2 bits per st
   for (int st = 3; st >= 0; --st) {
-    best_c[st] = bp_c[st][cur_s];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) best_u[st][i] = bp_u[st][cur_s][i];
-    cur_s = bp_prev[st][cur_s] & 3u;
+    const int bit_c = st * 4 + cur_s;
+    const uint32_t c_val = (bp_c_bits >> bit_c) & 1u;
+    const uint32_t prev_s = (bp_prev_bits >> (bit_c * 2)) & 3u;
+    best_c_mask |= (c_val << st);
+    path_sout |= (static_cast<uint32_t>(cur_s) << (2 * st));
+    path_sin |= (prev_s << (2 * st));
+    cur_s = static_cast<int>(prev_s);
   }
 
-  int st_fwd = 0;
+  // Reconstruct winning packed uint64_t u[0..7] for the 4 winning steps only (zero bp_u storage!):
+  u0 = 0ull; u1 = 0ull; u2 = 0ull; u3 = 0ull;
   for (int st = 0; st < 4; ++st) {
-    const int bank = (st_fwd << 1) | static_cast<int>(best_c[st]);
+    float rx8[8], xs[8], wm8[8];
+    load_step8<CANON_STRIDE>(raw_x_base, q, st, rx8);
+    if constexpr (UNIT_W) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) best_y[st][i] = level_val<B_HI>(bank, best_u[st][i]);
+      for (int i = 0; i < 8; ++i) wm8[i] = 1.0f;
+    } else {
+      load_step8<false>(wm_base, 0, st, wm8);
+    }
 #pragma unroll
-    for (int i = 4; i < 8; ++i) best_y[st][i] = level_val<B_LO>(bank, best_u[st][i]);
-    st_fwd = static_cast<int>((best_u[st][0] & 1u) | ((best_u[st][1] & 1u) << 1));
+    for (int i = 0; i < 8; ++i) xs[i] = rx8[i] * inv_d;
+
+    const int s_in = static_cast<int>((path_sin >> (2 * st)) & 3u);
+    const int s_out = static_cast<int>((path_sout >> (2 * st)) & 3u);
+    const int c_bit = static_cast<int>((best_c_mask >> st) & 1u);
+    const uint64_t u_pk = solve_step_1out_u_w<B_HI, B_LO>(xs, wm8, (s_in << 1) | c_bit, s_out);
+    if (st == 0) u0 = u_pk;
+    else if (st == 1) u1 = u_pk;
+    else if (st == 2) u2 = u_pk;
+    else u3 = u_pk;
   }
   return true;
-}
-
-template <int B_HI, int B_LO>
-__device__ __forceinline__ bool viterbi4_slice32(
-    const float (&raw_x)[4][8], float inv_d,
-    uint8_t (&best_c)[4], uint8_t (&best_u)[4][8], float (&best_y)[4][8]) {
-  const float unit_w[4][8] = {
-      {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f},
-      {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f},
-      {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f},
-      {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f},
-  };
-  return viterbi4_slice32_w<B_HI, B_LO>(raw_x, unit_w, inv_d, best_c, best_u, best_y);
 }
 
 __global__ void __launch_bounds__(256)
@@ -271,6 +380,26 @@ k_q8_0_to_rot2x64(const uint8_t* __restrict__ q8_src, float* __restrict__ w_rot,
   float v1 = d * static_cast<float>(qs[1]);
   float v2 = d * static_cast<float>(qs[2]);
   float v3 = d * static_cast<float>(qs[3]);
+  rot128_2x64_in_reg(v0, v1, v2, v3, lane);
+  float* dst = w_rot + blk * 128 + lane * 4;
+  dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
+}
+
+__global__ void __launch_bounds__(256)
+k_mxfp4_to_rot2x64(const uint8_t* __restrict__ mxfp4_data, const uint8_t* __restrict__ mxfp4_scale,
+                   float* __restrict__ w_rot, int64_t n_blocks) {
+  const int64_t blk = static_cast<int64_t>(blockIdx.x) * 8 + (threadIdx.x >> 5);
+  if (blk >= n_blocks) return;
+  const int lane = threadIdx.x & 31;
+  const int qb = lane >> 3;  // 0..3 (32 elements per UE8M0 scale)
+  const float sc = ue8m0_to_f32(__ldg(mxfp4_scale + blk * 4 + qb));
+  const uint8_t* dp = mxfp4_data + blk * 64 + lane * 2;
+  const uint8_t b0 = __ldg(dp);
+  const uint8_t b1 = __ldg(dp + 1);
+  float v0 = sc * c_e2m1_lut[b0 & 0x0Fu];
+  float v1 = sc * c_e2m1_lut[(b0 >> 4) & 0x0Fu];
+  float v2 = sc * c_e2m1_lut[b1 & 0x0Fu];
+  float v3 = sc * c_e2m1_lut[(b1 >> 4) & 0x0Fu];
   rot128_2x64_in_reg(v0, v1, v2, v3, lane);
   float* dst = w_rot + blk * 128 + lane * 4;
   dst[0] = v0; dst[1] = v1; dst[2] = v2; dst[3] = v3;
@@ -323,8 +452,8 @@ k_f16_to_rot2x64(const uint16_t* __restrict__ src, float* __restrict__ w_rot, in
 }
 
 template <int TYPE>
-__device__ __forceinline__ void write_canonical_slice(
-    uint8_t* pay, int q, const uint8_t (&c)[4], const uint8_t (&u)[4][8]) {
+__device__ __forceinline__ void write_canonical_slice_pk(
+    uint8_t* pay, int q, uint32_t c_mask, uint64_t u_pk0, uint64_t u_pk1, uint64_t u_pk2, uint64_t u_pk3) {
   auto wr16 = [](uint8_t* p, uint16_t v) {
     p[0] = static_cast<uint8_t>(v & 0xFFu);
     p[1] = static_cast<uint8_t>(v >> 8);
@@ -335,38 +464,51 @@ __device__ __forceinline__ void write_canonical_slice(
     p[2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
     p[3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
   };
+  auto step_u = [&](int st) -> uint64_t {
+    return (st == 0) ? u_pk0 : ((st == 1) ? u_pk1 : ((st == 2) ? u_pk2 : u_pk3));
+  };
+  auto u_at = [](uint64_t pk, int idx) -> uint32_t {
+    return static_cast<uint32_t>((pk >> (8 * idx)) & 0xFFull);
+  };
 
   if constexpr (TYPE == kVTQ_T2) {
+#pragma unroll
     for (int st = 0; st < 4; ++st) {
+      const uint64_t pk = step_u(st);
+      const uint32_t c = (c_mask >> st) & 1u;
       const uint16_t w16 = static_cast<uint16_t>(
-          (c[st] & 1u) | ((u[st][0] & 3u) << 1) | ((u[st][1] & 3u) << 3) | ((u[st][2] & 3u) << 5) |
-          ((u[st][3] & 3u) << 7) | ((u[st][4] & 3u) << 9) | ((u[st][5] & 3u) << 11) |
-          ((u[st][6] & 3u) << 13) | (((u[st][7] >> 1) & 1u) << 15));
+          c | ((u_at(pk, 0) & 3u) << 1) | ((u_at(pk, 1) & 3u) << 3) | ((u_at(pk, 2) & 3u) << 5) |
+          ((u_at(pk, 3) & 3u) << 7) | ((u_at(pk, 4) & 3u) << 9) | ((u_at(pk, 5) & 3u) << 11) |
+          ((u_at(pk, 6) & 3u) << 13) | (((u_at(pk, 7) >> 1) & 1u) << 15));
       wr16(pay + q * 8 + 2 * st, w16);
     }
   } else if constexpr (TYPE == kVTQ_T2P5) {
     uint16_t hi16 = 0u;
+#pragma unroll
     for (int st = 0; st < 4; ++st) {
+      const uint64_t pk = step_u(st);
+      const uint32_t c = (c_mask >> st) & 1u;
+      const uint32_t a0 = u_at(pk, 0), a1 = u_at(pk, 1), a2 = u_at(pk, 2), a3 = u_at(pk, 3);
       const uint16_t w16 = static_cast<uint16_t>(
-          (c[st] & 1u) | ((u[st][0] & 3u) << 1) | ((u[st][1] & 3u) << 3) | ((u[st][2] & 3u) << 5) |
-          ((u[st][3] & 3u) << 7) | ((u[st][4] & 3u) << 9) | ((u[st][5] & 3u) << 11) |
-          ((u[st][6] & 3u) << 13) | (((u[st][7] >> 1) & 1u) << 15));
+          c | ((a0 & 3u) << 1) | ((a1 & 3u) << 3) | ((a2 & 3u) << 5) | ((a3 & 3u) << 7) |
+          ((u_at(pk, 4) & 3u) << 9) | ((u_at(pk, 5) & 3u) << 11) | ((u_at(pk, 6) & 3u) << 13) |
+          (((u_at(pk, 7) >> 1) & 1u) << 15));
       wr16(pay + q * 8 + 2 * st, w16);
       const uint16_t nib = static_cast<uint16_t>(
-          ((u[st][0] >> 2) & 1u) | (((u[st][1] >> 2) & 1u) << 1) |
-          (((u[st][2] >> 2) & 1u) << 2) | (((u[st][3] >> 2) & 1u) << 3));
+          ((a0 >> 2) & 1u) | (((a1 >> 2) & 1u) << 1) | (((a2 >> 2) & 1u) << 2) | (((a3 >> 2) & 1u) << 3));
       hi16 |= static_cast<uint16_t>(nib << (4 * st));
     }
     wr16(pay + 32 + q * 2, hi16);
   } else if constexpr (TYPE == kVTQ_T3) {
     uint32_t hi32 = 0u;
+#pragma unroll
     for (int st = 0; st < 4; ++st) {
+      const uint64_t pk = step_u(st);
+      const uint32_t c = (c_mask >> st) & 1u;
       const uint32_t w24 =
-          (static_cast<uint32_t>(c[st] & 1u)) | (static_cast<uint32_t>(u[st][0] & 7u) << 1) |
-          (static_cast<uint32_t>(u[st][1] & 7u) << 4) | (static_cast<uint32_t>(u[st][2] & 7u) << 7) |
-          (static_cast<uint32_t>(u[st][3] & 7u) << 10) | (static_cast<uint32_t>(u[st][4] & 7u) << 13) |
-          (static_cast<uint32_t>(u[st][5] & 7u) << 16) | (static_cast<uint32_t>(u[st][6] & 7u) << 19) |
-          (static_cast<uint32_t>((u[st][7] >> 1) & 3u) << 22);
+          c | ((u_at(pk, 0) & 7u) << 1) | ((u_at(pk, 1) & 7u) << 4) | ((u_at(pk, 2) & 7u) << 7) |
+          ((u_at(pk, 3) & 7u) << 10) | ((u_at(pk, 4) & 7u) << 13) | ((u_at(pk, 5) & 7u) << 16) |
+          ((u_at(pk, 6) & 7u) << 19) | (((u_at(pk, 7) >> 1) & 3u) << 22);
       wr16(pay + q * 8 + 2 * st, static_cast<uint16_t>(w24 & 0xFFFFu));
       hi32 |= ((w24 >> 16) & 0xFFu) << (8 * st);
     }
@@ -374,41 +516,49 @@ __device__ __forceinline__ void write_canonical_slice(
   } else if constexpr (TYPE == kVTQ_T3P5) {
     uint32_t mid32 = 0u;
     uint16_t hi16 = 0u;
+#pragma unroll
     for (int st = 0; st < 4; ++st) {
+      const uint64_t pk = step_u(st);
+      const uint32_t c = (c_mask >> st) & 1u;
+      const uint32_t a0 = u_at(pk, 0), a1 = u_at(pk, 1), a2 = u_at(pk, 2), a3 = u_at(pk, 3);
       const uint32_t w24 =
-          (static_cast<uint32_t>(c[st] & 1u)) | (static_cast<uint32_t>(u[st][0] & 7u) << 1) |
-          (static_cast<uint32_t>(u[st][1] & 7u) << 4) | (static_cast<uint32_t>(u[st][2] & 7u) << 7) |
-          (static_cast<uint32_t>(u[st][3] & 7u) << 10) | (static_cast<uint32_t>(u[st][4] & 7u) << 13) |
-          (static_cast<uint32_t>(u[st][5] & 7u) << 16) | (static_cast<uint32_t>(u[st][6] & 7u) << 19) |
-          (static_cast<uint32_t>((u[st][7] >> 1) & 3u) << 22);
+          c | ((a0 & 7u) << 1) | ((a1 & 7u) << 4) | ((a2 & 7u) << 7) | ((a3 & 7u) << 10) |
+          ((u_at(pk, 4) & 7u) << 13) | ((u_at(pk, 5) & 7u) << 16) | ((u_at(pk, 6) & 7u) << 19) |
+          (((u_at(pk, 7) >> 1) & 3u) << 22);
       wr16(pay + q * 8 + 2 * st, static_cast<uint16_t>(w24 & 0xFFFFu));
       mid32 |= ((w24 >> 16) & 0xFFu) << (8 * st);
       const uint16_t nib = static_cast<uint16_t>(
-          ((u[st][0] >> 3) & 1u) | (((u[st][1] >> 3) & 1u) << 1) |
-          (((u[st][2] >> 3) & 1u) << 2) | (((u[st][3] >> 3) & 1u) << 3));
+          ((a0 >> 3) & 1u) | (((a1 >> 3) & 1u) << 1) | (((a2 >> 3) & 1u) << 2) | (((a3 >> 3) & 1u) << 3));
       hi16 |= static_cast<uint16_t>(nib << (4 * st));
     }
     wr32(pay + 32 + q * 4, mid32);
     wr16(pay + 48 + q * 2, hi16);
   } else if constexpr (TYPE == kVTQ_T4) {
+#pragma unroll
     for (int st = 0; st < 4; ++st) {
+      const uint64_t pk = step_u(st);
+      const uint32_t c = (c_mask >> st) & 1u;
       const uint32_t w32 =
-          (static_cast<uint32_t>(c[st] & 1u)) | (static_cast<uint32_t>(u[st][0] & 15u) << 1) |
-          (static_cast<uint32_t>(u[st][1] & 15u) << 5) | (static_cast<uint32_t>(u[st][2] & 15u) << 9) |
-          (static_cast<uint32_t>(u[st][3] & 15u) << 13) | (static_cast<uint32_t>(u[st][4] & 15u) << 17) |
-          (static_cast<uint32_t>(u[st][5] & 15u) << 21) | (static_cast<uint32_t>(u[st][6] & 15u) << 25) |
-          (static_cast<uint32_t>((u[st][7] >> 1) & 7u) << 29);
+          c | ((u_at(pk, 0) & 15u) << 1) | ((u_at(pk, 1) & 15u) << 5) | ((u_at(pk, 2) & 15u) << 9) |
+          ((u_at(pk, 3) & 15u) << 13) | ((u_at(pk, 4) & 15u) << 17) | ((u_at(pk, 5) & 15u) << 21) |
+          ((u_at(pk, 6) & 15u) << 25) | (((u_at(pk, 7) >> 1) & 7u) << 29);
       wr32(pay + q * 16 + 4 * st, w32);
     }
   } else {
     uint32_t hi32 = 0u;
+#pragma unroll
     for (int st = 0; st < 4; ++st) {
+      const uint64_t pk = step_u(st);
+      const uint64_t c = static_cast<uint64_t>((c_mask >> st) & 1u);
       const uint64_t w40 =
-          (static_cast<uint64_t>(c[st] & 1u)) | (static_cast<uint64_t>(u[st][0] & 31u) << 1) |
-          (static_cast<uint64_t>(u[st][1] & 31u) << 6) | (static_cast<uint64_t>(u[st][2] & 31u) << 11) |
-          (static_cast<uint64_t>(u[st][3] & 31u) << 16) | (static_cast<uint64_t>(u[st][4] & 31u) << 21) |
-          (static_cast<uint64_t>(u[st][5] & 31u) << 26) | (static_cast<uint64_t>(u[st][6] & 31u) << 31) |
-          (static_cast<uint64_t>((u[st][7] >> 1) & 15u) << 36);
+          c | (static_cast<uint64_t>(u_at(pk, 0) & 31u) << 1) |
+          (static_cast<uint64_t>(u_at(pk, 1) & 31u) << 6) |
+          (static_cast<uint64_t>(u_at(pk, 2) & 31u) << 11) |
+          (static_cast<uint64_t>(u_at(pk, 3) & 31u) << 16) |
+          (static_cast<uint64_t>(u_at(pk, 4) & 31u) << 21) |
+          (static_cast<uint64_t>(u_at(pk, 5) & 31u) << 26) |
+          (static_cast<uint64_t>(u_at(pk, 6) & 31u) << 31) |
+          (static_cast<uint64_t>((u_at(pk, 7) >> 1) & 15u) << 36);
       wr32(pay + q * 16 + 4 * st, static_cast<uint32_t>(w40 & 0xFFFFFFFFull));
       hi32 |= static_cast<uint32_t>((w40 >> 32) & 0xFFull) << (8 * st);
     }
@@ -416,7 +566,96 @@ __device__ __forceinline__ void write_canonical_slice(
   }
 }
 
+__device__ __forceinline__ uint16_t init_scale_cand_6(int ci, float rms, float amax, float vmax) {
+  switch (ci) {
+    case 0: return float_to_f16_subnormal_safe(rms * (0.82f / 16.0f));
+    case 1: return float_to_f16_subnormal_safe(rms * (0.90f / 16.0f));
+    case 2: return float_to_f16_subnormal_safe(rms * (0.96f / 16.0f));
+    case 3: return float_to_f16_subnormal_safe(rms * (1.04f / 16.0f));
+    case 4: return float_to_f16_subnormal_safe(rms * (1.16f / 16.0f));
+    default: return float_to_f16_subnormal_safe(amax * (1.0f / vmax));
+  }
+}
+
+__device__ __forceinline__ uint16_t init_scale_cand_5(int ci, float rms, float amax, float vmax) {
+  switch (ci) {
+    case 0: return float_to_f16_subnormal_safe(rms * (0.84f / 16.0f));
+    case 1: return float_to_f16_subnormal_safe(rms * (0.96f / 16.0f));
+    case 2: return float_to_f16_subnormal_safe(rms * (1.08f / 16.0f));
+    case 3: return float_to_f16_subnormal_safe(rms * (1.22f / 16.0f));
+    default: return float_to_f16_subnormal_safe(amax * (1.0f / vmax));
+  }
+}
+
+// Evaluate num = sum(w * rx * y) and den = sum(w * y * y) on-the-fly from packed (c_mask, u0..u3) with 0 stack:
+template <int B_HI, int B_LO, bool UNIT_W, bool CANON_STRIDE>
+__device__ __forceinline__ void eval_slice_num_den(
+    const float* rx_base, const float* wm_base, int q,
+    uint32_t c_mask, uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3,
+    float& num_out, float& den_out) {
+  float num = 0.0f, den = 0.0f;
+  int st_fwd = 0;
+#pragma unroll
+  for (int st = 0; st < 4; ++st) {
+    const uint64_t pk = (st == 0) ? u0 : ((st == 1) ? u1 : ((st == 2) ? u2 : u3));
+    const int bank = (st_fwd << 1) | static_cast<int>((c_mask >> st) & 1u);
+    float rx8[8], wm8[8];
+    load_step8<CANON_STRIDE>(rx_base, q, st, rx8);
+    if constexpr (!UNIT_W) load_step8<false>(wm_base, 0, st, wm8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int u_i = static_cast<int>((pk >> (8 * i)) & 0xFFull);
+      const float y_i = (i < 4) ? level_val<B_HI>(bank, u_i) : level_val<B_LO>(bank, u_i);
+      if constexpr (UNIT_W) {
+        num += rx8[i] * y_i;
+        den += y_i * y_i;
+      } else {
+        num += wm8[i] * rx8[i] * y_i;
+        den += wm8[i] * y_i * y_i;
+      }
+    }
+    const int b0 = static_cast<int>(pk & 1ull);
+    const int b1 = static_cast<int>((pk >> 8) & 1ull);
+    st_fwd = b0 | (b1 << 1);
+  }
+  num_out = num;
+  den_out = den;
+}
+
+// Evaluate err2 = sum(w * (rx - y * d_val)^2) on-the-fly from packed (c_mask, u0..u3) with 0 stack:
+template <int B_HI, int B_LO, bool UNIT_W, bool CANON_STRIDE>
+__device__ __forceinline__ float eval_slice_err2(
+    const float* rx_base, const float* wm_base, int q,
+    uint32_t c_mask, uint64_t u0, uint64_t u1, uint64_t u2, uint64_t u3, float d_val) {
+  float err2 = 0.0f;
+  int st_fwd = 0;
+#pragma unroll
+  for (int st = 0; st < 4; ++st) {
+    const uint64_t pk = (st == 0) ? u0 : ((st == 1) ? u1 : ((st == 2) ? u2 : u3));
+    const int bank = (st_fwd << 1) | static_cast<int>((c_mask >> st) & 1u);
+    float rx8[8], wm8[8];
+    load_step8<CANON_STRIDE>(rx_base, q, st, rx8);
+    if constexpr (!UNIT_W) load_step8<false>(wm_base, 0, st, wm8);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int u_i = static_cast<int>((pk >> (8 * i)) & 0xFFull);
+      const float y_i = (i < 4) ? level_val<B_HI>(bank, u_i) : level_val<B_LO>(bank, u_i);
+      const float df = rx8[i] - y_i * d_val;
+      if constexpr (UNIT_W) {
+        err2 += df * df;
+      } else {
+        err2 += wm8[i] * df * df;
+      }
+    }
+    const int b0 = static_cast<int>(pk & 1ull);
+    const int b1 = static_cast<int>((pk >> 8) & 1ull);
+    st_fwd = b0 | (b1 << 1);
+  }
+  return err2;
+}
+
 // 4 threads (q = 0..3) cooperate on 1 canonical 128-element block -> 32 blocks per 128-thread CTA!
+// Zero stack frame (STACK:0, LOCAL:0, SHARED:0) across sm_70..sm_120/120a.
 template <int TYPE>
 __global__ void __launch_bounds__(128, 3)
 k_encode_vtq128(const float* __restrict__ w_rot, uint8_t* __restrict__ out_blocks,
@@ -433,21 +672,17 @@ k_encode_vtq128(const float* __restrict__ w_rot, uint8_t* __restrict__ out_block
   const uint32_t qmask = 0xFu << (tid & 28);
 
   const float* wb = w_rot + blk * 128;
-  float rx[4][8];
   float ss = 0.0f;
   float amax = 0.0f;
   bool nonfinite_local = false;
 #pragma unroll
   for (int st = 0; st < 4; ++st) {
-    const int col = (st < 2) ? (16 * q + 8 * st) : (64 + 16 * q + 8 * (st - 2));
-    const float4 v0 = __ldg(reinterpret_cast<const float4*>(wb + col));
-    const float4 v1 = __ldg(reinterpret_cast<const float4*>(wb + col + 4));
-    rx[st][0] = v0.x; rx[st][1] = v0.y; rx[st][2] = v0.z; rx[st][3] = v0.w;
-    rx[st][4] = v1.x; rx[st][5] = v1.y; rx[st][6] = v1.z; rx[st][7] = v1.w;
+    float rx8[8];
+    load_step8<true>(wb, q, st, rx8);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
-      if (!isfinite(rx[st][i])) nonfinite_local = true;
-      const float av = fabsf(rx[st][i]);
+      if (!isfinite(rx8[i])) nonfinite_local = true;
+      const float av = fabsf(rx8[i]);
       ss += av * av;
       if (av > amax) amax = av;
     }
@@ -473,45 +708,32 @@ k_encode_vtq128(const float* __restrict__ w_rot, uint8_t* __restrict__ out_block
   }
 
   const float rms = sqrtf(ss * (1.0f / 128.0f));
-  const uint16_t init_bits[6] = {
-      float_to_f16_subnormal_safe(rms * (0.82f / 16.0f)),
-      float_to_f16_subnormal_safe(rms * (0.90f / 16.0f)),
-      float_to_f16_subnormal_safe(rms * (0.96f / 16.0f)),
-      float_to_f16_subnormal_safe(rms * (1.04f / 16.0f)),
-      float_to_f16_subnormal_safe(rms * (1.16f / 16.0f)),
-      float_to_f16_subnormal_safe(amax * (1.0f / kVmax)),
-  };
-
   float best_err2 = 1e38f;
-  uint16_t best_d_bits = init_bits[2];
-  uint8_t best_c[4] = {};
-  uint8_t best_u[4][8] = {};
+  uint16_t best_d_bits = init_scale_cand_6(2, rms, amax, kVmax);
+  uint32_t best_c_mask = 0u;
+  uint64_t best_u0 = 0ull, best_u1 = 0ull, best_u2 = 0ull, best_u3 = 0ull;
+  uint16_t prev_init_bits = 0u;
 
   for (int ci = 0; ci < 6; ++ci) {
-    uint16_t d_bits = init_bits[ci];
-    if (ci > 0 && d_bits == init_bits[ci - 1]) continue;
+    uint16_t d_bits = init_scale_cand_6(ci, rms, amax, kVmax);
+    if (ci > 0 && d_bits == prev_init_bits) continue;
+    prev_init_bits = d_bits;
     float d_val = f16_to_f32(d_bits);
 
     for (int pass = 0; pass < 2; ++pass) {
-      uint8_t cur_c[4] = {};
-      uint8_t cur_u[4][8] = {};
-      float cur_y[4][8] = {};
+      uint32_t cur_c_mask = 0u;
+      uint64_t cur_u0 = 0ull, cur_u1 = 0ull, cur_u2 = 0ull, cur_u3 = 0ull;
       const float inv_d = (d_val > 0.0f) ? (1.0f / d_val) : 0.0f;
-      const bool ok_vit = viterbi4_slice32<B_HI, B_LO>(rx, inv_d, cur_c, cur_u, cur_y);
+      const bool ok_vit = viterbi4_slice32_stream<B_HI, B_LO, true, true>(
+          wb, nullptr, q, inv_d, cur_c_mask, cur_u0, cur_u1, cur_u2, cur_u3);
       if (__any_sync(qmask, !ok_vit)) {
         if (q == 0 && bad_out) atomicExch(bad_out, 1);
         return;
       }
 
       float num = 0.0f, den = 0.0f;
-#pragma unroll
-      for (int st = 0; st < 4; ++st) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          num += rx[st][i] * cur_y[st][i];
-          den += cur_y[st][i] * cur_y[st][i];
-        }
-      }
+      eval_slice_num_den<B_HI, B_LO, true, true>(
+          wb, nullptr, q, cur_c_mask, cur_u0, cur_u1, cur_u2, cur_u3, num, den);
       num += __shfl_xor_sync(qmask, num, 1);
       num += __shfl_xor_sync(qmask, num, 2);
       den += __shfl_xor_sync(qmask, den, 1);
@@ -519,27 +741,16 @@ k_encode_vtq128(const float* __restrict__ w_rot, uint8_t* __restrict__ out_block
       d_bits = (den > 0.0f) ? float_to_f16_subnormal_safe(num / den) : 0u;
       d_val = f16_to_f32(d_bits);
 
-      float err2 = 0.0f;
-#pragma unroll
-      for (int st = 0; st < 4; ++st) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const float df = rx[st][i] - cur_y[st][i] * d_val;
-          err2 += df * df;
-        }
-      }
+      float err2 = eval_slice_err2<B_HI, B_LO, true, true>(
+          wb, nullptr, q, cur_c_mask, cur_u0, cur_u1, cur_u2, cur_u3, d_val);
       err2 += __shfl_xor_sync(qmask, err2, 1);
       err2 += __shfl_xor_sync(qmask, err2, 2);
 
       if (err2 < best_err2) {
         best_err2 = err2;
         best_d_bits = d_bits;
-#pragma unroll
-        for (int st = 0; st < 4; ++st) {
-          best_c[st] = cur_c[st];
-#pragma unroll
-          for (int i = 0; i < 8; ++i) best_u[st][i] = cur_u[st][i];
-        }
+        best_c_mask = cur_c_mask;
+        best_u0 = cur_u0; best_u1 = cur_u1; best_u2 = cur_u2; best_u3 = cur_u3;
       }
     }
   }
@@ -552,7 +763,7 @@ k_encode_vtq128(const float* __restrict__ w_rot, uint8_t* __restrict__ out_block
     dst[0] = static_cast<uint8_t>(best_d_bits & 0xFFu);
     dst[1] = static_cast<uint8_t>(best_d_bits >> 8);
   }
-  write_canonical_slice<TYPE>(dst + 2, q, best_c, best_u);
+  write_canonical_slice_pk<TYPE>(dst + 2, q, best_c_mask, best_u0, best_u1, best_u2, best_u3);
 
   if (stats_out && q == 0) {
     atomicAdd(&stats_out[0], static_cast<double>(best_err2));
@@ -579,7 +790,8 @@ k_rot_to_causal_perm(const float* __restrict__ w_rot, float* __restrict__ w_perm
   w_perm[idx] = w_rot[static_cast<int64_t>(r) * k_cols + b * 128 + perm128_col(sub)];
 }
 
-// 1 warp (32 threads) encodes 1 full row [k_cols] with exact causal Cholesky LDLQ feedback across blocks & slices:
+// 1 warp (32 threads) encodes 1 full row [k_cols] with exact causal Cholesky LDLQ feedback across blocks & slices.
+// Uses 4 KiB per-CTA shared scratch (s_rx, s_wm) for zero-stack (STACK:0, LOCAL:0) execution across sm_70..sm_120/120a.
 template <int TYPE>
 __global__ void __launch_bounds__(128, 2)
 k_encode_vtq128_ldlq_row(const float* __restrict__ w_perm, const float* __restrict__ f_low,
@@ -591,13 +803,19 @@ k_encode_vtq128_ldlq_row(const float* __restrict__ w_perm, const float* __restri
   constexpr int B_LO = (TYPE == kVTQ_T2 || TYPE == kVTQ_T2P5) ? 2 : ((TYPE == kVTQ_T3 || TYPE == kVTQ_T3P5) ? 3 : ((TYPE == kVTQ_T4) ? 4 : 5));
   constexpr float kVmax = tier_vmax<TYPE>();
 
-  const int row = static_cast<int>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+  alignas(16) __shared__ float s_rx[4][128];
+  alignas(16) __shared__ float s_wm[4][128];
+
+  const int warp = threadIdx.x >> 5;
+  const int row = static_cast<int>(blockIdx.x) * 4 + warp;
   if (row >= m_rows) return;
   const int lane = threadIdx.x & 31;
   const int nb = k_cols >> 7;
 
   const float* wr = w_perm + static_cast<int64_t>(row) * k_cols;
   float* er = err_buf + static_cast<int64_t>(row) * k_cols;
+  float* wrx = s_rx[warp];
+  float* wwm = s_wm[warp];
 
   for (int b = 0; b < nb; ++b) {
     const int c0 = b * 128;
@@ -642,64 +860,44 @@ k_encode_vtq128_ldlq_row(const float* __restrict__ w_perm, const float* __restri
     }
     if (amax == 0.0f) {
       for (int i = lane; i < BB; i += 32) dst[i] = 0u;
+#pragma unroll
       for (int k = 0; k < 4; ++k) er[c0 + lane * 4 + k] = wr[c0 + lane * 4 + k];
       __syncwarp();
       continue;
     }
 
-    // Gather slice q = (lane & 3) into lanes 0..3 for multi-scale FP16 block-scale optimization:
-    float rx_q[4][8], wm_q[4][8];
+    // Stage all 128 elements into warp-private SMEM (slice q sits contiguously at wrx[q*32..q*32+31]):
 #pragma unroll
-    for (int src_lane = 0; src_lane < 32; ++src_lane) {
-      const int sq = src_lane >> 3;
-      const int idx32 = (src_lane & 7) * 4;
-      const float tv0 = __shfl_sync(0xFFFFFFFFu, t4[0], src_lane);
-      const float tv1 = __shfl_sync(0xFFFFFFFFu, t4[1], src_lane);
-      const float tv2 = __shfl_sync(0xFFFFFFFFu, t4[2], src_lane);
-      const float tv3 = __shfl_sync(0xFFFFFFFFu, t4[3], src_lane);
-      const float mv0 = __shfl_sync(0xFFFFFFFFu, m4[0], src_lane);
-      const float mv1 = __shfl_sync(0xFFFFFFFFu, m4[1], src_lane);
-      const float mv2 = __shfl_sync(0xFFFFFFFFu, m4[2], src_lane);
-      const float mv3 = __shfl_sync(0xFFFFFFFFu, m4[3], src_lane);
-      if (lane == sq) {
-        const int st = idx32 >> 3;
-        const int off = idx32 & 7;
-        rx_q[st][off + 0] = tv0; rx_q[st][off + 1] = tv1; rx_q[st][off + 2] = tv2; rx_q[st][off + 3] = tv3;
-        wm_q[st][off + 0] = mv0; wm_q[st][off + 1] = mv1; wm_q[st][off + 2] = mv2; wm_q[st][off + 3] = mv3;
-      }
+    for (int k = 0; k < 4; ++k) {
+      wrx[lane * 4 + k] = t4[k];
+      wwm[lane * 4 + k] = m4[k];
     }
+    __syncwarp();
 
     const float rms = sqrtf(ss * (1.0f / 128.0f));
-    const uint16_t init_bits[5] = {
-        float_to_f16_subnormal_safe(rms * (0.84f / 16.0f)),
-        float_to_f16_subnormal_safe(rms * (0.96f / 16.0f)),
-        float_to_f16_subnormal_safe(rms * (1.08f / 16.0f)),
-        float_to_f16_subnormal_safe(rms * (1.22f / 16.0f)),
-        float_to_f16_subnormal_safe(amax * (1.0f / kVmax)),
-    };
-
     float best_e = 1e38f;
-    uint16_t best_d_bits = init_bits[1];
+    uint16_t best_d_bits = init_scale_cand_5(1, rms, amax, kVmax);
+    uint16_t prev_init_bits = 0u;
+
     for (int ci = 0; ci < 5; ++ci) {
-      uint16_t d_bits = init_bits[ci];
-      if (ci > 0 && d_bits == init_bits[ci - 1]) continue;
+      uint16_t d_bits = init_scale_cand_5(ci, rms, amax, kVmax);
+      if (ci > 0 && d_bits == prev_init_bits) continue;
+      prev_init_bits = d_bits;
       float d_val = f16_to_f32(d_bits);
       for (int pass = 0; pass < 2; ++pass) {
-        uint8_t tc[4] = {};
-        uint8_t tu[4][8] = {};
-        float ty[4][8] = {};
+        uint32_t tc_mask = 0u;
+        uint64_t tu0 = 0ull, tu1 = 0ull, tu2 = 0ull, tu3 = 0ull;
         float num = 0.0f, den = 0.0f;
         bool ok_vit = true;
         if (lane < 4) {
+          const float* sl_rx = wrx + lane * 32;
+          const float* sl_wm = wwm + lane * 32;
           const float inv_d = (d_val > 0.0f) ? (1.0f / d_val) : 0.0f;
-          ok_vit = viterbi4_slice32_w<B_HI, B_LO>(rx_q, wm_q, inv_d, tc, tu, ty);
-#pragma unroll
-          for (int st = 0; st < 4; ++st) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-              num += wm_q[st][i] * rx_q[st][i] * ty[st][i];
-              den += wm_q[st][i] * ty[st][i] * ty[st][i];
-            }
+          ok_vit = viterbi4_slice32_stream<B_HI, B_LO, false, false>(
+              sl_rx, sl_wm, 0, inv_d, tc_mask, tu0, tu1, tu2, tu3);
+          if (ok_vit) {
+            eval_slice_num_den<B_HI, B_LO, false, false>(
+                sl_rx, sl_wm, 0, tc_mask, tu0, tu1, tu2, tu3, num, den);
           }
         }
         if (__any_sync(0xFFFFFFFFu, !ok_vit)) {
@@ -715,14 +913,10 @@ k_encode_vtq128_ldlq_row(const float* __restrict__ w_perm, const float* __restri
 
         float e = 0.0f;
         if (lane < 4) {
-#pragma unroll
-          for (int st = 0; st < 4; ++st) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) {
-              const float df = rx_q[st][i] - ty[st][i] * d_val;
-              e += wm_q[st][i] * df * df;
-            }
-          }
+          const float* sl_rx = wrx + lane * 32;
+          const float* sl_wm = wwm + lane * 32;
+          e = eval_slice_err2<B_HI, B_LO, false, false>(
+              sl_rx, sl_wm, 0, tc_mask, tu0, tu1, tu2, tu3, d_val);
         }
         e += __shfl_xor_sync(0xFFFFFFFFu, e, 1);
         e += __shfl_xor_sync(0xFFFFFFFFu, e, 2);
@@ -748,41 +942,44 @@ k_encode_vtq128_ldlq_row(const float* __restrict__ w_perm, const float* __restri
       float fb_el = 0.0f;
       const float* f_row = f_low + static_cast<int64_t>(col) * k_cols;
       for (int p = 0; p < s0; ++p) fb_el += er[p] * f_row[p];
-      const float target_el = wr[col] + fb_el;
-      const float wm_el = d_diag[col] * inv_d_mean;
+      wrx[lane] = wr[col] + fb_el;
+      wwm[lane] = d_diag[col] * inv_d_mean;
+      __syncwarp();
 
-      float sl_x[4][8], sl_w[4][8];
-      for (int sl = 0; sl < 32; ++sl) {
-        const float tx = __shfl_sync(0xFFFFFFFFu, target_el, sl);
-        const float tw = __shfl_sync(0xFFFFFFFFu, wm_el, sl);
-        sl_x[sl >> 3][sl & 7] = tx;
-        sl_w[sl >> 3][sl & 7] = tw;
-      }
-
-      uint8_t qc[4] = {};
-      uint8_t qu[4][8] = {};
-      float qy[4][8] = {};
       bool ok_q = true;
       if (lane == 0) {
-        ok_q = viterbi4_slice32_w<B_HI, B_LO>(sl_x, sl_w, inv_d_final, qc, qu, qy);
-        if (ok_q) write_canonical_slice<TYPE>(dst + 2, q, qc, qu);
+        uint32_t qc_mask = 0u;
+        uint64_t qu0 = 0ull, qu1 = 0ull, qu2 = 0ull, qu3 = 0ull;
+        ok_q = viterbi4_slice32_stream<B_HI, B_LO, false, false>(
+            wrx, wwm, 0, inv_d_final, qc_mask, qu0, qu1, qu2, qu3);
+        if (ok_q) {
+          write_canonical_slice_pk<TYPE>(dst + 2, q, qc_mask, qu0, qu1, qu2, qu3);
+          int st_fwd = 0;
+#pragma unroll
+          for (int st = 0; st < 4; ++st) {
+            const uint64_t pk = (st == 0) ? qu0 : ((st == 1) ? qu1 : ((st == 2) ? qu2 : qu3));
+            const int bank = (st_fwd << 1) | static_cast<int>((qc_mask >> st) & 1u);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+              const int u_i = static_cast<int>((pk >> (8 * i)) & 0xFFull);
+              const float y_i = (i < 4) ? level_val<B_HI>(bank, u_i) : level_val<B_LO>(bank, u_i);
+              wrx[st * 8 + i] = y_i * d_final;
+            }
+            st_fwd = static_cast<int>((pk & 1ull) | (((pk >> 8) & 1ull) << 1));
+          }
+        }
       }
       if (__any_sync(0xFFFFFFFFu, !ok_q)) {
         if (lane == 0 && bad_out) atomicExch(bad_out, 1);
         return;
       }
-      float rec_lane = 0.0f;
-      for (int sl = 0; sl < 32; ++sl) {
-        const float yv = __shfl_sync(0xFFFFFFFFu, qy[sl >> 3][sl & 7], 0);
-        if (lane == sl) rec_lane = yv * d_final;
-      }
-      er[col] = wr[col] - rec_lane;
+      __syncwarp();
+      er[col] = wr[col] - wrx[lane];
       __syncwarp();
     }
   }
 
   // Exact Hessian-weighted output SQNR accumulation: ||D^{1/2} U w||^2 / ||D^{1/2} U (w - q)||^2
-  // Using U_SS (x_S + U_SS^{-1} U_SP x_P) = U_SS x_S + U_SP x_P across each 32-weight slice S:
   if (stats_out) {
     double row_err = 0.0, row_sig = 0.0;
     for (int s0 = 0; s0 < k_cols; s0 += 32) {
@@ -823,6 +1020,8 @@ struct DevBuf {
   std::mutex mu;
   uint8_t* d_in = nullptr;
   size_t cap_in = 0;
+  uint8_t* d_aux = nullptr;
+  size_t cap_aux = 0;
   float* d_rot = nullptr;
   size_t cap_rot = 0;
   uint8_t* d_out = nullptr;
@@ -830,12 +1029,18 @@ struct DevBuf {
   double* d_stats = nullptr;
   int* d_bad = nullptr;
 
-  bool ensure(size_t in_bytes, size_t n_elems, size_t out_bytes) {
+  bool ensure(size_t in_bytes, size_t n_elems, size_t out_bytes, size_t aux_bytes = 0) {
     if (in_bytes > cap_in) {
       if (d_in) cudaFree(d_in);
       d_in = nullptr; cap_in = 0;
       if (cudaMalloc(&d_in, in_bytes) != cudaSuccess) return false;
       cap_in = in_bytes;
+    }
+    if (aux_bytes > cap_aux) {
+      if (d_aux) cudaFree(d_aux);
+      d_aux = nullptr; cap_aux = 0;
+      if (cudaMalloc(&d_aux, aux_bytes) != cudaSuccess) return false;
+      cap_aux = aux_bytes;
     }
     if (n_elems > cap_rot) {
       if (d_rot) cudaFree(d_rot);
@@ -944,7 +1149,6 @@ bool compute_rotated_ldlq_factors_host(const float* hessian_host, int k_cols, fl
   if (!std::isfinite(reg_d)) return false;
   for (int i = 0; i < k_cols; ++i) hr[static_cast<size_t>(i) * k_cols + i] += reg_d;
 
-  // Rotate rows and columns of H by R_64 blockwise in double precision:
   for (int i = 0; i < k_cols; ++i) {
     double* row = hr.data() + static_cast<size_t>(i) * k_cols;
     for (int b = 0; b < nb; ++b) rot128_2x64_fwd_f64(row + b * 128);
@@ -958,7 +1162,6 @@ bool compute_rotated_ldlq_factors_host(const float* hessian_host, int k_cols, fl
     }
   }
 
-  // Permute into causal [b, q, st, i] order and symmetrize in double precision:
   std::vector<int> full_perm(k_cols);
   for (int b = 0; b < nb; ++b) {
     for (int s = 0; s < 128; ++s) full_perm[b * 128 + s] = b * 128 + perm128_col(s);
@@ -976,7 +1179,6 @@ bool compute_rotated_ldlq_factors_host(const float* hessian_host, int k_cols, fl
     }
   }
 
-  // In-place lower-triangular Cholesky on reversed H_perm: h_rev = L L^T
   for (int i = 0; i < k_cols; ++i) {
     for (int j = 0; j <= i; ++j) {
       double s = h_rev[static_cast<size_t>(i) * k_cols + j];
@@ -1004,15 +1206,13 @@ bool compute_rotated_ldlq_factors_host(const float* hessian_host, int k_cols, fl
     if (!std::isfinite(d_val) || !(d_val > 0.0f)) return false;
     d_diag_out[r_orig] = d_val;
     for (int i_rev = j_rev + 1; i_rev < k_cols; ++i_rev) {
-      const int c_orig = k_cols - 1 - i_rev;  // c_orig < r_orig (strictly lower-triangular!)
+      const int c_orig = k_cols - 1 - i_rev;
       const double u_val = h_rev[static_cast<size_t>(i_rev) * k_cols + j_rev] / l_jj;
       if (!std::isfinite(u_val)) return false;
       u_f64[static_cast<size_t>(r_orig) * k_cols + c_orig] = u_val;
     }
   }
 
-  // Solve U_SS * B_SP = U_SP in FP64 via forward substitution on each 32-weight slice S = [s0 : s0+32)
-  // while preserving intra-slice U_SS entries in columns [s0 : s0+i):
   for (int s0 = 32; s0 < k_cols; s0 += 32) {
     for (int i = 1; i < 32; ++i) {
       const size_t row_i = static_cast<size_t>(s0 + i) * k_cols;
@@ -1036,13 +1236,16 @@ bool compute_rotated_ldlq_factors_host(const float* hessian_host, int k_cols, fl
 }
 
 template <typename KernelFn>
-int encode_common_blocks(int gpu_id, int type, const void* src_host, size_t in_block_bytes, int64_t n_blocks,
+int encode_common_blocks(int gpu_id, int type, const void* src_host, size_t in_block_bytes,
+                         const void* aux_host, size_t aux_block_bytes, int64_t n_blocks,
                          uint8_t* out_host, double* out_sqnr_db, KernelFn launch_rot) {
   const int bb = block_bytes(type);
   if (gpu_id < 0 || gpu_id >= 16 || bb <= 0 || in_block_bytes == 0 || n_blocks <= 0 || !src_host || !out_host) {
     return -1;
   }
-  // Stream in <= 131,072-block (16M-weight, <= 139 MiB VRAM) chunks so multi-GiB MoE tensors fit easily on 16 GiB V100:
+  if (aux_block_bytes > 0 && !aux_host) return -1;
+
+  // Stream in <= 131,072-block (16M-weight, <= 139 MiB VRAM) chunks so multi-GiB MoE tensors fit easily on 16 GiB GPUs:
   constexpr int64_t kMaxChunkBlocks = 131072;
   const int64_t cap_blocks = std::min<int64_t>(n_blocks, kMaxChunkBlocks);
 
@@ -1051,15 +1254,17 @@ int encode_common_blocks(int gpu_id, int type, const void* src_host, size_t in_b
   if (cudaSetDevice(gpu_id) != cudaSuccess) return -2;
 
   const size_t cap_in_bytes = static_cast<size_t>(cap_blocks) * in_block_bytes;
+  const size_t cap_aux_bytes = static_cast<size_t>(cap_blocks) * aux_block_bytes;
   const size_t cap_elems = static_cast<size_t>(cap_blocks) * 128ull;
   const size_t cap_out_bytes = static_cast<size_t>(cap_blocks) * static_cast<size_t>(bb);
-  if (!db.ensure(cap_in_bytes, cap_elems, cap_out_bytes)) return -3;
+  if (!db.ensure(cap_in_bytes, cap_elems, cap_out_bytes, cap_aux_bytes)) return -3;
   if (cudaMemset(db.d_stats, 0, 2 * sizeof(double)) != cudaSuccess ||
       cudaMemset(db.d_bad, 0, sizeof(int)) != cudaSuccess) {
     return -5;
   }
 
   const uint8_t* src_bytes = static_cast<const uint8_t*>(src_host);
+  const uint8_t* aux_bytes = static_cast<const uint8_t*>(aux_host);
   for (int64_t blk_off = 0; blk_off < n_blocks; blk_off += kMaxChunkBlocks) {
     const int64_t cur_blocks = std::min<int64_t>(kMaxChunkBlocks, n_blocks - blk_off);
     const size_t cur_in_bytes = static_cast<size_t>(cur_blocks) * in_block_bytes;
@@ -1069,8 +1274,15 @@ int encode_common_blocks(int gpu_id, int type, const void* src_host, size_t in_b
                    cur_in_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
       return -4;
     }
+    if (aux_block_bytes > 0) {
+      const size_t cur_aux_bytes = static_cast<size_t>(cur_blocks) * aux_block_bytes;
+      if (cudaMemcpy(db.d_aux, aux_bytes + static_cast<size_t>(blk_off) * aux_block_bytes,
+                     cur_aux_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        return -4;
+      }
+    }
     const unsigned rgrid = static_cast<unsigned>((cur_blocks + 7) / 8);
-    launch_rot(rgrid, db.d_in, db.d_rot, cur_blocks);
+    launch_rot(rgrid, db.d_in, db.d_aux, db.d_rot, cur_blocks);
     if (cudaGetLastError() != cudaSuccess) return -6;
     if (launch_encode(type, db.d_rot, db.d_out, db.d_stats, db.d_bad, cur_blocks) != 0) return -7;
     int h_bad = 0;
@@ -1105,9 +1317,25 @@ extern "C" {
 VTQ_ENC_API int vtq128_encode_q8_0(int gpu_id, int type, const uint8_t* q8_host, int64_t n_blocks,
                                    uint8_t* out_host, double* out_sqnr_db) {
   try {
-    return encode_common_blocks(gpu_id, type, q8_host, 4ull * 34ull, n_blocks, out_host, out_sqnr_db,
-                                [](unsigned rgrid, const uint8_t* d_in, float* d_rot, int64_t cur_blocks) {
+    return encode_common_blocks(gpu_id, type, q8_host, 4ull * 34ull, nullptr, 0, n_blocks, out_host, out_sqnr_db,
+                                [](unsigned rgrid, const uint8_t* d_in, const uint8_t*, float* d_rot, int64_t cur_blocks) {
                                   k_q8_0_to_rot2x64<<<rgrid, 256>>>(d_in, d_rot, cur_blocks);
+                                });
+  } catch (const std::bad_alloc&) {
+    return -3;
+  } catch (...) {
+    return -12;
+  }
+}
+
+VTQ_ENC_API int vtq128_encode_mxfp4(int gpu_id, int type, const uint8_t* mxfp4_data_host,
+                                    const uint8_t* mxfp4_scale_host, int64_t n_blocks,
+                                    uint8_t* out_host, double* out_sqnr_db) {
+  try {
+    return encode_common_blocks(gpu_id, type, mxfp4_data_host, 64ull, mxfp4_scale_host, 4ull, n_blocks,
+                                out_host, out_sqnr_db,
+                                [](unsigned rgrid, const uint8_t* d_in, const uint8_t* d_aux, float* d_rot, int64_t cur_blocks) {
+                                  k_mxfp4_to_rot2x64<<<rgrid, 256>>>(d_in, d_aux, d_rot, cur_blocks);
                                 });
   } catch (const std::bad_alloc&) {
     return -3;
@@ -1119,8 +1347,8 @@ VTQ_ENC_API int vtq128_encode_q8_0(int gpu_id, int type, const uint8_t* q8_host,
 VTQ_ENC_API int vtq128_encode_f32(int gpu_id, int type, const float* f32_host, int64_t n_blocks,
                                   uint8_t* out_host, double* out_sqnr_db) {
   try {
-    return encode_common_blocks(gpu_id, type, f32_host, 128ull * sizeof(float), n_blocks, out_host, out_sqnr_db,
-                                [](unsigned rgrid, const uint8_t* d_in, float* d_rot, int64_t cur_blocks) {
+    return encode_common_blocks(gpu_id, type, f32_host, 128ull * sizeof(float), nullptr, 0, n_blocks, out_host, out_sqnr_db,
+                                [](unsigned rgrid, const uint8_t* d_in, const uint8_t*, float* d_rot, int64_t cur_blocks) {
                                   k_f32_to_rot2x64<<<rgrid, 256>>>(reinterpret_cast<const float*>(d_in), d_rot, cur_blocks);
                                 });
   } catch (const std::bad_alloc&) {
@@ -1133,8 +1361,8 @@ VTQ_ENC_API int vtq128_encode_f32(int gpu_id, int type, const float* f32_host, i
 VTQ_ENC_API int vtq128_encode_bf16(int gpu_id, int type, const uint16_t* bf16_host, int64_t n_blocks,
                                    uint8_t* out_host, double* out_sqnr_db) {
   try {
-    return encode_common_blocks(gpu_id, type, bf16_host, 128ull * sizeof(uint16_t), n_blocks, out_host, out_sqnr_db,
-                                [](unsigned rgrid, const uint8_t* d_in, float* d_rot, int64_t cur_blocks) {
+    return encode_common_blocks(gpu_id, type, bf16_host, 128ull * sizeof(uint16_t), nullptr, 0, n_blocks, out_host, out_sqnr_db,
+                                [](unsigned rgrid, const uint8_t* d_in, const uint8_t*, float* d_rot, int64_t cur_blocks) {
                                   k_bf16_to_rot2x64<<<rgrid, 256>>>(reinterpret_cast<const uint16_t*>(d_in), d_rot, cur_blocks);
                                 });
   } catch (const std::bad_alloc&) {
@@ -1147,8 +1375,8 @@ VTQ_ENC_API int vtq128_encode_bf16(int gpu_id, int type, const uint16_t* bf16_ho
 VTQ_ENC_API int vtq128_encode_f16(int gpu_id, int type, const uint16_t* f16_host, int64_t n_blocks,
                                   uint8_t* out_host, double* out_sqnr_db) {
   try {
-    return encode_common_blocks(gpu_id, type, f16_host, 128ull * sizeof(uint16_t), n_blocks, out_host, out_sqnr_db,
-                                [](unsigned rgrid, const uint8_t* d_in, float* d_rot, int64_t cur_blocks) {
+    return encode_common_blocks(gpu_id, type, f16_host, 128ull * sizeof(uint16_t), nullptr, 0, n_blocks, out_host, out_sqnr_db,
+                                [](unsigned rgrid, const uint8_t* d_in, const uint8_t*, float* d_rot, int64_t cur_blocks) {
                                   k_f16_to_rot2x64<<<rgrid, 256>>>(reinterpret_cast<const uint16_t*>(d_in), d_rot, cur_blocks);
                                 });
   } catch (const std::bad_alloc&) {
@@ -1308,10 +1536,10 @@ int main(int argc, char** argv) {
       return 1;
     }
 
-    // Tail-warp (n_blocks = 19, 19 % 8 != 0) + mixed zero/non-zero block check under Volta ITS:
+    // Tail-warp (n_blocks = 19, 19 % 8 != 0) + mixed zero/non-zero block check under ITS:
     std::vector<float> w_tail(19 * 128);
     std::memcpy(w_tail.data(), w.data(), 19 * 128 * sizeof(float));
-    std::memset(w_tail.data() + 17 * 128, 0, 128 * sizeof(float));  // zero block inside tail warp (blocks 16..18)
+    std::memset(w_tail.data() + 17 * 128, 0, 128 * sizeof(float));
     std::vector<uint8_t> out_tail(19 * bb, 0xA5u);
     double sqnr_tail = 0.0;
     if (vtq128_encode_f32(gpu, types[i], w_tail.data(), 19, out_tail.data(), &sqnr_tail) != 0) {
@@ -1389,6 +1617,44 @@ int main(int argc, char** argv) {
       }
     }
     std::printf("Direct Q8_0 6-tier byte-exact parity against FP32 [PASS]\n");
+  }
+
+  // Direct OCP MXFP4 encoder byte-exact parity against unpacked FP32 across all 6 tiers:
+  {
+    constexpr int kMxBlocks128 = 256;
+    static constexpr float kE2M1[16] = {
+        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f};
+    std::vector<uint8_t> mx_data(kMxBlocks128 * 64);
+    std::vector<uint8_t> mx_scale(kMxBlocks128 * 4);
+    std::vector<float> mx_f32(kMxBlocks128 * 128);
+    for (int sub = 0; sub < kMxBlocks128 * 4; ++sub) {
+      const uint8_t sc_u8 = static_cast<uint8_t>(118 + (sub % 12));
+      mx_scale[sub] = sc_u8;
+      float sc_f = 0.0f;
+      const uint32_t bits = static_cast<uint32_t>(sc_u8) << 23;
+      std::memcpy(&sc_f, &bits, 4);
+      for (int p = 0; p < 16; ++p) {
+        const uint8_t lo = static_cast<uint8_t>(rng() & 0x0Fu);
+        const uint8_t hi = static_cast<uint8_t>(rng() & 0x0Fu);
+        mx_data[sub * 16 + p] = static_cast<uint8_t>(lo | (hi << 4));
+        mx_f32[sub * 32 + 2 * p + 0] = sc_f * kE2M1[lo];
+        mx_f32[sub * 32 + 2 * p + 1] = sc_f * kE2M1[hi];
+      }
+    }
+    const int tier_ids[6] = {kVTQ_T2, kVTQ_T2P5, kVTQ_T3, kVTQ_T3P5, kVTQ_T4, kVTQ_T5};
+    const size_t tier_bb[6] = {34, 42, 50, 58, 66, 82};
+    for (int ti = 0; ti < 6; ++ti) {
+      std::vector<uint8_t> o_mx(kMxBlocks128 * tier_bb[ti]), o_f32(kMxBlocks128 * tier_bb[ti]);
+      double sq_mx = 0.0, sq_f32 = 0.0;
+      if (vtq128_encode_mxfp4(gpu, tier_ids[ti], mx_data.data(), mx_scale.data(), kMxBlocks128, o_mx.data(), &sq_mx) != 0 ||
+          vtq128_encode_f32(gpu, tier_ids[ti], mx_f32.data(), kMxBlocks128, o_f32.data(), &sq_f32) != 0 ||
+          o_mx != o_f32) {
+        std::fprintf(stderr, "FAIL MXFP4 vs FP32 parity check on tier %d\n", tier_ids[ti]);
+        return 1;
+      }
+    }
+    std::printf("Direct OCP MXFP4 6-tier byte-exact parity against FP32 [PASS]\n");
   }
 
   // Verify GPU LDLQ Hessian feedback gain on correlated activations [64 x 256] + NaN rejection:
@@ -1475,7 +1741,7 @@ int main(int argc, char** argv) {
     }
   }
 
-  std::printf("PASS: all 6 VTQ-128 CUDA encoders (F32/BF16/F16/Q8_0/LDLQ), host dequant & Quadpair swizzle checks passed.\n");
+  std::printf("PASS: all 6 VTQ-128 CUDA encoders (F32/BF16/F16/Q8_0/MXFP4/LDLQ), host dequant & Quadpair swizzle checks passed.\n");
   return 0;
 }
 #endif
