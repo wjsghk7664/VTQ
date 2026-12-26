@@ -5,8 +5,8 @@ option(VTQ_ENABLE_CUDA "Build multi-architecture CUDA encoder shared library and
 option(VTQ_BUILD_TESTS "Build VTQ verification tests" ON)
 option(VTQ_WERROR "Treat compiler warnings as errors" OFF)
 
-set(VTQ_CUDA_ARCHS "70;75;80;86;89;120" CACHE STRING
-    "Semicolon-separated CUDA SM architectures to compile (e.g. 70;75;80;86;89;120 or 70;75;80;86;89;120a)")
+set(VTQ_CUDA_ARCHS "" CACHE STRING
+    "Semicolon-separated CUDA SM architectures to compile (empty = auto-detect supported subset of 70;75;80;86;89;120; e.g. 70;75;80;86;89;120a)")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -22,10 +22,30 @@ if(VTQ_ENABLE_CUDA)
   include(CheckLanguage)
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 17)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+
     set(_vtq_use_manual_gencode OFF)
     set(_vtq_arch_list "${VTQ_CUDA_ARCHS}")
     if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
       set(_vtq_arch_list "${CMAKE_CUDA_ARCHITECTURES}")
+    endif()
+
+    if("${_vtq_arch_list}" STREQUAL "")
+      # Intersect default target ladder with architectures supported by the installed NVCC version:
+      set(_vtq_arch_list)
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS "13.0")
+        list(APPEND _vtq_arch_list 70)
+      endif()
+      list(APPEND _vtq_arch_list 75 80 86)
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "11.8")
+        list(APPEND _vtq_arch_list 89)
+      endif()
+      if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+        list(APPEND _vtq_arch_list 120)
+      endif()
+      message(STATUS "VTQ auto-selected CUDA architectures for NVCC ${CMAKE_CUDA_COMPILER_VERSION}: ${_vtq_arch_list}")
     endif()
 
     # Handle architecture suffixes like 120a on CMake < 3.31 cleanly via explicit -gencode flags:
@@ -40,18 +60,15 @@ if(VTQ_ENABLE_CUDA)
       set(_vtq_use_manual_gencode ON)
       set(CMAKE_CUDA_ARCHITECTURES OFF)
     elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-      set(CMAKE_CUDA_ARCHITECTURES "${VTQ_CUDA_ARCHS}")
+      set(CMAKE_CUDA_ARCHITECTURES "${_vtq_arch_list}")
     endif()
-
-    enable_language(CUDA)
-    set(CMAKE_CUDA_STANDARD 17)
-    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
     set(_vtq_cuda_flags -Wno-deprecated-gpu-targets)
     if(_vtq_use_manual_gencode)
       foreach(_arch IN LISTS _vtq_arch_list)
         string(REGEX REPLACE "^sm_" "" _arch_clean "${_arch}")
-        list(APPEND _vtq_cuda_flags -gencode "arch=compute_${_arch_clean},code=sm_${_arch_clean}")
+        # Single-token -gencode=... prevents CMake target_compile_options() option deduplication:
+        list(APPEND _vtq_cuda_flags "-gencode=arch=compute_${_arch_clean},code=sm_${_arch_clean}")
       endforeach()
     endif()
 

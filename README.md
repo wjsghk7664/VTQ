@@ -79,7 +79,7 @@ python3 tools/convert_hf_to_vtq.py \
 
 ### 4. Sensitivity-Aware Mixed-Precision Auto-Allocator (`--auto-mixed-bpw`)
 
-Synthesizes per-layer / per-expert mixed VTQ recipes (`VTQ_T2..VTQ_T5`, e.g., `422B VTQ-mixed-160g`) automatically from a `--target-bpw` or `--target-gb` budget while strictly protecting norms, biases, routers, embeddings, `lm_head`, hyper-connection/wide-residual control weights, and non-128-aligned tensors, and keeping paired `ffn_gate_exps`/`ffn_up_exps` tensors tier-matched:
+Synthesizes per-layer / per-tensor mixed VTQ recipes (`VTQ_T2..VTQ_T5`, e.g., `422B VTQ-mixed-160g`; optional per-expert `expert_scores` / `expert_popularity` profiles are aggregated onto each 3D MoE tensor) automatically from a `--target-bpw` or `--target-gb` budget while strictly protecting norms, biases, routers, embeddings, `lm_head`, hyper-connection/wide-residual control weights, and non-128-aligned tensors, and keeping paired `ffn_gate_exps`/`ffn_up_exps` tensors tier-matched:
 
 ```bash
 # Synthesize a 160 GB mixed-precision VTQ checkpoint directly from HF safetensors

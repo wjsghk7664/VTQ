@@ -79,7 +79,7 @@ python3 tools/convert_hf_to_vtq.py \
 
 ### 4. 민감도 기반 혼합 정밀도 자동 할당기 (`--auto-mixed-bpw`)
 
-`--target-bpw` 또는 `--target-gb` 예산만으로 레이어·전문가별 혼합 VTQ 레시피(`VTQ_T2..VTQ_T5`, 예: `422B VTQ-mixed-160g`)를 자동 합성합니다. 노름·바이어스·라우터·임베딩·`lm_head`·하이퍼커넥션/와이드레지듀얼 제어 가중치·비128정렬 텐서는 엄격히 보호하며, 쌍을 이루는 `ffn_gate_exps`/`ffn_up_exps`의 티어 일치를 보장합니다.
+`--target-bpw` 또는 `--target-gb` 예산만으로 레이어·텐서별 혼합 VTQ 레시피(`VTQ_T2..VTQ_T5`, 예: `422B VTQ-mixed-160g`; 선택형 전문가별 `expert_scores`/`expert_popularity` 프로파일은 각 3D MoE 텐서 단위로 집계 반영)를 자동 합성합니다. 노름·바이어스·라우터·임베딩·`lm_head`·하이퍼커넥션/와이드레지듀얼 제어 가중치·비128정렬 텐서는 엄격히 보호하며, 쌍을 이루는 `ffn_gate_exps`/`ffn_up_exps`의 티어 일치를 보장합니다.
 
 ```bash
 # HF safetensors에서 160 GB 목표 혼합 정밀도 VTQ 체크포인트 자동 합성

@@ -155,8 +155,18 @@ def dequant_mxfp4_to_f32(packed_u8: np.ndarray, scales_u8: np.ndarray) -> np.nda
     return vals * sc_exp
 
 
-def dequant_fp8_e4m3_to_f32(fp8_u8: np.ndarray, scale: np.ndarray | None = None) -> np.ndarray:
-    """Dequantize FP8 E4M3FN `[..., M, K]` with optional scalar/row/block scale (UE8M0 or F32)."""
+def dequant_fp8_e4m3_to_f32(
+    fp8_u8: np.ndarray,
+    scale: np.ndarray | None = None,
+    *,
+    block_shape: Sequence[int] | None = None,
+) -> np.ndarray:
+    """Dequantize FP8 E4M3FN `[..., M, K]` with optional scalar/row/block scale (UE8M0 or F32).
+
+    When ``block_shape`` is provided (e.g. ``(32, 32)`` or ``(128, 128)``), each scale
+    element is repeated by the exact block dimension and truncated to the tensor shape,
+    correctly handling non-divisible trailing blocks.
+    """
     vals = _FP8_E4M3FN_LUT[np.asarray(fp8_u8, dtype=np.uint8)]
     if scale is None:
         return vals
@@ -167,19 +177,42 @@ def dequant_fp8_e4m3_to_f32(fp8_u8: np.ndarray, scale: np.ndarray | None = None)
         return vals * sc
     if sc.ndim == vals.ndim:
         # Blockwise scale expansion (e.g. 32x32 or 128x128 blocks):
-        out = vals.copy()
+        blk_tail = [int(b) for b in block_shape] if block_shape is not None else None
         rep_factors: list[int] = []
-        for vd, sd in zip(vals.shape, sc.shape):
+        n_dims = vals.ndim
+        for axis, (vd, sd) in enumerate(zip(vals.shape, sc.shape)):
             if sd == vd:
                 rep_factors.append(1)
+            elif sd == 1:
+                rep_factors.append(vd)
+            elif blk_tail is not None and axis >= n_dims - len(blk_tail):
+                bs = blk_tail[axis - (n_dims - len(blk_tail))]
+                if bs <= 0 or math.ceil(vd / bs) != sd:
+                    raise ValueError(
+                        f"FP8 block_shape={tuple(blk_tail)} incompatible with tensor shape {vals.shape} and scale shape {sc.shape}"
+                    )
+                rep_factors.append(bs)
             else:
-                rep_factors.append(int(math.ceil(vd / max(1, sd))))
+                rep_factors.append(-1)  # infer below
+        if -1 in rep_factors:
+            # Prefer a consistent standard power-of-2 block size across all scaled axes (e.g. 32 or 128)
+            scaled_axes = [i for i, r in enumerate(rep_factors) if r == -1]
+            inferred_bs: int | None = None
+            for cand_bs in (32, 128, 64, 16, 256):
+                if all(math.ceil(vals.shape[i] / cand_bs) == sc.shape[i] for i in scaled_axes):
+                    inferred_bs = cand_bs
+                    break
+            for i in scaled_axes:
+                if inferred_bs is not None:
+                    rep_factors[i] = inferred_bs
+                else:
+                    rep_factors[i] = int(math.ceil(vals.shape[i] / max(1, sc.shape[i])))
         sc_full = sc
         for axis, rep in enumerate(rep_factors):
             if rep > 1:
                 sc_full = np.repeat(sc_full, rep, axis=axis)
         slices = tuple(slice(0, vd) for vd in vals.shape)
-        return out * sc_full[slices]
+        return vals * sc_full[slices]
     return vals * sc
 
 
@@ -220,6 +253,7 @@ _ST_DTYPE_INFO: dict[str, tuple[np.dtype[Any] | None, int]] = {
     "BF16": (np.dtype("<u2"), 2),
     "F8_E4M3": (np.dtype("u1"), 1),
     "F8_E5M2": (np.dtype("u1"), 1),
+    "F8_E8M0": (np.dtype("u1"), 1),
     "I64": (np.dtype("<i8"), 8),
     "I32": (np.dtype("<i4"), 4),
     "I16": (np.dtype("<i2"), 2),
@@ -291,8 +325,9 @@ def write_safetensors(
 class SafetensorsIndex:
     """Zero-dependency sharded/single safetensors directory reader."""
 
-    def __init__(self, hf_dir: str | Path) -> None:
+    def __init__(self, hf_dir: str | Path, *, fp8_block_size: Sequence[int] | None = None) -> None:
         self.hf_dir = Path(hf_dir)
+        self.fp8_block_size: tuple[int, ...] | None = tuple(int(x) for x in fp8_block_size) if fp8_block_size else None
         self._entries: dict[str, tuple[Path, int, str, tuple[int, ...], int, int]] = {}
         self._handles: dict[Path, BinaryIO] = {}
         self._discover()
@@ -382,26 +417,7 @@ class SafetensorsIndex:
         arr = np.frombuffer(raw, dtype=np_dt).reshape(shape).copy()
         return st_dtype, shape, arr
 
-    def read_f32(self, name: str) -> np.ndarray:
-        """Read tensor as FP32, automatically handling BF16/F16/F32/F8_E4M3(+scale)/MXFP4(+scale)."""
-        st_dtype, _, arr = self.read_raw(name)
-        if st_dtype == "F32":
-            return arr
-        if st_dtype == "F16":
-            return arr.astype(np.float32)
-        if st_dtype == "BF16":
-            return bf16_u16_to_f32(arr)
-        if st_dtype == "F8_E4M3":
-            sc = self._find_companion_scale(name)
-            return dequant_fp8_e4m3_to_f32(arr, sc)
-        if st_dtype == "U8":
-            sc = self._find_companion_scale(name)
-            if sc is not None:
-                return dequant_mxfp4_to_f32(arr, sc)
-            return arr.astype(np.float32)
-        return arr.astype(np.float32)
-
-    def _find_companion_scale(self, name: str) -> np.ndarray | None:
+    def _find_companion_scale_name(self, name: str) -> str | None:
         candidates: list[str] = []
         if name.endswith(".weight"):
             stem = name[: -len(".weight")]
@@ -414,26 +430,71 @@ class SafetensorsIndex:
             candidates.extend([f"{name}_scale_inv", f"{name}_scale", f"{name}_blocks_scale"])
         for c in candidates:
             if c in self._entries:
-                st_dt, _, sc_arr = self.read_raw(c)
-                if st_dt == "BF16":
-                    return bf16_u16_to_f32(sc_arr)
-                if st_dt == "F16":
-                    return sc_arr.astype(np.float32)
-                return sc_arr
+                return c
         return None
 
-    def read_mxfp4_pair(self, name: str) -> tuple[np.ndarray, np.ndarray] | None:
-        """If `name` is an OCP MXFP4 U8 tensor with companion UE8M0 scale, return `(packed_u8, scale_u8)`."""
+    def is_mxfp4(self, name: str) -> bool:
+        """Return True when ``name`` is a packed U8/I8 OCP MXFP4 tensor with matching U8/F8_E8M0 scales."""
         st_dtype, shape = self.info(name)
-        if st_dtype != "U8":
+        if st_dtype not in ("U8", "I8") or not shape:
+            return False
+        sc_name = self._find_companion_scale_name(name)
+        if sc_name is None:
+            return False
+        sc_dt, sc_shape = self.info(sc_name)
+        if sc_dt not in ("U8", "F8_E8M0"):
+            return False
+        return shape[:-1] == sc_shape[:-1] and (shape[-1] * 2) == (sc_shape[-1] * 32)
+
+    def logical_shape(self, name: str) -> tuple[int, ...]:
+        """Return logical unpacked tensor shape (doubling trailing dim for U8/I8 MXFP4 weights)."""
+        _, shape = self.info(name)
+        if self.is_mxfp4(name):
+            return shape[:-1] + (shape[-1] * 2,)
+        return shape
+
+    def read_f32(self, name: str, *, fp8_block_size: Sequence[int] | None = None) -> np.ndarray:
+        """Read tensor as FP32, automatically handling BF16/F16/F32/F8_E4M3(+scale)/MXFP4(U8|I8 + U8|F8_E8M0)."""
+        st_dtype, _, arr = self.read_raw(name)
+        if st_dtype == "F32":
+            return arr
+        if st_dtype == "F16":
+            return arr.astype(np.float32)
+        if st_dtype == "BF16":
+            return bf16_u16_to_f32(arr)
+        if st_dtype == "F8_E4M3":
+            sc = self._find_companion_scale(name)
+            blk = fp8_block_size if fp8_block_size is not None else self.fp8_block_size
+            return dequant_fp8_e4m3_to_f32(arr, sc, block_shape=blk)
+        if st_dtype in ("U8", "I8"):
+            pair = self.read_mxfp4_pair(name)
+            if pair is not None:
+                return dequant_mxfp4_to_f32(pair[0], pair[1])
+            return arr.astype(np.float32)
+        return arr.astype(np.float32)
+
+    def _find_companion_scale(self, name: str) -> np.ndarray | None:
+        c = self._find_companion_scale_name(name)
+        if c is None:
             return None
-        sc = self._find_companion_scale(name)
-        if sc is None or sc.dtype != np.uint8:
+        st_dt, _, sc_arr = self.read_raw(c)
+        if st_dt == "BF16":
+            return bf16_u16_to_f32(sc_arr)
+        if st_dt == "F16":
+            return sc_arr.astype(np.float32)
+        return sc_arr
+
+    def read_mxfp4_pair(self, name: str) -> tuple[np.ndarray, np.ndarray] | None:
+        """If `name` is an OCP MXFP4 U8/I8 tensor with companion U8/F8_E8M0 scale, return `(packed_u8, scale_u8)`."""
+        if not self.is_mxfp4(name):
             return None
+        sc_name = self._find_companion_scale_name(name)
+        assert sc_name is not None
         _, _, packed = self.read_raw(name)
-        if packed.shape[:-1] == sc.shape[:-1] and packed.shape[-1] * 2 == sc.shape[-1] * 32:
-            return packed, sc
-        return None
+        _, _, sc = self.read_raw(sc_name)
+        packed_u8 = np.ascontiguousarray(packed.view(np.uint8) if packed.dtype == np.int8 else packed, dtype=np.uint8)
+        sc_u8 = np.ascontiguousarray(sc, dtype=np.uint8)
+        return packed_u8, sc_u8
 
 
 # =============================================================================
@@ -484,6 +545,54 @@ def _align_up(pos: int, align: int = GGUF_DEFAULT_ALIGNMENT) -> int:
     return pos if rem == 0 else pos + (align - rem)
 
 
+def validate_model_prefix(prefix: str) -> str:
+    """Validate that a GGUF output prefix is a pure filename stem (no paths, drives, or traversal)."""
+    cleaned = str(prefix).strip()
+    if (
+        not cleaned
+        or cleaned in (".", "..")
+        or "/" in cleaned
+        or "\\" in cleaned
+        or ":" in cleaned
+        or Path(cleaned).is_absolute()
+        or Path(cleaned).name != cleaned
+    ):
+        raise ValueError(
+            f"Invalid --model-prefix {prefix!r}: must be a plain filename prefix without directory separators or drive letters"
+        )
+    return cleaned
+
+
+def calc_gguf_header_bytes(
+    kvs: Sequence[tuple[str, int, Any]],
+    tensors: Sequence[Mapping[str, Any]],
+    *,
+    align: int = GGUF_DEFAULT_ALIGNMENT,
+) -> int:
+    """Compute exact aligned byte size of a GGUF v3 header + KV table + tensor directory."""
+    size = 4 + 4 + 8 + 8  # magic + version + n_tensors + n_kv
+    for k, vt, v in kvs:
+        size += len(_pack_gguf_str(k)) + 4 + len(_pack_gguf_val(int(vt), v))
+    for t in tensors:
+        dims = [int(d) for d in t["dims"]]
+        size += len(_pack_gguf_str(str(t["name"]))) + 4 + (8 * len(dims)) + 12
+    return _align_up(size, align)
+
+
+def calc_gguf_shard_total_bytes(
+    kvs: Sequence[tuple[str, int, Any]],
+    tensors: Sequence[Mapping[str, Any]],
+    *,
+    align: int = GGUF_DEFAULT_ALIGNMENT,
+) -> int:
+    """Compute exact total GGUF v3 file bytes (header + aligned tensor payloads + trailing alignment)."""
+    hdr_b = calc_gguf_header_bytes(kvs, tensors, align=align)
+    data_b = 0
+    for t in tensors:
+        data_b = _align_up(data_b, align) + int(t["nbytes"])
+    return hdr_b + _align_up(data_b, align)
+
+
 def write_gguf_shard_streaming(
     out_path: str | Path,
     kvs: Sequence[tuple[str, int, Any]],
@@ -519,9 +628,11 @@ def write_gguf_shard_streaming(
 
     dst = Path(out_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    if tmp.exists():
+        tmp.unlink()
     try:
-        with open(tmp, "wb") as f:
+        with open(tmp, "xb") as f:
             f.write(hdr)
             written_data = 0
             for t, exp_off in zip(tensors, expected_offsets):
@@ -535,6 +646,10 @@ def write_gguf_shard_streaming(
                     )
                 f.write(blob)
                 written_data += len(blob)
+            final_data = _align_up(written_data, align)
+            if written_data < final_data:
+                f.write(b"\x00" * (final_data - written_data))
+                written_data = final_data
             f.flush()
             total_size = f.tell()
         os.replace(tmp, dst)
@@ -548,6 +663,65 @@ def write_gguf_shard_streaming(
         raise
 
 
+def plan_sharded_gguf_layout(
+    base_kvs: Sequence[tuple[str, int, Any]],
+    tensors: Sequence[Mapping[str, Any]],
+    *,
+    max_shard_bytes: int = 32 * 1024 * 1024 * 1024,
+    align: int = GGUF_DEFAULT_ALIGNMENT,
+) -> tuple[list[list[Mapping[str, Any]]], list[list[tuple[str, int, Any]]], int]:
+    """Partition tensors accounting for GGUF header, metadata, and per-tensor alignment overhead."""
+    arch_kv = [kv for kv in base_kvs if kv[0] in ("general.architecture", "general.alignment", "general.file_type")]
+    split_kv_pad = [
+        ("split.no", GGUF_TYPE_UINT16, 0),
+        ("split.count", GGUF_TYPE_UINT16, 1),
+        ("split.tensors.count", GGUF_TYPE_INT32, len(tensors)),
+    ]
+    base_hdr_kv_b = calc_gguf_header_bytes(list(base_kvs) + split_kv_pad, [], align=align)
+    sub_hdr_kv_b = calc_gguf_header_bytes(list(arch_kv) + split_kv_pad, [], align=align)
+
+    shards: list[list[Mapping[str, Any]]] = []
+    cur: list[Mapping[str, Any]] = []
+    cur_tinfo_b = 0
+    cur_data_b = 0
+
+    for t in tensors:
+        tb = int(t["nbytes"])
+        tinfo_b = len(_pack_gguf_str(str(t["name"]))) + 4 + 8 * len(t["dims"]) + 12
+        hdr_kv_b = base_hdr_kv_b if not shards else sub_hdr_kv_b
+        next_hdr_b = _align_up(hdr_kv_b + cur_tinfo_b + tinfo_b, align)
+        next_data_b = _align_up(_align_up(cur_data_b, align) + tb, align)
+        if cur and (next_hdr_b + next_data_b) > max_shard_bytes:
+            shards.append(cur)
+            cur = []
+            cur_tinfo_b = 0
+            cur_data_b = 0
+        cur.append(t)
+        cur_tinfo_b += tinfo_b
+        cur_data_b = _align_up(cur_data_b, align) + tb
+    if cur or not shards:
+        shards.append(cur)
+
+    n_shards = len(shards)
+    total_tensors = len(tensors)
+    shard_kvs: list[list[tuple[str, int, Any]]] = []
+    total_overhead = 0
+    for sidx, stensors in enumerate(shards):
+        if n_shards == 1:
+            skvs = list(base_kvs)
+        else:
+            skvs = list(base_kvs) if sidx == 0 else list(arch_kv)
+            skvs.extend([
+                ("split.no", GGUF_TYPE_UINT16, sidx),
+                ("split.count", GGUF_TYPE_UINT16, n_shards),
+                ("split.tensors.count", GGUF_TYPE_INT32, total_tensors),
+            ])
+        shard_kvs.append(skvs)
+        payload_sum = sum(int(t["nbytes"]) for t in stensors)
+        total_overhead += calc_gguf_shard_total_bytes(skvs, stensors, align=align) - payload_sum
+    return shards, shard_kvs, total_overhead
+
+
 def write_sharded_gguf(
     out_dir: str | Path,
     model_prefix: str,
@@ -559,40 +733,20 @@ def write_sharded_gguf(
     align: int = GGUF_DEFAULT_ALIGNMENT,
 ) -> list[Path]:
     """Partition tensors into 1 or N GGUF v3 shards and write them atomically."""
+    prefix = validate_model_prefix(model_prefix)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
 
-    shards: list[list[Mapping[str, Any]]] = []
-    cur: list[Mapping[str, Any]] = []
-    cur_bytes = 0
-    for t in tensors:
-        tb = int(t["nbytes"])
-        if cur and cur_bytes + tb > max_shard_bytes:
-            shards.append(cur)
-            cur = []
-            cur_bytes = 0
-        cur.append(t)
-        cur_bytes += tb
-    if cur or not shards:
-        shards.append(cur)
-
+    shards, shard_kvs, _ = plan_sharded_gguf_layout(
+        base_kvs, tensors, max_shard_bytes=max_shard_bytes, align=align
+    )
     n_shards = len(shards)
-    total_tensors = len(tensors)
     written_paths: list[Path] = []
-    arch_kv = [kv for kv in base_kvs if kv[0] in ("general.architecture", "general.alignment", "general.file_type")]
-
-    for sidx, stensors in enumerate(shards):
+    for sidx, (stensors, skvs) in enumerate(zip(shards, shard_kvs)):
         if n_shards == 1:
-            fname = f"{model_prefix}.gguf"
-            skvs = list(base_kvs)
+            fname = f"{prefix}.gguf"
         else:
-            fname = f"{model_prefix}-{sidx + 1:05d}-of-{n_shards:05d}.gguf"
-            skvs = list(base_kvs) if sidx == 0 else list(arch_kv)
-            skvs.extend([
-                ("split.no", GGUF_TYPE_UINT16, sidx),
-                ("split.count", GGUF_TYPE_UINT16, n_shards),
-                ("split.tensors.count", GGUF_TYPE_INT32, total_tensors),
-            ])
+            fname = f"{prefix}-{sidx + 1:05d}-of-{n_shards:05d}.gguf"
         fpath = out_root / fname
         write_gguf_shard_streaming(fpath, skvs, stensors, payload_fn, align=align)
         written_paths.append(fpath)
@@ -672,7 +826,7 @@ def read_gguf_file(path: str | Path) -> dict[str, Any]:
         for t in tensors.values():
             if t["offset"] % align != 0:
                 raise ValueError(f"Unaligned tensor {t['name']} offset={t['offset']} (align={align})")
-            if data_offset + t["offset"] + t["nbytes"] > file_size:
+            if data_offset + _align_up(t["offset"] + t["nbytes"], align) > file_size:
                 raise ValueError(f"Truncated tensor {t['name']} in {p}")
 
     return {
@@ -706,6 +860,61 @@ def _extract_tok_id(cfg: Mapping[str, Any], key: str, default: int = -1) -> int:
     return default
 
 
+def _gpt2_bytes_to_unicode() -> dict[int, str]:
+    bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
+    cs = list(bs)
+    n = 0
+    for b in range(256):
+        if b not in bs:
+            bs.append(b)
+            cs.append(256 + n)
+            n += 1
+    return {b: chr(c) for b, c in zip(bs, cs)}
+
+
+def _build_tekken_bpe_vocab_and_merges(
+    tk_vocab: Sequence[Mapping[str, Any]], n_special: int, vocab_size: int
+) -> tuple[dict[int, str], list[str]]:
+    """Convert Tekken byte vocabulary into GPT-2 byte-unicode tokens and canonical BPE merges."""
+    b2u = _gpt2_bytes_to_unicode()
+    byte_to_rank: dict[bytes, int] = {}
+    rank_items: list[tuple[int, bytes]] = []
+    for item in tk_vocab:
+        raw_b = base64.b64decode(item["token_bytes"])
+        r = int(item["rank"])
+        if 0 <= r + n_special < vocab_size:
+            rank_items.append((r, raw_b))
+            if raw_b not in byte_to_rank or r < byte_to_rank[raw_b]:
+                byte_to_rank[raw_b] = r
+    rank_items.sort(key=lambda x: x[0])
+
+    # Ensure single-byte tokens exist in rank table for merge decomposition:
+    tok_map: dict[int, str] = {}
+    merges: list[str] = []
+    for r, raw_b in rank_items:
+        tok_str = "".join(b2u[b] for b in raw_b)
+        tok_map[r + n_special] = tok_str
+        if len(raw_b) >= 2:
+            best_split: tuple[int, bytes, bytes] | None = None
+            for split_i in range(1, len(raw_b)):
+                left = raw_b[:split_i]
+                right = raw_b[split_i:]
+                rl = byte_to_rank.get(left)
+                rr = byte_to_rank.get(right)
+                if rl is not None and rr is not None and rl < r and rr < r:
+                    cand = (max(rl, rr), left, right)
+                    if best_split is None or cand[0] < best_split[0]:
+                        best_split = cand
+            if best_split is not None:
+                _, lb, rb = best_split
+                merges.append(f"{''.join(b2u[b] for b in lb)} {''.join(b2u[b] for b in rb)}")
+            else:
+                # Fallback split into single-byte prefix + remainder (keeps valid GPT-2 BPE merge pair)
+                lb, rb = raw_b[:1], raw_b[1:]
+                merges.append(f"{''.join(b2u[b] for b in lb)} {''.join(b2u[b] for b in rb)}")
+    return tok_map, merges
+
+
 def load_hf_tokenizer_kvs(
     hf_dir: str | Path,
     *,
@@ -729,32 +938,39 @@ def load_hf_tokenizer_kvs(
         n_special = int(tk_cfg.get("default_num_special_tokens", 1000))
         tokens = [f"<special_{i}>" for i in range(vocab_size)]
         token_types = [3 if i < n_special else 1 for i in range(vocab_size)]
+        special_by_str: dict[str, int] = {}
         for st in tk.get("special_tokens", []):
             rank = int(st["rank"])
+            tstr = str(st.get("token_str", f"<special_{rank}>"))
             if 0 <= rank < vocab_size:
-                tokens[rank] = str(st.get("token_str", f"<special_{rank}>"))
+                tokens[rank] = tstr
                 token_types[rank] = 3
-        for item in tk.get("vocab", []):
-            rank = int(item["rank"]) + n_special
-            if 0 <= rank < vocab_size:
-                raw_b = base64.b64decode(item["token_bytes"])
-                try:
-                    tokens[rank] = raw_b.decode("utf-8")
-                except UnicodeDecodeError:
-                    tokens[rank] = "".join(f"<0x{b:02X}>" for b in raw_b)
-                    token_types[rank] = 6
+                special_by_str.setdefault(tstr, rank)
+        tok_map, merges = _build_tekken_bpe_vocab_and_merges(tk.get("vocab", []), n_special, vocab_size)
+        for tid, tstr in tok_map.items():
+            tokens[tid] = tstr
+            token_types[tid] = 1
+
+        unk_id = _extract_tok_id(cfg, "unk_token_id", special_by_str.get("<unk>", 0))
+        bos_id = _extract_tok_id(cfg, "bos_token_id", special_by_str.get("<s>", 1))
+        eos_id = _extract_tok_id(cfg, "eos_token_id", special_by_str.get("</s>", 2))
+        pad_id = _extract_tok_id(
+            cfg, "pad_token_id", _extract_tok_id(tok_cfg, "pad_token_id", special_by_str.get("<pad>", -1))
+        )
         kvs.extend([
             ("tokenizer.ggml.model", GGUF_TYPE_STRING, "gpt2"),
             ("tokenizer.ggml.pre", GGUF_TYPE_STRING, "tekken"),
             ("tokenizer.ggml.tokens", GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, tokens)),
             ("tokenizer.ggml.token_type", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, token_types)),
-            ("tokenizer.ggml.bos_token_id", GGUF_TYPE_UINT32, 1),
-            ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, 2),
-            ("tokenizer.ggml.unknown_token_id", GGUF_TYPE_UINT32, 0),
-            ("tokenizer.ggml.padding_token_id", GGUF_TYPE_UINT32, 11),
+            ("tokenizer.ggml.merges", GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, merges)),
+            ("tokenizer.ggml.bos_token_id", GGUF_TYPE_UINT32, bos_id),
+            ("tokenizer.ggml.eos_token_id", GGUF_TYPE_UINT32, eos_id),
+            ("tokenizer.ggml.unknown_token_id", GGUF_TYPE_UINT32, unk_id),
             ("tokenizer.ggml.add_bos_token", GGUF_TYPE_BOOL, True),
             ("tokenizer.ggml.add_eos_token", GGUF_TYPE_BOOL, False),
         ])
+        if 0 <= pad_id < vocab_size:
+            kvs.append(("tokenizer.ggml.padding_token_id", GGUF_TYPE_UINT32, pad_id))
         return kvs
 
     if tok_json_p.is_file():
@@ -839,7 +1055,7 @@ class VTQEncoderBackend:
     """Encodes FP32/BF16/FP16/MXFP4 weight matrices into canonical VTQ 1.0/1.1 bytes."""
 
     def __init__(self, lib_path: str | Path | None = None, gpu_ids: Sequence[int] = (0,)) -> None:
-        self.lib_path = Path(lib_path) if lib_path else None
+        self.lib_path = Path(lib_path).resolve(strict=True) if lib_path else None
         self.gpu_ids = list(gpu_ids) if gpu_ids else [0]
         self._rr = 0
         self._lib: ctypes.CDLL | None = None
@@ -902,12 +1118,24 @@ class VTQEncoderBackend:
     def encode_vtq_mxfp4(
         self, packed_u8: np.ndarray, scales_u8: np.ndarray, vtq_type: int
     ) -> tuple[bytes, float]:
+        if vtq_type not in VTQ_TIER_IDS:
+            raise ValueError(f"Expected VTQ type in 64..69, got {vtq_type}")
+        p = np.ascontiguousarray(
+            packed_u8.view(np.uint8) if packed_u8.dtype == np.int8 else packed_u8,
+            dtype=np.uint8,
+        )
+        s = np.ascontiguousarray(scales_u8, dtype=np.uint8)
+        if p.ndim < 2:
+            raise ValueError(f"MXFP4 packed tensor must have ndim>=2, got shape {p.shape}")
+        k_cols = p.shape[-1] * 2
+        if k_cols % 128 != 0:
+            raise ValueError(f"MXFP4->VTQ requires K%128==0, got K={k_cols}")
+        expected_sc_shape = p.shape[:-1] + (p.shape[-1] // 16,)
+        if s.shape != expected_sc_shape:
+            raise ValueError(
+                f"MXFP4 scales shape {s.shape} != expected {expected_sc_shape} for packed shape {p.shape}"
+            )
         if self._lib is not None and hasattr(self._lib, "vtq128_encode_mxfp4"):
-            p = np.ascontiguousarray(packed_u8, dtype=np.uint8)
-            s = np.ascontiguousarray(scales_u8, dtype=np.uint8)
-            k_cols = p.shape[-1] * 2
-            if k_cols % 128 != 0:
-                raise ValueError(f"MXFP4->VTQ requires K%128==0, got K={k_cols}")
             n_blocks = int(math.prod(p.shape[:-1])) * (k_cols // 128)
             bb = TIER_META[vtq_type][2]
             out = np.empty(n_blocks * bb, dtype=np.uint8)
@@ -919,7 +1147,7 @@ class VTQEncoderBackend:
             if rc != 0:
                 raise RuntimeError(f"vtq128_encode_mxfp4 failed with rc={rc}")
             return out.tobytes(), float(sqnr.value)
-        return self.encode_vtq_f32(dequant_mxfp4_to_f32(packed_u8, scales_u8), vtq_type)
+        return self.encode_vtq_f32(dequant_mxfp4_to_f32(p, s), vtq_type)
 
     def encode_tensor(self, arr: np.ndarray, ggml_type: int) -> tuple[bytes, float]:
         """Encode array into target GGUF dtype (`F32`, `F16`, `BF16`, `I32`, `Q8_0`, `VTQ_T2..T5`)."""

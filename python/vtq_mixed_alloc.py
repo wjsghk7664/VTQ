@@ -396,6 +396,64 @@ def load_sensitivity_json(path: str | Path) -> dict[str, Any]:
     return raw
 
 
+def aggregate_expert_sensitivity(
+    tensor_name: str,
+    layer: int,
+    prof: Mapping[str, Any] | None,
+) -> tuple[float | None, float | None]:
+    """Aggregate optional per-expert `expert_scores` / `expert_popularity` onto a 3D MoE tensor.
+
+    Because GGUF stores a 3D MoE tensor `[K, N, E]` under a single GGML type, per-expert
+    sensitivity vectors are reduced into a single popularity-weighted scalar multiplier
+    (mean score and mean popularity) for tensor-level mixed allocation.
+    """
+    if not prof:
+        return None, None
+    exp_scores_map = prof.get("expert_scores") or {}
+    exp_pop_map = prof.get("expert_popularity") or {}
+
+    raw_scores = exp_scores_map.get(tensor_name)
+    if raw_scores is None and layer >= 0:
+        raw_scores = exp_scores_map.get(str(layer))
+    raw_pop = exp_pop_map.get(tensor_name)
+    if raw_pop is None and layer >= 0:
+        raw_pop = exp_pop_map.get(str(layer))
+
+    scores_f: list[float] | None = None
+    if raw_scores is not None:
+        if not isinstance(raw_scores, (list, tuple)) or not raw_scores:
+            raise ValueError(f"expert_scores[{tensor_name!r}] must be a non-empty list of floats")
+        scores_f = [float(x) for x in raw_scores]
+        if any(not math.isfinite(x) or x <= 0.0 for x in scores_f):
+            raise ValueError(f"expert_scores[{tensor_name!r}] must contain finite values > 0")
+
+    pop_f: list[float] | None = None
+    if raw_pop is not None:
+        if not isinstance(raw_pop, (list, tuple)) or not raw_pop:
+            raise ValueError(f"expert_popularity[{tensor_name!r}] must be a non-empty list of floats")
+        pop_f = [float(x) for x in raw_pop]
+        if any(not math.isfinite(x) or x < 0.0 for x in pop_f):
+            raise ValueError(f"expert_popularity[{tensor_name!r}] must contain finite values >= 0")
+
+    if scores_f is not None and pop_f is not None:
+        if len(scores_f) != len(pop_f):
+            raise ValueError(
+                f"Length mismatch between expert_scores ({len(scores_f)}) and expert_popularity ({len(pop_f)}) for {tensor_name!r}"
+            )
+        wsum = sum(pop_f)
+        if wsum > 0.0:
+            agg_score = sum(s * p for s, p in zip(scores_f, pop_f)) / wsum
+        else:
+            agg_score = sum(scores_f) / len(scores_f)
+        agg_pop = sum(pop_f) / len(pop_f)
+        return agg_score, agg_pop
+    if scores_f is not None:
+        return sum(scores_f) / len(scores_f), None
+    if pop_f is not None:
+        return None, sum(pop_f) / len(pop_f)
+    return None, None
+
+
 @dataclasses.dataclass(frozen=True)
 class AllocUnit:
     """Single allocation unit (a full tensor or a single MoE expert slice)."""
@@ -411,6 +469,8 @@ class AllocUnit:
     # Optional metadata for per-expert grouping:
     parent_tensor: str = ""
     expert_id: int = -1
+    # Optional exact byte count for protected tensors whose native GGML dtype is not in TIER_META (e.g. Q4_K):
+    fixed_nbytes: int | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -427,6 +487,7 @@ class AllocDecision:
     bpw: float
     parent_tensor: str = ""
     expert_id: int = -1
+    pinned: bool = False
 
 
 @dataclasses.dataclass
@@ -591,20 +652,28 @@ def allocate_mixed_vtq_plan(
 
     total_params = sum(u.n_params for u in units)
     protected_units: list[AllocUnit] = []
+    pinned_units: list[AllocUnit] = []
     quant_units: list[AllocUnit] = []
     protected_bytes = 0
     protected_params = 0
+    pinned_bytes = 0
+    pinned_params = 0
 
     for u in units:
-        if u.protected or u.n_params == 0 or u.name in pins:
+        if u.protected or u.n_params == 0:
             protected_units.append(u)
-            dt = pins[u.name] if (u.name in pins and not u.protected) else u.protected_dtype
-            protected_bytes += calc_tensor_nbytes(u.n_params, dt)
+            nb = int(u.fixed_nbytes) if u.fixed_nbytes is not None else calc_tensor_nbytes(u.n_params, u.protected_dtype)
+            protected_bytes += nb
             protected_params += u.n_params
+        elif u.name in pins:
+            pinned_units.append(u)
+            dt = pins[u.name]
+            pinned_bytes += calc_tensor_nbytes(u.n_params, dt)
+            pinned_params += u.n_params
         else:
             quant_units.append(u)
 
-    quant_params = sum(u.n_params for u in quant_units)
+    quant_params = sum(u.n_params for u in quant_units) + pinned_params
 
     if target_gb is not None:
         target_bytes = int(math.floor(target_gb * 1e9))
@@ -642,7 +711,7 @@ def allocate_mixed_vtq_plan(
         min_quant_bytes += pts[0][0]
         max_quant_bytes += pts[-1][0]
 
-    fixed_bytes = int(header_overhead_bytes) + protected_bytes
+    fixed_bytes = int(header_overhead_bytes) + protected_bytes + pinned_bytes
     min_total_bytes = fixed_bytes + min_quant_bytes
     max_total_bytes = fixed_bytes + max_quant_bytes
     avail_bytes = target_bytes - fixed_bytes
@@ -741,8 +810,9 @@ def allocate_mixed_vtq_plan(
         ent["bytes"] += dec.nbytes
 
     for u in protected_units:
-        dt = pins[u.name] if (u.name in pins and not u.protected) else u.protected_dtype
-        nb = calc_tensor_nbytes(u.n_params, dt)
+        dt = u.protected_dtype
+        nb = int(u.fixed_nbytes) if u.fixed_nbytes is not None else calc_tensor_nbytes(u.n_params, dt)
+        bpw_val = (nb * 8.0 / u.n_params) if (u.fixed_nbytes is not None and u.n_params > 0) else ggml_type_bpw(dt)
         _record(
             AllocDecision(
                 name=u.name,
@@ -754,15 +824,40 @@ def allocate_mixed_vtq_plan(
                 assigned_dtype=dt,
                 assigned_name=ggml_type_name(dt),
                 nbytes=nb,
-                bpw=ggml_type_bpw(dt),
+                bpw=bpw_val,
                 parent_tensor=u.parent_tensor,
                 expert_id=u.expert_id,
+                pinned=False,
             )
         )
 
     quant_bytes = 0
     total_weighted_signal = 0.0
     total_weighted_err = 0.0
+    for u in pinned_units:
+        dt = pins[u.name]
+        nb = calc_tensor_nbytes(u.n_params, dt)
+        quant_bytes += nb
+        total_weighted_signal += u.sensitivity * float(u.n_params)
+        total_weighted_err += u.sensitivity * float(u.n_params) * ggml_type_distortion(dt)
+        _record(
+            AllocDecision(
+                name=u.name,
+                role=u.role,
+                layer=u.layer,
+                n_params=u.n_params,
+                protected=False,
+                sensitivity=u.sensitivity,
+                assigned_dtype=dt,
+                assigned_name=ggml_type_name(dt),
+                nbytes=nb,
+                bpw=ggml_type_bpw(dt),
+                parent_tensor=u.parent_tensor,
+                expert_id=u.expert_id,
+                pinned=True,
+            )
+        )
+
     for idx, u in enumerate(quant_units):
         ci = chosen_idx[idx]
         dt = unit_tiers[idx][ci]
@@ -784,10 +879,11 @@ def allocate_mixed_vtq_plan(
                 bpw=ggml_type_bpw(dt),
                 parent_tensor=u.parent_tensor,
                 expert_id=u.expert_id,
+                pinned=False,
             )
         )
 
-    total_bytes = fixed_bytes + quant_bytes
+    total_bytes = int(header_overhead_bytes) + protected_bytes + quant_bytes
     effective_bpw = (total_bytes * 8.0 / total_params) if total_params > 0 else 0.0
     quantizable_bpw = (quant_bytes * 8.0 / quant_params) if quant_params > 0 else 0.0
     if total_weighted_signal > 0.0 and total_weighted_err > 1e-30:

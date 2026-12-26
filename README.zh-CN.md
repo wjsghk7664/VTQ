@@ -79,7 +79,7 @@ python3 tools/convert_hf_to_vtq.py \
 
 ### 4. 敏感度感知混合精度自动分配器（`--auto-mixed-bpw`）
 
-根据 `--target-bpw` 或 `--target-gb` 预算自动合成逐层/逐专家混合 VTQ 配方（`VTQ_T2..VTQ_T5`，例如 `422B VTQ-mixed-160g`），同时严格保护归一化层、偏置、路由器、词嵌入、`lm_head`、超连接/宽残差控制权重以及非 128 对齐张量，并保证同层配对的 `ffn_gate_exps`/`ffn_up_exps` 档位一致：
+根据 `--target-bpw` 或 `--target-gb` 预算自动合成逐层/逐张量混合 VTQ 配方（`VTQ_T2..VTQ_T5`，例如 `422B VTQ-mixed-160g`；可选的逐专家 `expert_scores`/`expert_popularity` 配置会聚合映射到对应 3D MoE 张量），同时严格保护归一化层、偏置、路由器、词嵌入、`lm_head`、超连接/宽残差控制权重以及非 128 对齐张量，并保证同层配对的 `ffn_gate_exps`/`ffn_up_exps` 档位一致：
 
 ```bash
 # 直接从 HF safetensors 自动合成 160 GB 混合精度 VTQ 检查点

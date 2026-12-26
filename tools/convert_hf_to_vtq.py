@@ -29,6 +29,9 @@ import argparse
 import dataclasses
 import json
 import math
+import os
+import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -53,6 +56,8 @@ from vtq_hf_common import (  # noqa: E402
     SafetensorsIndex,
     VTQEncoderBackend,
     load_hf_tokenizer_kvs,
+    plan_sharded_gguf_layout,
+    validate_model_prefix,
     write_sharded_gguf,
 )
 from vtq_mixed_alloc import (  # noqa: E402
@@ -66,11 +71,13 @@ from vtq_mixed_alloc import (  # noqa: E402
     VTQ_TIER_IDS,
     AllocUnit,
     MixedAllocationPlan,
+    aggregate_expert_sensitivity,
     allocate_mixed_vtq_plan,
     calc_tensor_nbytes,
     classify_tensor_role,
     compute_weight_sensitivity,
     default_allowed_tiers_for_role,
+    ggml_type_bpw,
     ggml_type_name,
     load_sensitivity_json,
     parse_layer_index,
@@ -108,6 +115,109 @@ def _first_present(st: SafetensorsIndex, candidates: Sequence[str]) -> str | Non
         if c in st:
             return c
     return None
+
+
+def _resolve_text_config(cfg: Mapping[str, Any]) -> dict[str, Any]:
+    """Flatten nested ``text_config`` on top of root ``cfg`` while preserving root fallbacks."""
+    tc = cfg.get("text_config")
+    if isinstance(tc, Mapping):
+        merged = dict(cfg)
+        merged.update(tc)
+        return merged
+    return dict(cfg)
+
+
+def _opt_int(d: Mapping[str, Any], *keys: str, default: int = 0) -> int:
+    for k in keys:
+        val = d.get(k)
+        if val is not None:
+            return int(val)
+    return int(default)
+
+
+def _opt_float(d: Mapping[str, Any], *keys: str, default: float = 0.0) -> float:
+    for k in keys:
+        val = d.get(k)
+        if val is not None:
+            return float(val)
+    return float(default)
+
+
+def _extract_fp8_block_size(cfg: Mapping[str, Any], arch: str) -> tuple[int, ...] | None:
+    for container in (cfg.get("text_config"), cfg):
+        if not isinstance(container, Mapping):
+            continue
+        qcfg = container.get("quantization_config")
+        if isinstance(qcfg, Mapping):
+            wbs = qcfg.get("weight_block_size")
+            if isinstance(wbs, (list, tuple)) and wbs and all(x is not None for x in wbs):
+                return tuple(int(x) for x in wbs)
+    if arch == "deepseek_v41":
+        return (32, 32)
+    return None
+
+
+def _make_direct_adder(st: SafetensorsIndex, plans: list[PlannedTensor]) -> Callable[..., bool]:
+    def add_direct(
+        gguf_name: str,
+        hf_candidates: Sequence[str],
+        *,
+        required: bool = False,
+        force_prot: bool = False,
+        prot_dt: int | None = None,
+        squeeze_mid1: bool = False,
+        neg_exp: bool = False,
+    ) -> bool:
+        hk = _first_present(st, hf_candidates)
+        if hk is None:
+            if required:
+                raise ValueError(
+                    f"Missing required weight tensor for {gguf_name!r}: tried {list(hf_candidates)}"
+                )
+            return False
+        eff_shape = st.logical_shape(hk)
+        if squeeze_mid1 and len(eff_shape) == 3 and eff_shape[1] == 1:
+            eff_shape = (eff_shape[0], eff_shape[2])
+
+        def _load(k: str = hk, sq: bool = squeeze_mid1, ne: bool = neg_exp) -> np.ndarray:
+            arr = st.read_f32(k)
+            if sq and arr.ndim == 3 and arr.shape[1] == 1:
+                arr = arr[:, 0, :]
+            if ne:
+                arr = -np.exp(arr.astype(np.float32))
+            return arr
+
+        plans.append(PlannedTensor(
+            name=gguf_name,
+            dims_gguf=_pt_shape_to_gguf(eff_shape),
+            loader=_load,
+            force_protected=force_prot,
+            protected_dtype=prot_dt,
+        ))
+        return True
+
+    return add_direct
+
+
+def _gate_to_up_name(name: str) -> str | None:
+    if name.endswith(".ffn_gate_exps.weight"):
+        return name[: -len(".ffn_gate_exps.weight")] + ".ffn_up_exps.weight"
+    if name.endswith(".ffn_gate_exps"):
+        return name[: -len(".ffn_gate_exps")] + ".ffn_up_exps"
+    return None
+
+
+def _parse_indexer_type(val: Any) -> int:
+    if isinstance(val, bool):
+        return 1 if val else 0
+    if isinstance(val, int):
+        return int(val)
+    s = str(val).strip().lower()
+    if s in ("0", "none", "off", "swa", "sliding", "sliding_attention"):
+        return 0
+    if s in ("1", "full", "dsa", "full_attention", "global", "sparse"):
+        return 1
+    return int(s)
 
 
 def _load_model_config(hf_dir: Path) -> tuple[dict[str, Any], str]:
@@ -164,50 +274,55 @@ def detect_architecture(cfg: Mapping[str, Any], cfg_kind: str, st: SafetensorsIn
 def _plan_qwen4exp(
     hf_dir: Path, cfg: Mapping[str, Any], st: SafetensorsIndex
 ) -> tuple[str, list[tuple[str, int, Any]], list[PlannedTensor], int]:
-    tc = cfg.get("text_config", cfg) if isinstance(cfg.get("text_config"), dict) else cfg
+    tc = _resolve_text_config(cfg)
     arch = "qwen4exp"
 
     n_layers = int(tc["num_hidden_layers"])
     d_model = int(tc["hidden_size"])
     vocab_size = int(tc["vocab_size"])
-    ctx_len = int(tc.get("max_position_embeddings", 262144))
+    ctx_len = _opt_int(tc, "max_position_embeddings", default=262144)
     n_heads = int(tc["num_attention_heads"])
     n_kv = int(tc["num_key_value_heads"])
-    head_dim = int(tc.get("head_dim", d_model // n_heads))
-    v_dim = int(tc.get("value_head_dim", head_dim))
-    rope_dim = int(tc.get("rope_dimension_count", int(round(head_dim * float(tc.get("partial_rotary_factor", 0.5))))))
-    rope_theta = float(tc.get("rope_theta", 10_000_000.0))
-    rms_eps = float(tc.get("rms_norm_eps", 1e-6))
+    head_dim = _opt_int(tc, "head_dim", default=d_model // n_heads)
+    v_dim = _opt_int(tc, "value_head_dim", default=head_dim)
+    rope_dim = _opt_int(
+        tc,
+        "rope_dimension_count",
+        default=int(round(head_dim * _opt_float(tc, "partial_rotary_factor", default=0.5))),
+    )
+    rope_theta = _opt_float(tc, "rope_theta", default=10_000_000.0)
+    rms_eps = _opt_float(tc, "rms_norm_eps", default=1e-6)
 
-    n_experts = int(tc.get("num_experts", 256))
-    n_used = int(tc.get("num_experts_per_tok", 8))
-    exp_ff = int(tc.get("moe_intermediate_size", 512))
-    shexp_ff = int(tc.get("shared_expert_intermediate_size", exp_ff))
+    n_experts = _opt_int(tc, "num_experts", default=256)
+    n_used = _opt_int(tc, "num_experts_per_tok", default=8)
+    exp_ff = _opt_int(tc, "moe_intermediate_size", default=512)
+    shexp_ff = _opt_int(tc, "shared_expert_intermediate_size", default=exp_ff)
 
-    ssm_conv_k = int(tc.get("linear_conv_kernel_dim", tc.get("ssm_conv_kernel", 4)))
-    ssm_state = int(tc.get("linear_key_head_dim", tc.get("ssm_state_size", 128)))
-    ssm_groups = int(tc.get("linear_num_key_heads", tc.get("ssm_group_count", 16)))
-    ssm_dt_rank = int(tc.get("linear_num_value_heads", tc.get("ssm_time_step_rank", 32)))
-    ssm_v_head = int(tc.get("linear_value_head_dim", 128))
-    ssm_inner = int(tc.get("ssm_inner_size", ssm_dt_rank * ssm_v_head))
+    ssm_conv_k = _opt_int(tc, "linear_conv_kernel_dim", "ssm_conv_kernel", default=4)
+    ssm_state = _opt_int(tc, "linear_key_head_dim", "ssm_state_size", default=128)
+    ssm_groups = _opt_int(tc, "linear_num_key_heads", "ssm_group_count", default=16)
+    ssm_dt_rank = _opt_int(tc, "linear_num_value_heads", "ssm_time_step_rank", default=32)
+    ssm_v_head = _opt_int(tc, "linear_value_head_dim", default=128)
+    ssm_inner = _opt_int(tc, "ssm_inner_size", default=ssm_dt_rank * ssm_v_head)
 
-    full_attn_interval = int(tc.get("full_attention_interval", 4))
-    hc_count = int(tc.get("hyper_connection_count", tc.get("hc_count", 4)))
-    hc_low_rank = int(tc.get("hyper_connection_low_rank", tc.get("hc_low_rank", 256)))
+    full_attn_interval = _opt_int(tc, "full_attention_interval", default=4)
+    hc_count = _opt_int(tc, "hyper_connection_count", "hc_count", default=4)
+    hc_low_rank = _opt_int(tc, "hyper_connection_low_rank", "hc_low_rank", default=256)
 
-    idx_heads = int(tc.get("indexer_num_heads", tc.get("index_n_heads", 32)))
-    idx_dim = int(tc.get("indexer_head_dim", tc.get("index_head_dim", 64)))
-    idx_topk = int(tc.get("indexer_top_k", tc.get("index_topk", 2048)))
-    qsa_compress = int(tc.get("qsa_compress_ratio", tc.get("compress_ratio", 4)))
+    idx_heads = _opt_int(tc, "indexer_n_heads", "indexer_num_heads", "index_n_heads", default=32)
+    idx_dim = _opt_int(tc, "indexer_head_dim", "index_head_dim", default=64)
+    idx_topk = _opt_int(tc, "indexer_top_k", "index_topk", default=2048)
+    qsa_compress = _opt_int(tc, "qsa_compress_ratio", "compress_ratio", default=4)
 
-    if "compress_ratios" in tc:
+    if tc.get("compress_ratios") is not None:
         compress_ratios = [int(x) for x in tc["compress_ratios"]]
-    elif "layer_types" in tc:
+    elif tc.get("layer_types") is not None:
         compress_ratios = [0 if ("linear" in str(lt).lower() or "gdn" in str(lt).lower()) else qsa_compress for lt in tc["layer_types"]]
     else:
         compress_ratios = [qsa_compress if ((l + 1) % full_attn_interval == 0) else 0 for l in range(n_layers)]
 
-    ple_layers = [int(x) for x in tc.get("ple_layers", [])]
+    raw_ple = tc.get("ple_layer_ids") if tc.get("ple_layer_ids") is not None else tc.get("ple_layers", [])
+    ple_layers = [int(x) for x in (raw_ple or [])]
 
     # Detect HF key prefix (`model.language_model.` vs `model.`):
     pref = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
@@ -259,41 +374,36 @@ def _plan_qwen4exp(
     kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="qwen2"))
 
     plans: list[PlannedTensor] = []
-
-    def add_direct(gguf_name: str, hf_candidates: Sequence[str], *, force_prot: bool = False, prot_dt: int | None = None, squeeze_mid1: bool = False, neg_exp: bool = False) -> bool:
-        hk = _first_present(st, hf_candidates)
-        if hk is None:
-            return False
-        _, shape = st.info(hk)
-        eff_shape = shape
-        if squeeze_mid1 and len(shape) == 3 and shape[1] == 1:
-            eff_shape = (shape[0], shape[2])
-
-        def _load(k: str = hk, sq: bool = squeeze_mid1, ne: bool = neg_exp) -> np.ndarray:
-            arr = st.read_f32(k)
-            if sq and arr.ndim == 3 and arr.shape[1] == 1:
-                arr = arr[:, 0, :]
-            if ne:
-                arr = -np.exp(arr.astype(np.float32))
-            return arr
-
-        plans.append(PlannedTensor(
-            name=gguf_name,
-            dims_gguf=_pt_shape_to_gguf(eff_shape),
-            loader=_load,
-            force_protected=force_prot,
-            protected_dtype=prot_dt,
-        ))
-        return True
+    add_direct = _make_direct_adder(st, plans)
 
     # Global tensors:
-    add_direct("token_embd.weight", [f"{pref}embed_tokens.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16)
+    add_direct("token_embd.weight", [f"{pref}embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
     if not add_direct("output.weight", ["lm_head.weight", f"{pref}lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0):
-        add_direct("output.weight", [f"{pref}embed_tokens.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
-    add_direct("output_hc_norm.weight", [f"{pref}hyper_connection_mixer.hc_norm.weight", f"{pref}norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct("output.weight", [f"{pref}embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_Q8_0)
+    add_direct("output_hc_norm.weight", [f"{pref}hyper_connection_mixer.hc_norm.weight", f"{pref}norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
     add_direct("output_hc_down.weight", [f"{pref}hyper_connection_mixer.input_mix_weight_down", f"{pref}hyper_connection_mixer.input_mix_weight_down.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
     add_direct("output_hc_up.weight", [f"{pref}hyper_connection_mixer.input_mix_weight_up", f"{pref}hyper_connection_mixer.input_mix_weight_up.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-    add_direct("per_layer_token_embd.weight", [f"{pref}embed_tokens_per_layer.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16)
+    if not add_direct("per_layer_token_embd.weight", [f"{pref}embed_tokens_per_layer.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16):
+        # Support official Qwen4 sharded PLE embeddings (`ngram_embedding.shard_0`, `shard_1`, ...)
+        ple_shard_re = re.compile(r"(?:^|\.)ngram_embedding\.shard_(\d+)(?:\.weight)?$")
+        shard_matches: list[tuple[int, str]] = []
+        for k in st.keys():
+            m = ple_shard_re.search(k)
+            if m and (k.startswith(pref) or k.startswith("ngram_embedding.")):
+                shard_matches.append((int(m.group(1)), k))
+        if shard_matches:
+            shard_matches.sort(key=lambda x: x[0])
+            ple_keys = [k for _, k in shard_matches]
+            first_sh = st.logical_shape(ple_keys[0])
+            total_rows = sum(st.logical_shape(k)[0] for k in ple_keys)
+            comb_sh = (total_rows,) + first_sh[1:]
+            plans.append(PlannedTensor(
+                name="per_layer_token_embd.weight",
+                dims_gguf=_pt_shape_to_gguf(comb_sh),
+                loader=lambda ks=ple_keys: np.ascontiguousarray(np.concatenate([st.read_f32(k) for k in ks], axis=0)),
+                force_protected=True,
+                protected_dtype=GGML_TYPE_BF16,
+            ))
 
     for l in range(n_layers):
         lp = f"{pref}layers.{l}"
@@ -308,7 +418,7 @@ def _plan_qwen4exp(
         if compress_ratios[l] == 0:
             # GDN linear attention layer:
             if not add_direct(f"{gp}.attn_qkv_gate.weight", [f"{lp}.linear_attn.in_proj_qkvz.weight"]):
-                add_direct(f"{gp}.attn_qkv.weight", [f"{lp}.linear_attn.in_proj_qkv.weight"])
+                add_direct(f"{gp}.attn_qkv.weight", [f"{lp}.linear_attn.in_proj_qkv.weight"], required=True)
                 add_direct(f"{gp}.attn_gate.weight", [f"{lp}.linear_attn.in_proj_z.weight"])
             if not add_direct(f"{gp}.ssm_beta_alpha.weight", [f"{lp}.linear_attn.in_proj_ba.weight"]):
                 add_direct(f"{gp}.ssm_beta.weight", [f"{lp}.linear_attn.in_proj_b.weight"])
@@ -317,15 +427,15 @@ def _plan_qwen4exp(
             add_direct(f"{gp}.ssm_conv1d.weight", [f"{lp}.linear_attn.conv1d.weight"], force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True)
             add_direct(f"{gp}.ssm_dt.bias", [f"{lp}.linear_attn.dt_bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ssm_norm.weight", [f"{lp}.linear_attn.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ssm_out.weight", [f"{lp}.linear_attn.out_proj.weight"])
+            add_direct(f"{gp}.ssm_out.weight", [f"{lp}.linear_attn.out_proj.weight"], required=True)
         else:
             # QSA full/compressed sparse attention layer:
-            add_direct(f"{gp}.attn_q.weight", [f"{lp}.self_attn.q_proj.weight"])
-            add_direct(f"{gp}.attn_k.weight", [f"{lp}.self_attn.k_proj.weight"])
-            add_direct(f"{gp}.attn_v.weight", [f"{lp}.self_attn.v_proj.weight"])
+            add_direct(f"{gp}.attn_q.weight", [f"{lp}.self_attn.q_proj.weight"], required=True)
+            add_direct(f"{gp}.attn_k.weight", [f"{lp}.self_attn.k_proj.weight"], required=True)
+            add_direct(f"{gp}.attn_v.weight", [f"{lp}.self_attn.v_proj.weight"], required=True)
             add_direct(f"{gp}.attn_q_norm.weight", [f"{lp}.self_attn.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.attn_k_norm.weight", [f"{lp}.self_attn.k_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.attn_output.weight", [f"{lp}.self_attn.o_proj.weight"])
+            add_direct(f"{gp}.attn_output.weight", [f"{lp}.self_attn.o_proj.weight"], required=True)
             add_direct(f"{gp}.indexer.q_proj.weight", [f"{lp}.self_attn.indexer.q_proj.weight"])
             add_direct(f"{gp}.indexer.k_proj.weight", [f"{lp}.self_attn.indexer.k_proj.weight"])
             add_direct(f"{gp}.indexer.q_norm.weight", [f"{lp}.self_attn.indexer.q_layernorm.weight", f"{lp}.self_attn.indexer.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
@@ -373,12 +483,12 @@ def _plan_qwen4exp(
 
         # Optional PLE per-layer weights:
         if l in ple_layers:
-            add_direct(f"{gp}.ple_conv1d.weight", [f"{lp}.ple.conv1d.weight"], force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True)
-            add_direct(f"{gp}.ple_key.weight", [f"{lp}.ple.key_proj.weight"])
-            add_direct(f"{gp}.ple_value.weight", [f"{lp}.ple.value_proj.weight"])
-            add_direct(f"{gp}.ple_norm_conv.weight", [f"{lp}.ple.norm_conv.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ple_norm_key.weight", [f"{lp}.ple.norm_key.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ple_norm_query.weight", [f"{lp}.ple.norm_query.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple_conv1d.weight", [f"{lp}.ple.conv1d.weight", f"{lp}.per_layer_embedding.conv1d.weight"], force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True)
+            add_direct(f"{gp}.ple_key.weight", [f"{lp}.ple.key_proj.weight", f"{lp}.per_layer_embedding.key_proj.weight"])
+            add_direct(f"{gp}.ple_value.weight", [f"{lp}.ple.value_proj.weight", f"{lp}.per_layer_embedding.value_proj.weight"])
+            add_direct(f"{gp}.ple_norm_conv.weight", [f"{lp}.ple.norm_conv.weight", f"{lp}.per_layer_embedding.norm_conv.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple_norm_key.weight", [f"{lp}.ple.norm_key.weight", f"{lp}.per_layer_embedding.norm_key.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple_norm_query.weight", [f"{lp}.ple.norm_query.weight", f"{lp}.per_layer_embedding.norm_query.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
     return arch, kvs, plans, n_layers
 
@@ -391,53 +501,65 @@ def _plan_hy_v4_flash(
     hf_dir: Path, cfg: Mapping[str, Any], st: SafetensorsIndex
 ) -> tuple[str, list[tuple[str, int, Any]], list[PlannedTensor], int]:
     arch = "hy_v4_flash"
-    n_layers = int(cfg["num_hidden_layers"])
-    d_model = int(cfg["hidden_size"])
-    vocab_size = int(cfg["vocab_size"])
-    ctx_len = int(cfg.get("max_position_embeddings", 262144))
-    ffn_dense = int(cfg.get("intermediate_size", 13824))
-    leading_dense = int(cfg.get("first_k_dense_replace", cfg.get("leading_dense_block_count", 1)))
+    tc = _resolve_text_config(cfg)
+    n_layers = int(tc["num_hidden_layers"])
+    d_model = int(tc["hidden_size"])
+    vocab_size = int(tc["vocab_size"])
+    ctx_len = _opt_int(tc, "max_position_embeddings", default=262144)
+    ffn_dense = _opt_int(tc, "intermediate_size", default=13824)
+    leading_dense = _opt_int(tc, "first_k_dense_replace", "leading_dense_block_count", default=1)
 
-    q_lora = int(cfg.get("q_lora_rank", 1024))
-    kv_lora = int(cfg.get("kv_lora_rank", 512))
-    qk_nope = int(cfg.get("qk_nope_head_dim", 192))
-    qk_rope = int(cfg.get("qk_rope_head_dim", 64))
-    v_head_dim = int(cfg.get("v_head_dim", 256))
+    q_lora = _opt_int(tc, "q_lora_rank", default=1024)
+    kv_lora = _opt_int(tc, "kv_lora_rank", default=512)
+    qk_nope = _opt_int(tc, "qk_nope_head_dim", default=192)
+    qk_rope = _opt_int(tc, "qk_rope_head_dim", default=64)
+    v_head_dim = _opt_int(tc, "v_head_dim", default=256)
     qk_head_dim = qk_nope + qk_rope
-    rms_eps = float(cfg.get("rms_norm_eps", 1e-5))
-    swa_window = int(cfg.get("sliding_window", 512))
-    rope_theta = float(cfg.get("rope_theta", 10_000.0))
-    rope_theta_swa = float(cfg.get("rope_theta_swa", rope_theta))
+    rms_eps = _opt_float(tc, "rms_norm_eps", default=1e-5)
+    swa_window = _opt_int(tc, "sliding_window", default=512)
+    rope_theta = _opt_float(tc, "rope_theta", default=10_000.0)
+    rope_theta_swa = _opt_float(tc, "rope_theta_swa", default=rope_theta)
 
-    if "sliding_window_pattern" in cfg:
-        swa_pat = [bool(x) for x in cfg["sliding_window_pattern"]]
-    elif "layer_types" in cfg:
-        swa_pat = ["sliding" in str(lt).lower() or "swa" in str(lt).lower() for lt in cfg["layer_types"]]
+    if tc.get("sliding_window_pattern") is not None:
+        swa_pat = [bool(x) for x in tc["sliding_window_pattern"]]
+    elif tc.get("layer_types") is not None:
+        swa_pat = ["sliding" in str(lt).lower() or "swa" in str(lt).lower() for lt in tc["layer_types"]]
     else:
         swa_pat = [(l % 2 == 1) for l in range(n_layers)]
 
-    if isinstance(cfg.get("num_attention_heads"), list):
-        head_counts = [int(x) for x in cfg["num_attention_heads"]]
+    if isinstance(tc.get("num_attention_heads"), list):
+        head_counts = [int(x) for x in tc["num_attention_heads"]]
     else:
-        h_dsa = int(cfg.get("num_attention_heads", 32))
-        h_swa = int(cfg.get("num_swa_attention_heads", h_dsa))
+        h_dsa = _opt_int(tc, "num_attention_heads", default=32)
+        h_swa = _opt_int(tc, "num_swa_attention_heads", default=h_dsa)
         head_counts = [h_swa if swa_pat[l] else h_dsa for l in range(n_layers)]
 
-    n_experts = int(cfg.get("n_routed_experts", cfg.get("num_experts", 512)))
-    n_used = int(cfg.get("num_experts_per_tok", 16))
-    exp_ff = int(cfg.get("moe_intermediate_size", 1536))
-    exp_lat = int(cfg.get("moe_latent_size", cfg.get("expert_latent_length", exp_ff)))
-    n_shared = int(cfg.get("n_shared_experts", 1))
-    route_scale = float(cfg.get("routed_scaling_factor", 1.0))
-    norm_topk = bool(cfg.get("norm_topk_prob", True))
-    hc_count = int(cfg.get("hyper_connection_count", cfg.get("hc_count", 4)))
-    idx_heads = int(cfg.get("index_n_heads", 32))
-    idx_dim = int(cfg.get("index_head_dim", 128))
-    idx_topk = int(cfg.get("index_topk", 2048))
-    idx_types = [int(x) for x in cfg.get("indexer_types", [0 if s else 1 for s in swa_pat])]
-    idx_kpool = int(cfg.get("indexer_kpool", 1))
-    clamp_exp = [float(x) for x in cfg.get("swiglu_clamp_exp", [0.0] * n_layers)]
-    ple_layers = [int(x) for x in cfg.get("engram_layers", cfg.get("ple_layers", []))]
+    n_experts = _opt_int(tc, "n_routed_experts", "num_experts", default=512)
+    n_used = _opt_int(tc, "num_experts_per_tok", default=16)
+    exp_ff = _opt_int(tc, "moe_intermediate_size", default=1536)
+    exp_lat = _opt_int(tc, "moe_latent_size", "expert_latent_length", default=exp_ff)
+    n_shared = _opt_int(tc, "n_shared_experts", default=1)
+    route_scale = _opt_float(tc, "routed_scaling_factor", default=1.0)
+    norm_topk = bool(tc.get("norm_topk_prob", True))
+    hc_count = _opt_int(tc, "hyper_connection_count", "hc_count", default=4)
+    idx_heads = _opt_int(tc, "index_n_heads", "indexer_n_heads", "indexer_num_heads", default=32)
+    idx_dim = _opt_int(tc, "index_head_dim", "indexer_head_dim", default=128)
+    idx_topk = _opt_int(tc, "index_topk", "indexer_top_k", default=2048)
+    raw_idx_types = tc.get("indexer_types")
+    if raw_idx_types is not None:
+        idx_types = [_parse_indexer_type(x) for x in raw_idx_types]
+    else:
+        idx_types = [0 if s else 1 for s in swa_pat]
+    idx_kpool = _opt_int(tc, "indexer_kpool", default=1)
+    raw_clamp = tc.get("swiglu_clamp_exp")
+    if isinstance(raw_clamp, list):
+        clamp_exp = [float(x) for x in raw_clamp]
+    elif raw_clamp is not None:
+        clamp_exp = [float(raw_clamp)] * n_layers
+    else:
+        clamp_exp = [0.0] * n_layers
+    raw_ple = tc.get("engram_layers") if tc.get("engram_layers") is not None else tc.get("ple_layers", [])
+    ple_layers = [int(x) for x in (raw_ple or [])]
 
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, arch),
@@ -482,40 +604,28 @@ def _plan_hy_v4_flash(
     if ple_layers:
         kvs.extend([
             (f"{arch}.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ple_layers)),
-            (f"{arch}.ple.ngram_size", GGUF_TYPE_UINT32, int(cfg.get("engram_ngram_size", 2))),
-            (f"{arch}.ple.heads_per_ngram", GGUF_TYPE_UINT32, int(cfg.get("engram_heads_per_ngram", 8))),
-            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, int(cfg.get("engram_dim", 256))),
+            (f"{arch}.ple.ngram_size", GGUF_TYPE_UINT32, _opt_int(tc, "engram_ngram_size", default=2)),
+            (f"{arch}.ple.heads_per_ngram", GGUF_TYPE_UINT32, _opt_int(tc, "engram_heads_per_ngram", default=8)),
+            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, _opt_int(tc, "engram_dim", default=256)),
         ])
-    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=cfg, default_pre="default"))
+    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="default"))
 
+    pref = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
     plans: list[PlannedTensor] = []
+    add_direct = _make_direct_adder(st, plans)
 
-    def add_direct(gguf_name: str, hf_candidates: Sequence[str], *, force_prot: bool = False, prot_dt: int | None = None) -> bool:
-        hk = _first_present(st, hf_candidates)
-        if hk is None:
-            return False
-        _, shape = st.info(hk)
-        plans.append(PlannedTensor(
-            name=gguf_name,
-            dims_gguf=_pt_shape_to_gguf(shape),
-            loader=lambda k=hk: st.read_f32(k),
-            force_protected=force_prot,
-            protected_dtype=prot_dt,
-        ))
-        return True
-
-    add_direct("token_embd.weight", ["model.embed_tokens.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16)
-    add_direct("output.weight", ["lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
-    add_direct("output_norm.weight", ["model.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+    add_direct("token_embd.weight", [f"{pref}embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
+    add_direct("output.weight", ["lm_head.weight", f"{pref}lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
+    add_direct("output_norm.weight", [f"{pref}norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
     for part in ("base", "fn", "scale"):
-        add_direct(f"output_hc_{part}.weight", [f"model.hc_head.hc_head_{part}", f"model.hc_head.hc_head_{part}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"output_hc_{part}.weight", [f"{pref}hc_head.hc_head_{part}", f"{pref}hc_head.hc_head_{part}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
     for l in range(n_layers):
-        lp = f"model.layers.{l}"
+        lp = f"{pref}layers.{l}"
         gp = f"blk.{l}"
         h_l = head_counts[l]
 
-        add_direct(f"{gp}.attn_norm.weight", [f"{lp}.input_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"{gp}.attn_norm.weight", [f"{lp}.input_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.post_attention_norm.weight", [f"{lp}.post_attention_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.ffn_norm.weight", [f"{lp}.pre_feedforward_layernorm.weight", f"{lp}.pre_mlp_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.post_ffw_norm.weight", [f"{lp}.post_feedforward_layernorm.weight", f"{lp}.post_mlp_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
@@ -525,10 +635,10 @@ def _plan_hy_v4_flash(
                 add_direct(f"{gp}.{g_hc}_{part}.weight", [f"{lp}.{hf_hc}.{part}", f"{lp}.{hf_hc}.{part}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
         # MLA projections:
-        add_direct(f"{gp}.attn_q_a.weight", [f"{lp}.self_attn.q_a_proj.weight"])
+        add_direct(f"{gp}.attn_q_a.weight", [f"{lp}.self_attn.q_a_proj.weight"], required=True)
         add_direct(f"{gp}.attn_q_a_norm.weight", [f"{lp}.self_attn.q_a_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.attn_q_b.weight", [f"{lp}.self_attn.q_b_proj.weight"])
-        add_direct(f"{gp}.attn_kv_a_mqa.weight", [f"{lp}.self_attn.kv_a_proj_with_mqa.weight"])
+        add_direct(f"{gp}.attn_q_b.weight", [f"{lp}.self_attn.q_b_proj.weight"], required=True)
+        add_direct(f"{gp}.attn_kv_a_mqa.weight", [f"{lp}.self_attn.kv_a_proj_with_mqa.weight"], required=True)
         add_direct(f"{gp}.attn_kv_a_norm.weight", [f"{lp}.self_attn.kv_a_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
         kv_b_key = f"{lp}.self_attn.kv_b_proj.weight"
@@ -551,7 +661,7 @@ def _plan_hy_v4_flash(
                 ),
             ))
         add_direct(f"{gp}.attn_gate.weight", [f"{lp}.self_attn.gate_proj.weight"])
-        add_direct(f"{gp}.attn_output.weight", [f"{lp}.self_attn.o_proj.weight"])
+        add_direct(f"{gp}.attn_output.weight", [f"{lp}.self_attn.o_proj.weight"], required=True)
         add_direct(f"{gp}.attn_sinks", [f"{lp}.self_attn.sinks"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
         # DSA Indexer:
@@ -644,17 +754,31 @@ def _plan_hy_v4_flash(
 # Adapter 3: Mistral-5 (`mistral5` — Nano-95B Uniform & Flash-422B Ragged/MXFP4)
 # =============================================================================
 
-def _parse_mistral5_blocks(pattern: str) -> list[tuple[int, str, int, str]]:
-    """Pair hybrid sublayer indices: each block has (attn_idx, 'M'|'*', ffn_idx, '-'|'E')."""
-    blocks: list[tuple[int, str, int, str]] = []
+def _parse_mistral5_blocks(pattern: str) -> list[tuple[int | None, str | None, int | None, str | None]]:
+    """Parse Mistral-5 hybrid_layer_pattern sequentially into `(attn_idx, 'M'|'*'|None, ffn_idx, '-'|'E'|None)`.
+
+    Supports both paired patterns (e.g. `M-*E`) and official Mistral-5 patterns with consecutive
+    attention sublayers (e.g. `M-M-M*EM...`), preserving exact native sublayer indices.
+    """
+    blocks: list[tuple[int | None, str | None, int | None, str | None]] = []
     i = 0
     n = len(pattern)
-    while i + 1 < n:
-        a_ch, f_ch = pattern[i], pattern[i + 1]
-        if a_ch not in ("M", "*") or f_ch not in ("-", "E"):
-            raise ValueError(f"Unexpected Mistral-5 hybrid_layer_pattern pair at {i}: {a_ch}{f_ch}")
-        blocks.append((i, a_ch, i + 1, f_ch))
-        i += 2
+    if n == 0:
+        raise ValueError("Mistral-5 hybrid_layer_pattern must be non-empty")
+    while i < n:
+        ch = pattern[i]
+        if ch in ("M", "*"):
+            if i + 1 < n and pattern[i + 1] in ("-", "E"):
+                blocks.append((i, ch, i + 1, pattern[i + 1]))
+                i += 2
+            else:
+                blocks.append((i, ch, None, None))
+                i += 1
+        elif ch in ("-", "E"):
+            blocks.append((None, None, i, ch))
+            i += 1
+        else:
+            raise ValueError(f"Unexpected Mistral-5 hybrid_layer_pattern char at {i}: {ch!r}")
     return blocks
 
 
@@ -662,54 +786,55 @@ def _plan_mistral5(
     hf_dir: Path, cfg: Mapping[str, Any], st: SafetensorsIndex
 ) -> tuple[str, list[tuple[str, int, Any]], list[PlannedTensor], int]:
     arch = "mistral5"
-    pattern = str(cfg["hybrid_layer_pattern"])
+    tc = _resolve_text_config(cfg)
+    pattern = str(tc["hybrid_layer_pattern"])
     blocks = _parse_mistral5_blocks(pattern)
     n_blocks = len(blocks)
 
-    d_model = int(cfg.get("dim", cfg.get("hidden_size")))
-    vocab_size = int(cfg["vocab_size"])
-    ctx_len = int(cfg.get("max_seq_len", cfg.get("max_position_embeddings", 262144)))
-    n_heads = int(cfg.get("n_heads", cfg.get("num_attention_heads")))
-    n_kv = int(cfg.get("n_kv_heads", cfg.get("num_key_value_heads")))
-    head_dim = int(cfg.get("head_dim", 256))
-    rms_eps = float(cfg.get("norm_eps", cfg.get("rms_norm_eps", 1e-5)))
-    ln_eps = float(cfg.get("layer_norm_eps", 1e-5))
+    d_model = _opt_int(tc, "dim", "hidden_size")
+    vocab_size = int(tc["vocab_size"])
+    ctx_len = _opt_int(tc, "max_seq_len", "max_position_embeddings", default=262144)
+    n_heads = _opt_int(tc, "n_heads", "num_attention_heads")
+    n_kv = _opt_int(tc, "n_kv_heads", "num_key_value_heads")
+    head_dim = _opt_int(tc, "head_dim", default=256)
+    rms_eps = _opt_float(tc, "norm_eps", "rms_norm_eps", default=1e-5)
+    ln_eps = _opt_float(tc, "layer_norm_eps", default=1e-5)
 
-    gdp = cfg.get("gdp", {})
-    ssm_conv_k = int(gdp.get("conv_kernel", cfg.get("ssm_conv_kernel", 4)))
-    ssm_inner = int(gdp.get("inner_size", cfg.get("ssm_inner_size", d_model)))
-    ssm_state = int(gdp.get("state_size", cfg.get("ssm_state_size", 128)))
-    ssm_dt_rank = int(gdp.get("n_v_heads", cfg.get("ssm_time_step_rank", 32)))
-    ssm_groups = int(gdp.get("n_k_heads", cfg.get("ssm_group_count", 16)))
-    gdp_hh = int(gdp.get("householder_count", 3))
-    decay_min = float(gdp.get("decay_min", 0.0))
+    gdp = tc.get("gdp") if isinstance(tc.get("gdp"), Mapping) else {}
+    ssm_conv_k = _opt_int(gdp, "conv_kernel", default=_opt_int(tc, "ssm_conv_kernel", default=4))
+    ssm_inner = _opt_int(gdp, "inner_size", default=_opt_int(tc, "ssm_inner_size", default=d_model))
+    ssm_state = _opt_int(gdp, "state_size", default=_opt_int(tc, "ssm_state_size", default=128))
+    ssm_dt_rank = _opt_int(gdp, "n_v_heads", default=_opt_int(tc, "ssm_time_step_rank", default=32))
+    ssm_groups = _opt_int(gdp, "n_k_heads", default=_opt_int(tc, "ssm_group_count", default=16))
+    gdp_hh = _opt_int(gdp, "householder_count", default=3)
+    decay_min = _opt_float(gdp, "decay_min", default=0.0)
 
-    wr = cfg.get("wide_residual", {})
-    wr_streams = int(wr.get("stream_count", cfg.get("wide_residual_streams", 4)))
-    wr_max_forget = float(wr.get("max_forget", 0.99))
-    relu_clamp = float(cfg.get("relu_sqr_clamp", 0.0))
+    wr = tc.get("wide_residual") if isinstance(tc.get("wide_residual"), Mapping) else {}
+    wr_streams = _opt_int(wr, "stream_count", default=_opt_int(tc, "wide_residual_streams", default=4))
+    wr_max_forget = _opt_float(wr, "max_forget", default=0.99)
+    relu_clamp = _opt_float(tc, "relu_sqr_clamp", default=0.0)
 
-    idx_cfg = cfg.get("indexer", {})
-    idx_heads = int(idx_cfg.get("n_heads", cfg.get("index_n_heads", 32)))
-    idx_dim = int(idx_cfg.get("head_dim", cfg.get("index_head_dim", 128)))
-    idx_topk = int(idx_cfg.get("top_k", cfg.get("index_topk", 2048)))
+    idx_cfg = tc.get("indexer") if isinstance(tc.get("indexer"), Mapping) else {}
+    idx_heads = _opt_int(idx_cfg, "n_heads", default=_opt_int(tc, "index_n_heads", default=32))
+    idx_dim = _opt_int(idx_cfg, "head_dim", default=_opt_int(tc, "index_head_dim", default=128))
+    idx_topk = _opt_int(idx_cfg, "top_k", default=_opt_int(tc, "index_topk", default=2048))
 
-    moe = cfg.get("moe", {})
-    n_experts = int(moe.get("num_experts", cfg.get("num_experts", 128)))
-    n_used = int(moe.get("num_experts_per_tok", cfg.get("num_experts_per_tok", 8)))
-    n_shared = int(moe.get("num_shared_experts", cfg.get("num_shared_experts", 1)))
-    shexp_ff = int(moe.get("shared_intermediate_size", cfg.get("shared_expert_intermediate_size", 4096)))
-    exp_ff_default = int(moe.get("intermediate_size", cfg.get("moe_intermediate_size", 4096)))
-    dense_ff_default = int(cfg.get("hidden_dim", cfg.get("intermediate_size", 16384)))
-    exp_lat = int(moe.get("latent_dim", cfg.get("expert_latent_length", 768)))
-    exp_scale = float(moe.get("weights_scale", 1.0))
+    moe = tc.get("moe") if isinstance(tc.get("moe"), Mapping) else {}
+    n_experts = _opt_int(moe, "num_experts", default=_opt_int(tc, "num_experts", default=128))
+    n_used = _opt_int(moe, "num_experts_per_tok", default=_opt_int(tc, "num_experts_per_tok", default=8))
+    n_shared = _opt_int(moe, "num_shared_experts", default=_opt_int(tc, "num_shared_experts", default=1))
+    shexp_ff = _opt_int(moe, "shared_intermediate_size", default=_opt_int(tc, "shared_expert_intermediate_size", default=4096))
+    exp_ff_default = _opt_int(moe, "intermediate_size", default=_opt_int(tc, "moe_intermediate_size", default=4096))
+    dense_ff_default = _opt_int(tc, "hidden_dim", "intermediate_size", default=16384)
+    exp_lat = _opt_int(moe, "latent_dim", default=_opt_int(tc, "expert_latent_length", default=768))
+    exp_scale = _opt_float(moe, "weights_scale", default=1.0)
     exp_norm = bool(moe.get("weights_norm", True))
     exp_bias_logits = bool(moe.get("bias_in_logits", True))
 
-    kv_heads_arr = [0 if a_ch == "M" else n_kv for (_, a_ch, _, _) in blocks]
+    kv_heads_arr = [n_kv if a_ch == "*" else 0 for (_, a_ch, _, _) in blocks]
     ff_dense_arr = [dense_ff_default if f_ch == "-" else 0 for (_, _, _, f_ch) in blocks]
     ff_exp_arr = [exp_ff_default if f_ch == "E" else 0 for (_, _, _, f_ch) in blocks]
-    idx_types_arr = [0 if a_ch == "M" else 1 for (_, a_ch, _, _) in blocks]
+    idx_types_arr = [1 if a_ch == "*" else 0 for (_, a_ch, _, _) in blocks]
 
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, arch),
@@ -755,101 +880,78 @@ def _plan_mistral5(
     kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=cfg, default_pre="tekken"))
 
     plans: list[PlannedTensor] = []
+    add_direct = _make_direct_adder(st, plans)
 
-    def add_direct(gguf_name: str, cands: Sequence[str], *, force_prot: bool = False, prot_dt: int | None = None, squeeze_mid1: bool = False, neg_exp: bool = False) -> bool:
-        hk = _first_present(st, cands)
-        if hk is None:
-            return False
-        st_dt, shape = st.info(hk)
-        eff_shape = shape
-        if st_dt == "U8" and st.read_mxfp4_pair(hk) is not None:
-            eff_shape = shape[:-1] + (shape[-1] * 2,)
-        if squeeze_mid1 and len(eff_shape) == 3 and eff_shape[1] == 1:
-            eff_shape = (eff_shape[0], eff_shape[2])
-
-        def _load(k: str = hk, sq: bool = squeeze_mid1, ne: bool = neg_exp) -> np.ndarray:
-            arr = st.read_f32(k)
-            if sq and arr.ndim == 3 and arr.shape[1] == 1:
-                arr = arr[:, 0, :]
-            if ne:
-                arr = -np.exp(arr.astype(np.float32))
-            return arr
-
-        plans.append(PlannedTensor(
-            name=gguf_name,
-            dims_gguf=_pt_shape_to_gguf(eff_shape),
-            loader=_load,
-            force_protected=force_prot,
-            protected_dtype=prot_dt,
-        ))
-        return True
-
-    add_direct("token_embd.weight", ["tok_embeddings.weight", "model.embed_tokens.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16)
+    add_direct("token_embd.weight", ["tok_embeddings.weight", "model.embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
     add_direct("output.weight", ["output.weight", "lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
-    add_direct("output_norm.weight", ["norm.weight", "model.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+    add_direct("output_norm.weight", ["norm.weight", "model.norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
     add_direct("wide_res_readout.weight", ["wide_res_readout.weight", "model.wide_res_readout.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
     for bid, (a_idx, a_ch, f_idx, f_ch) in enumerate(blocks):
         gp = f"blk.{bid}"
-        ap = f"layers.{a_idx}" if f"layers.{a_idx}.attention_norm.weight" in st or f"layers.{a_idx}.norm.weight" in st else f"model.layers.{a_idx}"
+        if a_idx is not None and a_ch is not None:
+            ap = f"layers.{a_idx}" if f"layers.{a_idx}.attention_norm.weight" in st or f"layers.{a_idx}.norm.weight" in st else f"model.layers.{a_idx}"
+
+            add_direct(f"{gp}.attn_norm.weight", [f"{ap}.attention_norm.weight", f"{ap}.norm.weight", f"{ap}.input_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+            for wr_p in ("read", "write", "retention"):
+                add_direct(f"{gp}.attn_wide_res_{wr_p}.weight", [f"{ap}.wide_res.{wr_p}.weight", f"{ap}.wide_res_{wr_p}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+
+            if a_ch == "M":
+                # GDP linear attention:
+                add_direct(f"{gp}.attn_q.weight", [f"{ap}.gdp.q_proj.weight", f"{ap}.attention.wq.weight"], required=True)
+                add_direct(f"{gp}.attn_k.weight", [f"{ap}.gdp.k_proj.weight", f"{ap}.attention.wk.weight"], required=True)
+                add_direct(f"{gp}.attn_v.weight", [f"{ap}.gdp.v_proj.weight", f"{ap}.attention.wv.weight"], required=True)
+                add_direct(f"{gp}.attn_gate.weight", [f"{ap}.gdp.g_proj.weight", f"{ap}.gdp.gate_proj.weight"])
+                add_direct(f"{gp}.ssm_out.weight", [f"{ap}.gdp.o_proj.weight", f"{ap}.gdp.out_proj.weight"], required=True)
+                add_direct(f"{gp}.ssm_alpha.weight", [f"{ap}.gdp.alpha_proj.weight", f"{ap}.gdp.a_proj.weight"])
+                add_direct(f"{gp}.ssm_beta.weight", [f"{ap}.gdp.beta_proj.weight", f"{ap}.gdp.b_proj.weight"])
+                if not add_direct(f"{gp}.ssm_conv1d.weight", [f"{ap}.gdp.conv1d.weight"], force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True):
+                    ckeys = [f"{ap}.gdp.{c}_conv1d.weight" for c in ("q", "k", "v") if f"{ap}.gdp.{c}_conv1d.weight" in st]
+                    if len(ckeys) == 3:
+                        rows_c = sum(st.logical_shape(k)[0] for k in ckeys)
+                        klen = st.logical_shape(ckeys[0])[-1]
+                        plans.append(PlannedTensor(
+                            name=f"{gp}.ssm_conv1d.weight",
+                            dims_gguf=(klen, rows_c),
+                            loader=lambda ks=ckeys: np.ascontiguousarray(
+                                np.concatenate([st.read_f32(k).reshape(st.logical_shape(k)[0], -1) for k in ks], axis=0)
+                            ),
+                            force_protected=True,
+                            protected_dtype=GGML_TYPE_F32,
+                        ))
+                add_direct(f"{gp}.ssm_a", [f"{ap}.gdp.A_log"], force_prot=True, prot_dt=GGML_TYPE_F32, neg_exp=True)
+                add_direct(f"{gp}.ssm_dt.bias", [f"{ap}.gdp.dt_bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.ssm_norm.weight", [f"{ap}.gdp.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            else:
+                # DSA sparse attention + indexer:
+                add_direct(f"{gp}.attn_q.weight", [f"{ap}.attention.wq.weight", f"{ap}.self_attn.q_proj.weight"], required=True)
+                add_direct(f"{gp}.attn_k.weight", [f"{ap}.attention.wk.weight", f"{ap}.self_attn.k_proj.weight"], required=True)
+                add_direct(f"{gp}.attn_v.weight", [f"{ap}.attention.wv.weight", f"{ap}.self_attn.v_proj.weight"], required=True)
+                add_direct(f"{gp}.attn_output.weight", [f"{ap}.attention.wo.weight", f"{ap}.self_attn.o_proj.weight"], required=True)
+                add_direct(f"{gp}.indexer.attn_q_b.weight", [f"{ap}.attention.indexer.wq_b.weight", f"{ap}.indexer.wq_b.weight"])
+                add_direct(f"{gp}.indexer.attn_k.weight", [f"{ap}.attention.indexer.wk.weight", f"{ap}.indexer.wk.weight"])
+                add_direct(f"{gp}.indexer.proj.weight", [f"{ap}.attention.indexer.weights_proj.weight", f"{ap}.indexer.weights_proj.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.indexer.q_norm.weight", [f"{ap}.attention.indexer.q_norm.weight", f"{ap}.indexer.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.indexer.q_norm.bias", [f"{ap}.attention.indexer.q_norm.bias", f"{ap}.indexer.q_norm.bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.indexer.k_norm.weight", [f"{ap}.attention.indexer.k_norm.weight", f"{ap}.indexer.k_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.indexer.k_norm.bias", [f"{ap}.attention.indexer.k_norm.bias", f"{ap}.indexer.k_norm.bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
+
+        if f_idx is None or f_ch is None:
+            continue
+
         fp = f"layers.{f_idx}" if f"layers.{f_idx}.ffn_norm.weight" in st or f"layers.{f_idx}.norm.weight" in st else f"model.layers.{f_idx}"
-
-        add_direct(f"{gp}.attn_norm.weight", [f"{ap}.attention_norm.weight", f"{ap}.norm.weight", f"{ap}.input_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        for wr_p in ("read", "write", "retention"):
-            add_direct(f"{gp}.attn_wide_res_{wr_p}.weight", [f"{ap}.wide_res.{wr_p}.weight", f"{ap}.wide_res_{wr_p}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-
-        if a_ch == "M":
-            # GDP linear attention:
-            add_direct(f"{gp}.attn_q.weight", [f"{ap}.gdp.q_proj.weight", f"{ap}.attention.wq.weight"])
-            add_direct(f"{gp}.attn_k.weight", [f"{ap}.gdp.k_proj.weight", f"{ap}.attention.wk.weight"])
-            add_direct(f"{gp}.attn_v.weight", [f"{ap}.gdp.v_proj.weight", f"{ap}.attention.wv.weight"])
-            add_direct(f"{gp}.attn_gate.weight", [f"{ap}.gdp.g_proj.weight", f"{ap}.gdp.gate_proj.weight"])
-            add_direct(f"{gp}.ssm_out.weight", [f"{ap}.gdp.o_proj.weight", f"{ap}.gdp.out_proj.weight"])
-            add_direct(f"{gp}.ssm_alpha.weight", [f"{ap}.gdp.alpha_proj.weight", f"{ap}.gdp.a_proj.weight"])
-            add_direct(f"{gp}.ssm_beta.weight", [f"{ap}.gdp.beta_proj.weight", f"{ap}.gdp.b_proj.weight"])
-            if not add_direct(f"{gp}.ssm_conv1d.weight", [f"{ap}.gdp.conv1d.weight"], force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True):
-                ckeys = [f"{ap}.gdp.{c}_conv1d.weight" for c in ("q", "k", "v") if f"{ap}.gdp.{c}_conv1d.weight" in st]
-                if len(ckeys) == 3:
-                    rows_c = sum(st.info(k)[1][0] for k in ckeys)
-                    klen = st.info(ckeys[0])[1][-1]
-                    plans.append(PlannedTensor(
-                        name=f"{gp}.ssm_conv1d.weight",
-                        dims_gguf=(klen, rows_c),
-                        loader=lambda ks=ckeys: np.ascontiguousarray(
-                            np.concatenate([st.read_f32(k).reshape(st.info(k)[1][0], -1) for k in ks], axis=0)
-                        ),
-                        force_protected=True,
-                        protected_dtype=GGML_TYPE_F32,
-                    ))
-            add_direct(f"{gp}.ssm_a", [f"{ap}.gdp.A_log"], force_prot=True, prot_dt=GGML_TYPE_F32, neg_exp=True)
-            add_direct(f"{gp}.ssm_dt.bias", [f"{ap}.gdp.dt_bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ssm_norm.weight", [f"{ap}.gdp.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        else:
-            # DSA sparse attention + indexer:
-            add_direct(f"{gp}.attn_q.weight", [f"{ap}.attention.wq.weight", f"{ap}.self_attn.q_proj.weight"])
-            add_direct(f"{gp}.attn_k.weight", [f"{ap}.attention.wk.weight", f"{ap}.self_attn.k_proj.weight"])
-            add_direct(f"{gp}.attn_v.weight", [f"{ap}.attention.wv.weight", f"{ap}.self_attn.v_proj.weight"])
-            add_direct(f"{gp}.attn_output.weight", [f"{ap}.attention.wo.weight", f"{ap}.self_attn.o_proj.weight"])
-            add_direct(f"{gp}.indexer.attn_q_b.weight", [f"{ap}.attention.indexer.wq_b.weight", f"{ap}.indexer.wq_b.weight"])
-            add_direct(f"{gp}.indexer.attn_k.weight", [f"{ap}.attention.indexer.wk.weight", f"{ap}.indexer.wk.weight"])
-            add_direct(f"{gp}.indexer.proj.weight", [f"{ap}.attention.indexer.weights_proj.weight", f"{ap}.indexer.weights_proj.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.indexer.q_norm.weight", [f"{ap}.attention.indexer.q_norm.weight", f"{ap}.indexer.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.indexer.q_norm.bias", [f"{ap}.attention.indexer.q_norm.bias", f"{ap}.indexer.q_norm.bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.indexer.k_norm.weight", [f"{ap}.attention.indexer.k_norm.weight", f"{ap}.indexer.k_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.indexer.k_norm.bias", [f"{ap}.attention.indexer.k_norm.bias", f"{ap}.indexer.k_norm.bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
-
         # FFN / MoE sublayer:
-        add_direct(f"{gp}.ffn_norm.weight", [f"{fp}.ffn_norm.weight", f"{fp}.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"{gp}.ffn_norm.weight", [f"{fp}.ffn_norm.weight", f"{fp}.norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
         for wr_p in ("read", "write", "retention"):
             add_direct(f"{gp}.ffn_wide_res_{wr_p}.weight", [f"{fp}.wide_res.{wr_p}.weight", f"{fp}.wide_res_{wr_p}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
         if f_ch == "-":
-            add_direct(f"{gp}.ffn_up.weight", [f"{fp}.feed_forward.w1.weight", f"{fp}.mlp.up_proj.weight"])
-            add_direct(f"{gp}.ffn_down.weight", [f"{fp}.feed_forward.w2.weight", f"{fp}.mlp.down_proj.weight"])
+            add_direct(f"{gp}.ffn_up.weight", [f"{fp}.feed_forward.w1.weight", f"{fp}.mlp.up_proj.weight"], required=True)
+            add_direct(f"{gp}.ffn_down.weight", [f"{fp}.feed_forward.w2.weight", f"{fp}.mlp.down_proj.weight"], required=True)
         else:
             add_direct(f"{gp}.ffn_shortcut_wide_res_read.weight", [f"{fp}.shortcut_wide_res_read.weight", f"{fp}.feed_forward.shortcut_wide_res_read.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_shortcut_norm.weight", [f"{fp}.shortcut_norm.weight", f"{fp}.feed_forward.shortcut_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ffn_gate_inp.weight", [f"{fp}.feed_forward.gate.weight", f"{fp}.mlp.gate.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ffn_gate_inp.weight", [f"{fp}.feed_forward.gate.weight", f"{fp}.mlp.gate.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.exp_probs_b.bias", [f"{fp}.feed_forward.gate.bias", f"{fp}.feed_forward.e_score_correction_bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_routed_down.weight", [f"{fp}.feed_forward.routed_down.weight", f"{fp}.feed_forward.down_latent.weight"])
             add_direct(f"{gp}.ffn_routed_norm.weight", [f"{fp}.feed_forward.routed_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
@@ -872,16 +974,13 @@ def _plan_mistral5(
                     if k is None:
                         raw_ffs.append(0)
                     else:
-                        _, sh = st.info(k)
-                        raw_ffs.append(int(sh[0]))
+                        raw_ffs.append(int(st.logical_shape(k)[0]))
                 is_ragged = (len(set(raw_ffs)) > 1) or (0 in raw_ffs)
                 if not is_ragged:
-                    # Uniform 3D [E, exp_ff, D_lat] / [E, D_lat, exp_ff]:
                     eff_ff = raw_ffs[0]
                     k0_up = ep_up_keys[0]
                     assert k0_up is not None
-                    st_dt0, sh0 = st.info(k0_up)
-                    d_lat_eff = sh0[1] * 2 if (st_dt0 == "U8" and st.read_mxfp4_pair(k0_up) is not None) else sh0[1]
+                    d_lat_eff = int(st.logical_shape(k0_up)[1])
 
                     def _load_stack(ks: list[str | None]) -> np.ndarray:
                         return np.ascontiguousarray(np.stack([st.read_f32(k) for k in ks if k is not None], axis=0))
@@ -897,13 +996,9 @@ def _plan_mistral5(
                         loader=lambda ks=ep_dn_keys: _load_stack(ks),
                     ))
                 else:
-                    # Ragged Flash-422B dead-neuron-pruned experts:
-                    # Pad each alive expert's ff_e up to multiple of 128 for VTQ K-alignment on ffn_down_exps;
-                    # dead experts stay 0! Emit `blk.{bid}.ffn_exp_ff` I32[n_experts] + concatenated 2D matrices.
                     padded_ffs = [0 if f == 0 else ((f + 127) // 128) * 128 for f in raw_ffs]
                     first_alive_k = next(k for k in ep_up_keys if k is not None)
-                    st_dt_a, sh_a = st.info(first_alive_k)
-                    d_lat_eff = sh_a[1] * 2 if (st_dt_a == "U8" and st.read_mxfp4_pair(first_alive_k) is not None) else sh_a[1]
+                    d_lat_eff = int(st.logical_shape(first_alive_k)[1])
                     total_ff = sum(padded_ffs)
 
                     plans.append(PlannedTensor(
@@ -961,49 +1056,51 @@ def _plan_deepseek_v41(
     hf_dir: Path, cfg: Mapping[str, Any], st: SafetensorsIndex
 ) -> tuple[str, list[tuple[str, int, Any]], list[PlannedTensor], int]:
     arch = "deepseek_v41"
-    n_layers = int(cfg["num_hidden_layers"])
-    d_model = int(cfg["hidden_size"])
-    vocab_size = int(cfg["vocab_size"])
-    ctx_len = int(cfg.get("max_position_embeddings", 262144))
-    ffn_dense = int(cfg.get("intermediate_size", 18432))
-    leading_dense = int(cfg.get("first_k_dense_replace", 1))
-    exp_ff = int(cfg.get("moe_intermediate_size", 2048))
-    shexp_ff = int(cfg.get("shared_expert_intermediate_size", exp_ff))
-    n_experts = int(cfg.get("n_routed_experts", cfg.get("num_experts", 256)))
-    n_used = int(cfg.get("num_experts_per_tok", 8))
-    n_shared = int(cfg.get("n_shared_experts", 1))
-    route_scale = float(cfg.get("routed_scaling_factor", 2.5))
-    norm_topk = bool(cfg.get("norm_topk_prob", True))
-    scoring_func = str(cfg.get("scoring_func", "sigmoid"))
-    swiglu_limit = float(cfg.get("swiglu_limit", 0.0))
+    tc = _resolve_text_config(cfg)
+    n_layers = int(tc["num_hidden_layers"])
+    d_model = int(tc["hidden_size"])
+    vocab_size = int(tc["vocab_size"])
+    ctx_len = _opt_int(tc, "max_position_embeddings", default=262144)
+    ffn_dense = _opt_int(tc, "intermediate_size", default=18432)
+    leading_dense = _opt_int(tc, "first_k_dense_replace", default=1)
+    exp_ff = _opt_int(tc, "moe_intermediate_size", default=2048)
+    shexp_ff = _opt_int(tc, "shared_expert_intermediate_size", default=exp_ff)
+    n_experts = _opt_int(tc, "n_routed_experts", "num_experts", default=256)
+    n_used = _opt_int(tc, "num_experts_per_tok", default=8)
+    n_shared = _opt_int(tc, "n_shared_experts", default=1)
+    route_scale = _opt_float(tc, "routed_scaling_factor", default=2.5)
+    norm_topk = bool(tc.get("norm_topk_prob", True))
+    scoring_func = str(tc.get("scoring_func") or "sigmoid")
+    swiglu_limit = _opt_float(tc, "swiglu_limit", default=0.0)
 
-    n_heads = int(cfg.get("num_attention_heads", 128))
-    n_kv = int(cfg.get("num_key_value_heads", n_heads))
-    qk_dim = int(cfg.get("qk_head_dim", 192))
-    v_dim = int(cfg.get("v_head_dim", 128))
-    q_lora = int(cfg.get("q_lora_rank", 1536))
-    o_lora = int(cfg.get("o_lora_rank", 512))
-    o_groups = int(cfg.get("o_groups", 4))
-    swa_win = int(cfg.get("sliding_window", 4096))
-    rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
+    n_heads = _opt_int(tc, "num_attention_heads", default=128)
+    n_kv = _opt_int(tc, "num_key_value_heads", default=n_heads)
+    qk_nope = _opt_int(tc, "qk_nope_head_dim", default=128)
+    rope_dim = _opt_int(tc, "qk_rope_head_dim", default=64)
+    qk_dim = _opt_int(tc, "qk_head_dim", default=qk_nope + rope_dim)
+    v_dim = _opt_int(tc, "v_head_dim", default=128)
+    q_lora = _opt_int(tc, "q_lora_rank", default=1536)
+    o_lora = _opt_int(tc, "o_lora_rank", default=512)
+    o_groups = _opt_int(tc, "o_groups", default=4)
+    swa_win = _opt_int(tc, "sliding_window", default=4096)
+    rms_eps = _opt_float(tc, "rms_norm_eps", default=1e-6)
 
-    rope_dim = int(cfg.get("qk_rope_head_dim", 64))
-    rope_theta = float(cfg.get("rope_theta", 10_000.0))
-    rope_comp_theta = float(cfg.get("compress_rope_theta", rope_theta))
+    rope_theta = _opt_float(tc, "rope_theta", default=10_000.0)
+    rope_comp_theta = _opt_float(tc, "compress_rope_theta", default=rope_theta)
 
-    compress_ratios = [int(x) for x in cfg.get("csa_compress_ratios", [4] * n_layers)]
-    kv_src_ids = [int(x) for x in cfg.get("csa_kv_source_layer_ids", list(range(n_layers)))]
-    idx_src_ids = [int(x) for x in cfg.get("csa_index_source_layer_ids", list(range(n_layers)))]
-    idx_heads = int(cfg.get("index_n_heads", 64))
-    idx_dim = int(cfg.get("index_head_dim", 128))
-    idx_topk = int(cfg.get("index_topk", 2048))
-    cand_src_id = int(cfg.get("candidate_source_layer_id", 0))
-    cand_topk_blk = int(cfg.get("candidate_topk_blocks", 64))
-    cand_blk_sz = int(cfg.get("candidate_block_size", 64))
+    compress_ratios = [int(x) for x in (tc.get("csa_compress_ratios") or [4] * n_layers)]
+    kv_src_ids = [int(x) for x in (tc.get("csa_kv_source_layer_ids") or list(range(n_layers)))]
+    idx_src_ids = [int(x) for x in (tc.get("csa_index_source_layer_ids") or list(range(n_layers)))]
+    idx_heads = _opt_int(tc, "index_n_heads", "indexer_n_heads", default=64)
+    idx_dim = _opt_int(tc, "index_head_dim", "indexer_head_dim", default=128)
+    idx_topk = _opt_int(tc, "index_topk", "indexer_top_k", default=2048)
+    cand_src_id = _opt_int(tc, "candidate_source_layer_id", default=0)
+    cand_topk_blk = _opt_int(tc, "candidate_topk_blocks", default=64)
+    cand_blk_sz = _opt_int(tc, "candidate_block_size", default=64)
 
-    hc_mult = int(cfg.get("hc_mult", 4))
-    hc_iters = int(cfg.get("hc_sinkhorn_iters", 4))
-    hc_eps = float(cfg.get("hc_eps", 1e-6))
+    hc_mult = _opt_int(tc, "hc_mult", default=4)
+    hc_iters = _opt_int(tc, "hc_sinkhorn_iters", default=4)
+    hc_eps = _opt_float(tc, "hc_eps", default=1e-6)
 
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, arch),
@@ -1048,47 +1145,38 @@ def _plan_deepseek_v41(
         (f"{arch}.hc.sinkhorn_iters", GGUF_TYPE_UINT32, hc_iters),
         (f"{arch}.hc.eps", GGUF_TYPE_FLOAT32, hc_eps),
     ]
-    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=cfg, default_pre="deepseek-v3"))
+    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="deepseek-v3"))
 
     plans: list[PlannedTensor] = []
+    add_direct = _make_direct_adder(st, plans)
 
-    def add_direct(gguf_name: str, cands: Sequence[str], *, force_prot: bool = False, prot_dt: int | None = None) -> bool:
-        hk = _first_present(st, cands)
-        if hk is None:
-            return False
-        st_dt, shape = st.info(hk)
-        eff_shape = shape[:-1] + (shape[-1] * 2,) if (st_dt == "U8" and st.read_mxfp4_pair(hk) is not None) else shape
-        plans.append(PlannedTensor(
-            name=gguf_name,
-            dims_gguf=_pt_shape_to_gguf(eff_shape),
-            loader=lambda k=hk: st.read_f32(k),
-            force_protected=force_prot,
-            protected_dtype=prot_dt,
-        ))
-        return True
+    add_direct("token_embd.weight", ["embed.weight", "model.embed_tokens.weight", "model.language_model.embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
+    add_direct("output_norm.weight", ["norm.weight", "model.norm.weight", "model.language_model.norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+    add_direct("output.weight", ["head.weight", "lm_head.weight", "model.language_model.lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
 
-    add_direct("token_embd.weight", ["embed.weight", "model.embed_tokens.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16)
-    add_direct("output_norm.weight", ["norm.weight", "model.norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-    add_direct("output.weight", ["head.weight", "lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
-
-    pref = "layers." if any(k.startswith("layers.0.") for k in st.keys()) else "model.layers."
+    if any(k.startswith("layers.0.") for k in st.keys()):
+        pref = "layers."
+    elif any(k.startswith("model.language_model.layers.0.") for k in st.keys()):
+        pref = "model.language_model.layers."
+    else:
+        pref = "model.layers."
 
     for l in range(n_layers):
         lp = f"{pref}{l}"
         gp = f"blk.{l}"
-        add_direct(f"{gp}.attn_norm.weight", [f"{lp}.attn_norm.weight", f"{lp}.input_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.ffn_norm.weight", [f"{lp}.ffn_norm.weight", f"{lp}.post_attention_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"{gp}.attn_norm.weight", [f"{lp}.attn_norm.weight", f"{lp}.input_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"{gp}.ffn_norm.weight", [f"{lp}.ffn_norm.weight", f"{lp}.post_attention_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
         for sub in ("hc_attn_fn", "hc_attn_base", "hc_attn_scale", "hc_ffn_fn", "hc_ffn_base", "hc_ffn_scale"):
             add_direct(f"{gp}.{sub}", [f"{lp}.{sub}", f"{lp}.{sub}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
         # CSA2 Attention:
-        add_direct(f"{gp}.attn_q_a.weight", [f"{lp}.attn.wq_a.weight"])
+        add_direct(f"{gp}.attn_q_a.weight", [f"{lp}.attn.wq_a.weight"], required=True)
         add_direct(f"{gp}.attn_q_a_norm.weight", [f"{lp}.attn.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.attn_q_b.weight", [f"{lp}.attn.wq_b.weight"])
-        add_direct(f"{gp}.attn_kv.weight", [f"{lp}.attn.wkv.weight"])
+        add_direct(f"{gp}.attn_q_b.weight", [f"{lp}.attn.wq_b.weight"], required=True)
+        add_direct(f"{gp}.attn_kv.weight", [f"{lp}.attn.wkv.weight"], required=True)
         add_direct(f"{gp}.attn_kv_norm.weight", [f"{lp}.attn.kv_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.attn_o_a.weight", [f"{lp}.attn.wo_a.weight"])
-        add_direct(f"{gp}.attn_o_b.weight", [f"{lp}.attn.wo_b.weight"])
+        add_direct(f"{gp}.attn_o_a.weight", [f"{lp}.attn.wo_a.weight"], required=True)
+        add_direct(f"{gp}.attn_o_b.weight", [f"{lp}.attn.wo_b.weight"], required=True)
         add_direct(f"{gp}.attn_sink", [f"{lp}.attn.attn_sink"], force_prot=True, prot_dt=GGML_TYPE_F32)
         for comp_src, comp_dst in (("wkv", "kv"), ("wgate", "gate"), ("norm", "norm")):
             add_direct(f"{gp}.attn_compressor_{comp_dst}.weight", [f"{lp}.attn.compressor.{comp_src}.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
@@ -1106,11 +1194,11 @@ def _plan_deepseek_v41(
 
         # FFN / MoE:
         if l < leading_dense and f"{lp}.ffn.w1.weight" in st:
-            add_direct(f"{gp}.ffn_gate.weight", [f"{lp}.ffn.w1.weight"])
-            add_direct(f"{gp}.ffn_up.weight", [f"{lp}.ffn.w3.weight"])
-            add_direct(f"{gp}.ffn_down.weight", [f"{lp}.ffn.w2.weight"])
+            add_direct(f"{gp}.ffn_gate.weight", [f"{lp}.ffn.w1.weight"], required=True)
+            add_direct(f"{gp}.ffn_up.weight", [f"{lp}.ffn.w3.weight"], required=True)
+            add_direct(f"{gp}.ffn_down.weight", [f"{lp}.ffn.w2.weight"], required=True)
         else:
-            add_direct(f"{gp}.ffn_gate_inp.weight", [f"{lp}.ffn.gate.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ffn_gate_inp.weight", [f"{lp}.ffn.gate.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_gate_inp.bias", [f"{lp}.ffn.gate.bias"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_gate_inp.bias_vl", [f"{lp}.ffn.gate.bias_vl"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_gate_shexp.weight", [f"{lp}.ffn.shared_experts.w1.weight"])
@@ -1120,12 +1208,14 @@ def _plan_deepseek_v41(
             if f"{lp}.ffn.experts.0.w1.weight" in st:
                 for wname, gname in (("w1", "ffn_gate_exps.weight"), ("w3", "ffn_up_exps.weight"), ("w2", "ffn_down_exps.weight")):
                     k0 = f"{lp}.ffn.experts.0.{wname}.weight"
-                    st_dt0, sh0 = st.info(k0)
-                    k_eff = sh0[1] * 2 if (st_dt0 == "U8" and st.read_mxfp4_pair(k0) is not None) else sh0[1]
+                    sh0 = st.logical_shape(k0)
                     ks = [f"{lp}.ffn.experts.{e}.{wname}.weight" for e in range(n_experts)]
+                    for k in ks:
+                        if k not in st:
+                            raise ValueError(f"Missing required DeepSeek-V4.1 expert weight {k!r}")
                     plans.append(PlannedTensor(
                         name=f"{gp}.{gname}",
-                        dims_gguf=(k_eff, sh0[0], n_experts),
+                        dims_gguf=(sh0[1], sh0[0], n_experts),
                         loader=lambda keys=ks: np.ascontiguousarray(np.stack([st.read_f32(k) for k in keys], axis=0)),
                     ))
 
@@ -1140,41 +1230,42 @@ def _plan_gemma4(
     hf_dir: Path, cfg: Mapping[str, Any], st: SafetensorsIndex
 ) -> tuple[str, list[tuple[str, int, Any]], list[PlannedTensor], int]:
     arch = "gemma4"
-    tc = cfg.get("text_config", cfg) if isinstance(cfg.get("text_config"), dict) else cfg
+    tc = _resolve_text_config(cfg)
 
     n_layers = int(tc["num_hidden_layers"])
     d_model = int(tc["hidden_size"])
     vocab_size = int(tc["vocab_size"])
-    ctx_len = int(tc.get("max_position_embeddings", 262144))
+    ctx_len = _opt_int(tc, "max_position_embeddings", default=262144)
     ffn_len = int(tc["intermediate_size"])
     n_heads = int(tc["num_attention_heads"])
     n_kv_swa = int(tc["num_key_value_heads"])
-    n_kv_global = int(tc.get("num_global_key_value_heads", n_kv_swa))
-    head_dim_swa = int(tc.get("head_dim", 256))
-    head_dim_global = int(tc.get("global_head_dim", head_dim_swa))
-    swa_window = int(tc.get("sliding_window", 1024))
-    rms_eps = float(tc.get("rms_norm_eps", 1e-6))
-    final_softcap = float(tc.get("final_logit_softcapping", 30.0))
+    n_kv_global = _opt_int(tc, "num_global_key_value_heads", default=n_kv_swa)
+    head_dim_swa = _opt_int(tc, "head_dim", default=256)
+    head_dim_global = _opt_int(tc, "global_head_dim", default=head_dim_swa)
+    swa_window = _opt_int(tc, "sliding_window", default=1024)
+    rms_eps = _opt_float(tc, "rms_norm_eps", default=1e-6)
+    final_softcap = _opt_float(tc, "final_logit_softcapping", default=30.0)
 
-    rope_params = tc.get("rope_parameters", {})
-    rope_global_p = rope_params.get("full_attention", {}) if isinstance(rope_params, dict) else {}
-    rope_swa_p = rope_params.get("sliding_attention", {}) if isinstance(rope_params, dict) else {}
-    rope_theta_global = float(rope_global_p.get("rope_theta", tc.get("rope_theta", 1_000_000.0)))
-    rope_theta_swa = float(rope_swa_p.get("rope_theta", tc.get("rope_local_base_freq", 10_000.0)))
-    rot_factor_global = float(rope_global_p.get("partial_rotary_factor", tc.get("global_partial_rotary_factor", 0.25)))
-    rope_dim_global = int(tc.get("rope_dimension_count", int(round(head_dim_global * rot_factor_global))))
-    rope_dim_swa = int(tc.get("rope_dimension_count_swa", head_dim_swa))
+    rope_params = tc.get("rope_parameters") if isinstance(tc.get("rope_parameters"), Mapping) else {}
+    rope_global_p = rope_params.get("full_attention") if isinstance(rope_params.get("full_attention"), Mapping) else {}
+    rope_swa_p = rope_params.get("sliding_attention") if isinstance(rope_params.get("sliding_attention"), Mapping) else {}
+    rope_theta_global = _opt_float(rope_global_p, "rope_theta", default=_opt_float(tc, "rope_theta", default=1_000_000.0))
+    rope_theta_swa = _opt_float(rope_swa_p, "rope_theta", default=_opt_float(tc, "rope_local_base_freq", default=10_000.0))
+    rot_factor_global = _opt_float(rope_global_p, "partial_rotary_factor", default=_opt_float(tc, "global_partial_rotary_factor", default=0.25))
+    rope_dim_global = _opt_int(tc, "rope_dimension_count", default=int(round(head_dim_global * rot_factor_global)))
+    rope_dim_swa = _opt_int(tc, "rope_dimension_count_swa", default=head_dim_swa)
 
-    if "layer_types" in tc:
+    if tc.get("layer_types") is not None:
         swa_pat = [1 if "sliding" in str(lt).lower() else 0 for lt in tc["layer_types"]]
     else:
         swa_pat = [0 if ((l + 1) % 6 == 0) else 1 for l in range(n_layers)]
     kv_heads_arr = [n_kv_swa if s == 1 else n_kv_global for s in swa_pat]
 
-    is_moe = bool(tc.get("enable_moe_block", False)) or int(tc.get("num_experts", 0)) > 0
-    n_experts = int(tc.get("num_experts", 0))
-    n_used = int(tc.get("top_k_experts", tc.get("num_experts_per_tok", 0)))
-    exp_ff = int(tc.get("moe_intermediate_size", 0))
+    raw_n_experts = _opt_int(tc, "num_experts", default=0)
+    is_moe = bool(tc.get("enable_moe_block", False)) or raw_n_experts > 0
+    n_experts = raw_n_experts if is_moe else 0
+    n_used = _opt_int(tc, "top_k_experts", "num_experts_per_tok", default=0) if is_moe else 0
+    exp_ff = _opt_int(tc, "moe_intermediate_size", default=0) if is_moe else 0
 
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, arch),
@@ -1210,43 +1301,30 @@ def _plan_gemma4(
 
     pref = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
     plans: list[PlannedTensor] = []
+    add_direct = _make_direct_adder(st, plans)
 
-    def add_direct(gguf_name: str, cands: Sequence[str], *, force_prot: bool = False, prot_dt: int | None = None) -> bool:
-        hk = _first_present(st, cands)
-        if hk is None:
-            return False
-        _, shape = st.info(hk)
-        plans.append(PlannedTensor(
-            name=gguf_name,
-            dims_gguf=_pt_shape_to_gguf(shape),
-            loader=lambda k=hk: st.read_f32(k),
-            force_protected=force_prot,
-            protected_dtype=prot_dt,
-        ))
-        return True
-
-    add_direct("token_embd.weight", [f"{pref}embed_tokens.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16)
+    add_direct("token_embd.weight", [f"{pref}embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
     if not bool(tc.get("tie_word_embeddings", True)):
-        add_direct("output.weight", ["lm_head.weight", f"{pref}lm_head.weight"], force_prot=True, prot_dt=GGML_TYPE_Q8_0)
-    add_direct("output_norm.weight", [f"{pref}norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct("output.weight", ["lm_head.weight", f"{pref}lm_head.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_Q8_0)
+    add_direct("output_norm.weight", [f"{pref}norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
 
     for l in range(n_layers):
         lp = f"{pref}layers.{l}"
         gp = f"blk.{l}"
-        add_direct(f"{gp}.attn_norm.weight", [f"{lp}.input_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"{gp}.attn_norm.weight", [f"{lp}.input_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.post_attention_norm.weight", [f"{lp}.post_attention_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.attn_q.weight", [f"{lp}.self_attn.q_proj.weight"])
-        add_direct(f"{gp}.attn_k.weight", [f"{lp}.self_attn.k_proj.weight"])
+        add_direct(f"{gp}.attn_q.weight", [f"{lp}.self_attn.q_proj.weight"], required=True)
+        add_direct(f"{gp}.attn_k.weight", [f"{lp}.self_attn.k_proj.weight"], required=True)
         # On Gemma-4 global layers with attention_k_eq_v=True, v_proj is absent -> omit cleanly:
         add_direct(f"{gp}.attn_v.weight", [f"{lp}.self_attn.v_proj.weight"])
         add_direct(f"{gp}.attn_q_norm.weight", [f"{lp}.self_attn.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.attn_k_norm.weight", [f"{lp}.self_attn.k_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.attn_output.weight", [f"{lp}.self_attn.o_proj.weight"])
+        add_direct(f"{gp}.attn_output.weight", [f"{lp}.self_attn.o_proj.weight"], required=True)
 
-        add_direct(f"{gp}.ffn_norm.weight", [f"{lp}.pre_feedforward_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-        add_direct(f"{gp}.ffn_gate.weight", [f"{lp}.mlp.gate_proj.weight"])
-        add_direct(f"{gp}.ffn_up.weight", [f"{lp}.mlp.up_proj.weight"])
-        add_direct(f"{gp}.ffn_down.weight", [f"{lp}.mlp.down_proj.weight"])
+        add_direct(f"{gp}.ffn_norm.weight", [f"{lp}.pre_feedforward_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+        add_direct(f"{gp}.ffn_gate.weight", [f"{lp}.mlp.gate_proj.weight"], required=True)
+        add_direct(f"{gp}.ffn_up.weight", [f"{lp}.mlp.up_proj.weight"], required=True)
+        add_direct(f"{gp}.ffn_down.weight", [f"{lp}.mlp.down_proj.weight"], required=True)
         add_direct(f"{gp}.post_ffw_norm.weight", [f"{lp}.post_feedforward_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.layer_output_scale.weight", [f"{lp}.layer_scalar"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
@@ -1254,7 +1332,7 @@ def _plan_gemma4(
             add_direct(f"{gp}.post_ffw_norm_1.weight", [f"{lp}.post_feedforward_layernorm_1.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.pre_ffw_norm_2.weight", [f"{lp}.pre_feedforward_layernorm_2.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.post_ffw_norm_2.weight", [f"{lp}.post_feedforward_layernorm_2.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ffn_gate_inp.weight", [f"{lp}.router.proj.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ffn_gate_inp.weight", [f"{lp}.router.proj.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_gate_inp.scale", [f"{lp}.router.scale"], force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ffn_down_exps.scale", [f"{lp}.router.per_expert_scale"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
@@ -1289,6 +1367,24 @@ ADAPTERS: dict[str, Callable[[Path, Mapping[str, Any], SafetensorsIndex], tuple[
 # Conversion Driver (Manual Tier OR Sensitivity-Aware `--auto-mixed-bpw`)
 # =============================================================================
 
+def _publish_staged_dir(stage_dir: Path, out_root: Path, *, existed: bool) -> None:
+    """Publish staged conversion output directory to ``out_root`` atomically with rollback."""
+    if not existed:
+        stage_dir.rename(out_root)
+        return
+    backup_dir = out_root.parent / f".{out_root.name}.backup.{os.getpid()}"
+    if backup_dir.exists():
+        shutil.rmtree(backup_dir)
+    out_root.rename(backup_dir)
+    try:
+        stage_dir.rename(out_root)
+    except Exception:
+        if not out_root.exists() and backup_dir.exists():
+            backup_dir.rename(out_root)
+        raise
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def convert_hf_checkpoint_to_vtq(
     hf_dir: str | Path,
     out_dir: str | Path,
@@ -1305,13 +1401,24 @@ def convert_hf_checkpoint_to_vtq(
     gpu_ids: Sequence[int] = (0,),
     max_shard_gb: float = 32.0,
     model_prefix: str = "",
+    force: bool = False,
     verbose: bool = True,
 ) -> dict[str, Any]:
     """End-to-end direct HF safetensors -> VTQ GGUF v3 conversion returning manifest dict."""
     t0 = time.time()
     hf_root = Path(hf_dir)
-    out_root = Path(out_dir)
-    out_root.mkdir(parents=True, exist_ok=True)
+    out_root = Path(out_dir).expanduser().resolve()
+    prefix = validate_model_prefix(model_prefix.strip() or out_root.name)
+    max_shard_bytes = int(max_shard_gb * 1024 * 1024 * 1024)
+
+    out_existed = out_root.exists()
+    if out_existed:
+        if not out_root.is_dir():
+            raise ValueError(f"Output path exists and is not a directory: {out_root}")
+        if any(out_root.iterdir()) and not force:
+            raise FileExistsError(
+                f"Output directory {out_root} is not empty (pass --force to replace it)"
+            )
 
     cfg, cfg_kind = _load_model_config(hf_root)
     backend = VTQEncoderBackend(lib_path=lib_path, gpu_ids=gpu_ids)
@@ -1320,8 +1427,20 @@ def convert_hf_checkpoint_to_vtq(
         resolved_arch = detect_architecture(cfg, cfg_kind, st) if arch == "auto" else arch
         if resolved_arch not in ADAPTERS:
             raise ValueError(f"Unsupported architecture {resolved_arch!r}; choose from {sorted(ADAPTERS.keys())}")
+        st.fp8_block_size = _extract_fp8_block_size(cfg, resolved_arch)
 
         arch_name, base_kvs, plans, n_layers = ADAPTERS[resolved_arch](hf_root, cfg, st)
+        if not plans:
+            raise ValueError(f"Adapter {resolved_arch!r} produced zero tensors for {hf_root}")
+        if "token_embd.weight" not in {p.name for p in plans}:
+            raise ValueError(f"Adapter {resolved_arch!r} missing required token_embd.weight for {hf_root}")
+
+        # Build base KVs before allocation so exact GGUF header/shard overhead enters --target-gb planning:
+        kvs_base_extra = list(base_kvs) + [
+            ("general.quantization_version", GGUF_TYPE_UINT32, 2),
+            ("vtq.format_version", GGUF_TYPE_STRING, "1.1"),
+            ("vtq.direct_hf_converter", GGUF_TYPE_BOOL, True),
+        ]
 
         # Assign target GGUF dtype per tensor:
         mixed_plan: MixedAllocationPlan | None = None
@@ -1334,66 +1453,86 @@ def convert_hf_checkpoint_to_vtq(
             tensor_scores = prof.get("tensor_scores", {})
             act_energies = prof.get("act_energy", {})
             min_tier_ov = prof.get("min_tiers", {})
-            pinned = prof.get("pinned_tiers", {})
+            raw_pinned = prof.get("pinned_tiers", {})
 
-            # Pair `blk.{l}.ffn_gate_exps.weight` + `blk.{l}.ffn_up_exps.weight` so fused MoE
-            # gate+up kernels always receive matching VTQ tiers within each layer:
+            # Pair `blk.{l}.ffn_gate_exps[.weight]` + `blk.{l}.ffn_up_exps[.weight]` so fused MoE
+            # gate+up kernels always receive matching VTQ tiers and reconciled protection/pin/min constraints:
             plan_map = {p.name: p for p in plans}
             paired_up_skip: set[str] = set()
             pair_members: dict[str, tuple[str, str]] = {}
             for p in plans:
-                if p.name.endswith(".ffn_gate_exps.weight"):
-                    up_name = p.name[: -len(".ffn_gate_exps.weight")] + ".ffn_up_exps.weight"
-                    if up_name in plan_map and plan_map[up_name].dims_gguf == p.dims_gguf:
-                        paired_up_skip.add(up_name)
-                        pair_members[p.name] = (p.name, up_name)
+                up_name = _gate_to_up_name(p.name)
+                if up_name is not None and up_name in plan_map and plan_map[up_name].dims_gguf == p.dims_gguf:
+                    paired_up_skip.add(up_name)
+                    pair_members[p.name] = (p.name, up_name)
 
+            reconciled_pinned: dict[str, int] = {}
             units: list[AllocUnit] = []
             for p in plans:
                 if p.name in paired_up_skip:
                     continue
                 is_pair = p.name in pair_members
                 up_p = plan_map[pair_members[p.name][1]] if is_pair else None
-                n_params = int(math.prod(p.dims_gguf)) if p.dims_gguf else 0
-                if up_p is not None:
-                    n_params += int(math.prod(up_p.dims_gguf)) if up_p.dims_gguf else 0
+                members = (p, up_p) if up_p is not None else (p,)
+                n_params = sum((int(math.prod(m.dims_gguf)) if m.dims_gguf else 0) for m in members)
 
-                role, is_prot, prot_dt = classify_tensor_role(p.name, p.dims_gguf, is_int_tensor=p.is_int)
-                if p.role_override:
-                    role = p.role_override
-                if p.force_protected:
-                    is_prot = True
-                if p.protected_dtype is not None:
-                    prot_dt = p.protected_dtype
+                # Evaluate protection, pinned_tiers, and min_tiers across BOTH members of any pair:
+                roles_m: list[str] = []
+                prots_m: list[bool] = []
+                prot_dts_m: list[int] = []
+                pins_m: list[int] = []
+                min_tiers_m: list[int] = []
+                for m in members:
+                    r_m, is_prot_m, prot_dt_m = classify_tensor_role(m.name, m.dims_gguf, is_int_tensor=m.is_int)
+                    if m.role_override:
+                        r_m = m.role_override
+                    if m.force_protected:
+                        is_prot_m = True
+                    if m.protected_dtype is not None:
+                        prot_dt_m = m.protected_dtype
+                    roles_m.append(r_m)
+                    prots_m.append(is_prot_m)
+                    prot_dts_m.append(prot_dt_m)
+                    if m.name in raw_pinned:
+                        pins_m.append(resolve_tier_id(raw_pinned[m.name]))
+                    if m.name in min_tier_ov:
+                        min_tiers_m.append(resolve_tier_id(min_tier_ov[m.name]))
+                    elif r_m in min_tier_ov:
+                        min_tiers_m.append(resolve_tier_id(min_tier_ov[r_m]))
+
+                role = roles_m[0]
+                is_prot = any(prots_m)
+                prot_dt = prot_dts_m[0]
+                if len(set(pins_m)) > 1:
+                    raise ValueError(
+                        f"Conflicting pinned_tiers for paired tensors {[m.name for m in members]}: {pins_m}"
+                    )
+                if pins_m and not is_prot:
+                    reconciled_pinned[p.name] = pins_m[0]
+
                 if is_prot:
                     sens = 1.0
                     allowed = (prot_dt,)
                 else:
-                    w_arr = None if p.name in tensor_scores else p.loader()
-                    sens = compute_weight_sensitivity(
-                        w_arr,
-                        role=role,
-                        layer=parse_layer_index(p.name),
-                        n_layers=n_layers,
-                        act_energy=act_energies.get(p.name),
-                        external_score=tensor_scores.get(p.name),
-                    )
-                    if up_p is not None:
-                        w_up = None if up_p.name in tensor_scores else up_p.loader()
-                        sens_up = compute_weight_sensitivity(
-                            w_up,
-                            role=role,
-                            layer=parse_layer_index(up_p.name),
+                    sens_vals: list[float] = []
+                    for m, r_m in zip(members, roles_m):
+                        lay_m = parse_layer_index(m.name)
+                        exp_score, exp_pop = aggregate_expert_sensitivity(m.name, lay_m, prof)
+                        ext_s = tensor_scores.get(m.name)
+                        if ext_s is None and exp_score is not None:
+                            ext_s = exp_score
+                        w_arr = None if ext_s is not None else m.loader()
+                        sens_vals.append(compute_weight_sensitivity(
+                            w_arr,
+                            role=r_m,
+                            layer=lay_m,
                             n_layers=n_layers,
-                            act_energy=act_energies.get(up_p.name),
-                            external_score=tensor_scores.get(up_p.name),
-                        )
-                        sens = 0.5 * (sens + sens_up)
-                    u_min = GGML_TYPE_VTQ_T2
-                    if p.name in min_tier_ov:
-                        u_min = resolve_tier_id(min_tier_ov[p.name])
-                    elif role in min_tier_ov:
-                        u_min = resolve_tier_id(min_tier_ov[role])
+                            act_energy=act_energies.get(m.name),
+                            expert_popularity=exp_pop,
+                            external_score=ext_s,
+                        ))
+                    sens = sum(sens_vals) / len(sens_vals)
+                    u_min = max(min_tiers_m, key=ggml_type_bpw) if min_tiers_m else GGML_TYPE_VTQ_T2
                     allowed = default_allowed_tiers_for_role(
                         role,
                         allow_q8_upgrade=allow_q8_upgrade,
@@ -1411,12 +1550,66 @@ def convert_hf_checkpoint_to_vtq(
                     allowed_tiers=allowed,
                 ))
 
-            mixed_plan = allocate_mixed_vtq_plan(
-                units,
-                target_bpw=target_bpw,
-                target_gb=target_gb,
-                pinned_tiers=pinned,
-            )
+            # Estimate exact GGUF header + shard alignment overhead (2-pass convergence for --target-gb):
+            kvs_for_est = kvs_base_extra + [
+                ("vtq.mixed_auto_alloc", GGUF_TYPE_BOOL, True),
+                ("vtq.effective_bpw", GGUF_TYPE_FLOAT32, 0.0),
+            ]
+            est_overhead = 0
+            unit_by_name = {u.name: u for u in units}
+            up_to_gate = {uk: gk for gk, (_, uk) in pair_members.items()}
+            if target_gb is not None:
+                # Pass 1: estimate overhead with valid minimum payload dtypes
+                dummy_recs = []
+                for p in plans:
+                    key_u = up_to_gate.get(p.name, p.name)
+                    u = unit_by_name[key_u]
+                    if u.protected:
+                        dt_init = u.protected_dtype
+                    elif key_u in reconciled_pinned:
+                        dt_init = reconciled_pinned[key_u]
+                    else:
+                        dt_init = min(u.allowed_tiers, key=ggml_type_bpw)
+                    ne_c = int(math.prod(p.dims_gguf)) if p.dims_gguf else 0
+                    dummy_recs.append({
+                        "name": p.name,
+                        "dims": list(p.dims_gguf),
+                        "ggml_type": dt_init,
+                        "nbytes": calc_tensor_nbytes(ne_c, dt_init),
+                    })
+                _, _, est_overhead = plan_sharded_gguf_layout(
+                    kvs_for_est, dummy_recs, max_shard_bytes=max_shard_bytes
+                )
+
+            for _ in range(3):
+                mixed_plan = allocate_mixed_vtq_plan(
+                    units,
+                    target_bpw=target_bpw,
+                    target_gb=target_gb,
+                    header_overhead_bytes=est_overhead if target_gb is not None else 0,
+                    pinned_tiers=reconciled_pinned,
+                )
+                if target_gb is None:
+                    break
+                cand_recs = []
+                for p in plans:
+                    key_u = up_to_gate.get(p.name, p.name)
+                    dt_c = mixed_plan.decisions[key_u].assigned_dtype
+                    ne_c = int(math.prod(p.dims_gguf)) if p.dims_gguf else 0
+                    cand_recs.append({
+                        "name": p.name,
+                        "dims": list(p.dims_gguf),
+                        "ggml_type": dt_c,
+                        "nbytes": calc_tensor_nbytes(ne_c, dt_c),
+                    })
+                _, _, actual_overhead = plan_sharded_gguf_layout(
+                    kvs_for_est, cand_recs, max_shard_bytes=max_shard_bytes
+                )
+                if actual_overhead == est_overhead:
+                    break
+                est_overhead = actual_overhead
+
+            assert mixed_plan is not None
             for p in plans:
                 if p.name in paired_up_skip:
                     continue
@@ -1472,53 +1665,61 @@ def convert_hf_checkpoint_to_vtq(
                 vtq_sqnrs.append(sqnr)
             return blob
 
-        prefix = model_prefix.strip() or f"{out_root.name}"
-        kvs_final = list(base_kvs) + [
-            ("general.quantization_version", GGUF_TYPE_UINT32, 2),
-            ("vtq.format_version", GGUF_TYPE_STRING, "1.1"),
-            ("vtq.direct_hf_converter", GGUF_TYPE_BOOL, True),
-        ]
+        kvs_final = list(kvs_base_extra)
         if auto_mixed_bpw and mixed_plan is not None:
             kvs_final.append(("vtq.mixed_auto_alloc", GGUF_TYPE_BOOL, True))
             kvs_final.append(("vtq.effective_bpw", GGUF_TYPE_FLOAT32, float(mixed_plan.effective_bpw)))
 
-        shard_paths = write_sharded_gguf(
-            out_root,
-            prefix,
-            kvs_final,
-            tensor_records,
-            _payload_fn,
-            max_shard_bytes=int(max_shard_gb * 1024 * 1024 * 1024),
-        )
+        # Stage all shards and vtq_manifest.json in a sibling temporary directory, then publish atomically:
+        out_root.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = out_root.parent / f".{out_root.name}.stage.{os.getpid()}"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=False, exist_ok=False)
+        try:
+            stage_shard_paths = write_sharded_gguf(
+                stage_dir,
+                prefix,
+                kvs_final,
+                tensor_records,
+                _payload_fn,
+                max_shard_bytes=max_shard_bytes,
+            )
 
-    total_params = sum(int(r["n_elems"]) for r in tensor_records)
-    total_payload_bytes = sum(int(r["nbytes"]) for r in tensor_records)
-    total_file_bytes = sum(p.stat().st_size for p in shard_paths)
+            total_params = sum(int(r["n_elems"]) for r in tensor_records)
+            total_payload_bytes = sum(int(r["nbytes"]) for r in tensor_records)
+            total_file_bytes = sum(p.stat().st_size for p in stage_shard_paths)
 
-    manifest: dict[str, Any] = {
-        "architecture": arch_name,
-        "format": "VTQ 1.1 (Direct HF Safetensors -> GGUF v3, Zero llama.cpp)",
-        "backend": "cuda" if backend.is_gpu else "cpu_numpy",
-        "mode": "auto_mixed_bpw" if auto_mixed_bpw else f"fixed_tier:{tier}",
-        "total_tensors": len(tensor_records),
-        "total_params": total_params,
-        "total_payload_bytes": total_payload_bytes,
-        "total_file_bytes": total_file_bytes,
-        "effective_bpw": round(total_payload_bytes * 8.0 / max(1, total_params), 4),
-        "tier_tensor_counts": tier_counts,
-        "vtq_sqnr_db": {
-            "count": len(vtq_sqnrs),
-            "mean_db": round(sum(vtq_sqnrs) / max(1, len(vtq_sqnrs)), 3) if vtq_sqnrs else 0.0,
-            "min_db": round(min(vtq_sqnrs), 3) if vtq_sqnrs else 0.0,
-            "max_db": round(max(vtq_sqnrs), 3) if vtq_sqnrs else 0.0,
-        },
-        "shards": [p.name for p in shard_paths],
-        "elapsed_sec": round(time.time() - t0, 3),
-    }
-    if mixed_plan is not None:
-        manifest["mixed_allocation"] = mixed_plan.to_report_dict()
+            manifest: dict[str, Any] = {
+                "architecture": arch_name,
+                "format": "VTQ 1.1 (Direct HF Safetensors -> GGUF v3, Zero llama.cpp)",
+                "backend": "cuda" if backend.is_gpu else "cpu_numpy",
+                "mode": "auto_mixed_bpw" if auto_mixed_bpw else f"fixed_tier:{tier}",
+                "total_tensors": len(tensor_records),
+                "total_params": total_params,
+                "total_payload_bytes": total_payload_bytes,
+                "total_file_bytes": total_file_bytes,
+                "effective_bpw": round(total_payload_bytes * 8.0 / max(1, total_params), 4),
+                "tier_tensor_counts": tier_counts,
+                "vtq_sqnr_db": {
+                    "count": len(vtq_sqnrs),
+                    "mean_db": round(sum(vtq_sqnrs) / max(1, len(vtq_sqnrs)), 3) if vtq_sqnrs else 0.0,
+                    "min_db": round(min(vtq_sqnrs), 3) if vtq_sqnrs else 0.0,
+                    "max_db": round(max(vtq_sqnrs), 3) if vtq_sqnrs else 0.0,
+                },
+                "shards": [p.name for p in stage_shard_paths],
+                "elapsed_sec": round(time.time() - t0, 3),
+            }
+            if mixed_plan is not None:
+                manifest["mixed_allocation"] = mixed_plan.to_report_dict()
 
-    (out_root / "vtq_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            (stage_dir / "vtq_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+            _publish_staged_dir(stage_dir, out_root, existed=out_existed)
+        finally:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+
+    shard_paths = [out_root / name for name in manifest["shards"]]
     if verbose:
         print(
             f"[VTQ-HF] Converted {arch_name} ({len(tensor_records)} tensors, "
@@ -1546,6 +1747,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--gpus", default="0", help="Comma-separated GPU IDs when --lib is provided")
     ap.add_argument("--max-shard-gb", type=float, default=32.0, help="Maximum GGUF shard size in GiB (default: 32.0)")
     ap.add_argument("--model-prefix", default="", help="Optional output GGUF filename prefix (default: out-dir name)")
+    ap.add_argument("--force", action="store_true", help="Replace an existing non-empty output directory")
     args = ap.parse_args(list(argv) if argv is not None else None)
 
     gpu_ids = [int(x.strip()) for x in args.gpus.split(",") if x.strip()]
@@ -1564,6 +1766,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         gpu_ids=gpu_ids,
         max_shard_gb=args.max_shard_gb,
         model_prefix=args.model_prefix,
+        force=bool(args.force),
     )
 
 

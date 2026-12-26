@@ -109,12 +109,18 @@ def _encode_synthetic_mxfp4(rng: np.random.Generator, shape: tuple[int, ...]) ->
 
 
 def _encode_synthetic_fp8_32x32(rng: np.random.Generator, m: int, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Generate `(fp8_u8, scale_ue8m0, reference_f32)` with 32x32 block scaling."""
+    """Generate `(fp8_u8, scale_ue8m0, reference_f32)` with exact 32x32 block indexing."""
     # Avoid NaN codes 0x7F and 0xFF:
     fp8 = rng.integers(0, 256, size=(m, k), dtype=np.uint8)
     fp8 = np.where((fp8 & 0x7F) == 0x7F, np.uint8(0x38), fp8)
     sc = rng.integers(120, 127, size=(math.ceil(m / 32), math.ceil(k / 32)), dtype=np.uint8)
-    ref = dequant_fp8_e4m3_to_f32(fp8, sc)
+    # Independent reference computation using explicit (r // 32, c // 32) block indexing:
+    base = dequant_fp8_e4m3_to_f32(fp8, None)
+    sc_f32 = np.ldexp(np.ones_like(sc, dtype=np.float32), sc.astype(np.int32) - 127)
+    ref = np.empty((m, k), dtype=np.float32)
+    for r in range(m):
+        for c in range(k):
+            ref[r, c] = base[r, c] * sc_f32[r // 32, c // 32]
     return fp8, sc, ref
 
 
@@ -937,6 +943,213 @@ class TestSensitivityAutoMixedAllocator(unittest.TestCase):
         )
         for flag in ("--tier", "--auto-mixed-bpw", "--target-bpw", "--target-gb", "--sensitivity-json", "--exec-serving"):
             self.assertIn(flag, proc.stdout)
+
+    def test_v11_review_gate_regressions(self) -> None:
+        from vtq_hf_common import SafetensorsIndex, VTQEncoderBackend, validate_model_prefix
+        from convert_hf_to_vtq import _parse_mistral5_blocks, _plan_deepseek_v41, _plan_gemma4, _plan_hy_v4_flash, _plan_qwen4exp
+
+        # 1. P0 #1: --model-prefix rejects absolute paths, drives, and separators
+        for bad_pref in ("../escape", "sub/dir", "sub\\dir", "D:\\models\\master", "/tmp/evil", "."):
+            with self.assertRaises(ValueError):
+                validate_model_prefix(bad_pref)
+        self.assertEqual(validate_model_prefix("safe_model-v1.1"), "safe_model-v1.1")
+
+        # 2. P1 #2: MXFP4 scales shape mismatch rejected before ctypes/dequant
+        backend = VTQEncoderBackend(lib_path=None)
+        with self.assertRaises(ValueError):
+            backend.encode_vtq_mxfp4(np.zeros((2, 64), dtype=np.uint8), np.full((1, 4), 127, dtype=np.uint8), vma.GGML_TYPE_VTQ_T4)
+
+        # 3. P1 #9 & #10: I8 MXFP4 + F8_E8M0 scale + FP8 32x32 incomplete trailing block (48x128)
+        rng = np.random.default_rng(2026)
+        fp8_48, sc_48, ref_48 = _encode_synthetic_fp8_32x32(rng, 48, 128)
+        got_48 = dequant_fp8_e4m3_to_f32(fp8_48, sc_48, block_shape=(32, 32))
+        np.testing.assert_allclose(got_48, ref_48, rtol=0.0, atol=0.0)
+        # Also test inferred 32x32 without explicit block_shape:
+        got_48_inf = dequant_fp8_e4m3_to_f32(fp8_48, sc_48)
+        np.testing.assert_allclose(got_48_inf, ref_48, rtol=0.0, atol=0.0)
+
+        with _make_temp_dir() as td:
+            d_i8 = Path(td) / "i8_mx"
+            d_i8.mkdir()
+            packed_i8 = np.full((2, 64), 0x21, dtype=np.int8)
+            sc_e8m0 = np.full((2, 4), 127, dtype=np.uint8)
+            write_safetensors(d_i8 / "model.safetensors", {
+                "w.weight": ("I8", packed_i8),
+                "w.scale": ("F8_E8M0", sc_e8m0),
+            })
+            with SafetensorsIndex(d_i8) as st:
+                self.assertTrue(st.is_mxfp4("w.weight"))
+                self.assertEqual(st.logical_shape("w.weight"), (2, 128))
+                arr = st.read_f32("w.weight")
+                self.assertEqual(arr.shape, (2, 128))
+                self.assertAlmostEqual(float(arr[0, 0]), 0.5)
+                self.assertAlmostEqual(float(arr[0, 1]), 1.0)
+
+            # 4. P1 #7: Mistral-5 official hybrid pattern with consecutive attention (`M-M-M*EM`)
+            blocks = _parse_mistral5_blocks("M-M-M*EM")
+            self.assertEqual(blocks, [(0, "M", 1, "-"), (2, "M", 3, "-"), (4, "M", None, None), (5, "*", 6, "E"), (7, "M", None, None)])
+
+            # 5. P1 #5 & #6 & #8 & #11: Nested text_config (Hy4.1 w/ string indexer_types, DS4.1),
+            #    Gemma-4 null fields, Qwen4 indexer_n_heads/ple_layer_ids/ngram_embedding.shard_*, Tekken merges + pad rank
+            d_tk = Path(td) / "tekken_check"
+            d_tk.mkdir()
+            _write_minimal_tekken(d_tk, 32)
+            from vtq_hf_common import load_hf_tokenizer_kvs
+            tk_kvs = dict((k, v) for k, _, v in load_hf_tokenizer_kvs(d_tk, vocab_size=32))
+            self.assertEqual(tk_kvs["tokenizer.ggml.padding_token_id"], 3)
+            self.assertIn("tokenizer.ggml.merges", tk_kvs)
+            self.assertGreater(len(tk_kvs["tokenizer.ggml.merges"][1]), 0)
+
+            # Gemma-4 Dense with explicit JSON nulls (E2B / 31B schema):
+            d_g4 = Path(td) / "g4_null"
+            d_g4.mkdir()
+            D, FF, V = 128, 128, 32
+            (d_g4 / "config.json").write_text(json.dumps({
+                "model_type": "gemma4",
+                "num_hidden_layers": 1,
+                "hidden_size": D,
+                "vocab_size": V,
+                "intermediate_size": FF,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "num_global_key_value_heads": None,
+                "num_experts": None,
+                "top_k_experts": None,
+                "moe_intermediate_size": None,
+                "tie_word_embeddings": True,
+            }), encoding="utf-8")
+            write_safetensors(d_g4 / "model.safetensors", {
+                "model.embed_tokens.weight": ("BF16", f32_to_bf16_u16(np.zeros((V, D), dtype=np.float32))),
+                "model.norm.weight": np.ones(D, dtype=np.float32),
+                "model.layers.0.input_layernorm.weight": np.ones(D, dtype=np.float32),
+                "model.layers.0.self_attn.q_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, D), dtype=np.float32))),
+                "model.layers.0.self_attn.k_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, D), dtype=np.float32))),
+                "model.layers.0.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((D, 128), dtype=np.float32))),
+                "model.layers.0.pre_feedforward_layernorm.weight": np.ones(D, dtype=np.float32),
+                "model.layers.0.mlp.gate_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((FF, D), dtype=np.float32))),
+                "model.layers.0.mlp.up_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((FF, D), dtype=np.float32))),
+                "model.layers.0.mlp.down_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((D, FF), dtype=np.float32))),
+                "model.layers.0.layer_scalar": np.array([1.0], dtype=np.float32),
+            })
+            out_g4 = Path(td) / "out_g4_null"
+            mf_g4 = convert_hf_checkpoint_to_vtq(d_g4, out_g4, arch="auto", tier="4.1bpw", verbose=False)
+            # P1 #3: verify last-tensor 32-byte alignment padding on trailing 4-byte F32 layer_scalar!
+            g4_gguf = out_g4 / mf_g4["shards"][0]
+            self.assertEqual(g4_gguf.stat().st_size % 32, 0)
+            read_gguf_file(g4_gguf)
+
+            # P1 #4: missing required embed_tokens MUST raise ValueError
+            d_missing = Path(td) / "g4_missing_embed"
+            d_missing.mkdir()
+            (d_missing / "config.json").write_text((d_g4 / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
+            write_safetensors(d_missing / "model.safetensors", {"model.norm.weight": np.ones(D, dtype=np.float32)})
+            with self.assertRaises(ValueError):
+                convert_hf_checkpoint_to_vtq(d_missing, Path(td) / "out_missing", arch="gemma4", verbose=False)
+
+            # P1 #12 & #14 & #15: pinned_tiers keeps protected=False + pinned=True, fixed_nbytes honors Q4_K bytes,
+            # expert_scores/popularity aggregate cleanly
+            u_prot = vma.AllocUnit("prot_q4k", 1024, "protected", 0, True, vma.GGML_TYPE_BF16, 1.0, (vma.GGML_TYPE_BF16,), fixed_nbytes=576)
+            u_pin = vma.AllocUnit("blk.0.ffn_down_exps.weight", 4096, "moe_down", 0, False, vma.GGML_TYPE_BF16, 2.0, vma.VTQ_TIER_IDS)
+            p_res = vma.allocate_mixed_vtq_plan([u_prot, u_pin], target_bpw=3.5, pinned_tiers={"blk.0.ffn_down_exps.weight": "VTQ_T3"})
+            self.assertTrue(p_res.decisions["prot_q4k"].protected)
+            self.assertEqual(p_res.decisions["prot_q4k"].nbytes, 576)
+            self.assertFalse(p_res.decisions["blk.0.ffn_down_exps.weight"].protected)
+            self.assertTrue(p_res.decisions["blk.0.ffn_down_exps.weight"].pinned)
+            self.assertEqual(p_res.decisions["blk.0.ffn_down_exps.weight"].assigned_dtype, vma.GGML_TYPE_VTQ_T3)
+
+            agg_s, agg_p = vma.aggregate_expert_sensitivity(
+                "blk.0.ffn_down_exps.weight", 0,
+                {"expert_scores": {"blk.0.ffn_down_exps.weight": [100.0, 1.0]}, "expert_popularity": {"0": [0.9, 0.1]}},
+            )
+            self.assertIsNotNone(agg_s)
+            self.assertGreater(agg_s, 80.0)
+            self.assertAlmostEqual(agg_p, 0.5)
+
+            # P1 #5: Hy4.1 nested text_config + string indexer_types ("full", "swa")
+            d_hy = Path(td) / "hy_nested"
+            d_hy.mkdir()
+            hy_cfg = {
+                "architectures": ["HyV4FlashForConditionalGeneration"],
+                "text_config": {
+                    "model_type": "hy_v4_flash",
+                    "num_hidden_layers": 1,
+                    "hidden_size": 128,
+                    "vocab_size": 32,
+                    "intermediate_size": 128,
+                    "first_k_dense_replace": 1,
+                    "q_lora_rank": 128,
+                    "kv_lora_rank": 128,
+                    "qk_nope_head_dim": 32,
+                    "qk_rope_head_dim": 32,
+                    "v_head_dim": 32,
+                    "num_attention_heads": 2,
+                    "indexer_types": ["full"],
+                },
+            }
+            write_safetensors(d_hy / "model.safetensors", {
+                "model.embed_tokens.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
+                "model.norm.weight": np.ones(128, dtype=np.float32),
+                "model.layers.0.input_layernorm.weight": np.ones(128, dtype=np.float32),
+                "model.layers.0.self_attn.q_a_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.q_b_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": ("BF16", f32_to_bf16_u16(np.zeros((160, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.0.mlp.gate_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.0.mlp.up_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.0.mlp.down_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+            })
+            with SafetensorsIndex(d_hy) as st_hy:
+                _, hy_kvs, hy_plans, _ = _plan_hy_v4_flash(d_hy, hy_cfg, st_hy)
+                hy_kv_map = dict((k, v) for k, _, v in hy_kvs)
+                self.assertEqual(hy_kv_map["hy_v4_flash.attention.indexer.types"][1], [1])
+                self.assertGreater(len(hy_plans), 0)
+
+            # P1 #8: Qwen4 indexer_n_heads, ple_layer_ids, ngram_embedding.shard_0/1
+            d_q4 = Path(td) / "q4_official"
+            d_q4.mkdir()
+            q4_cfg = {
+                "model_type": "qwen4_moe",
+                "num_hidden_layers": 1,
+                "hidden_size": 128,
+                "vocab_size": 32,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 32,
+                "indexer_n_heads": 4,
+                "ple_layer_ids": [0],
+                "compress_ratios": [4],
+                "num_experts": 2,
+                "moe_intermediate_size": 128,
+            }
+            write_safetensors(d_q4 / "model.safetensors", {
+                "model.embed_tokens.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
+                "model.norm.weight": np.ones(128, dtype=np.float32),
+                "model.ngram_embedding.shard_1": ("BF16", f32_to_bf16_u16(np.ones((16, 128), dtype=np.float32))),
+                "model.ngram_embedding.shard_0": ("BF16", f32_to_bf16_u16(np.zeros((16, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.q_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.k_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.v_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, 128), dtype=np.float32))),
+                "model.layers.0.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+            })
+            with SafetensorsIndex(d_q4) as st_q4:
+                _, q4_kvs, q4_plans, _ = _plan_qwen4exp(d_q4, q4_cfg, st_q4)
+                q4_kv_map = dict((k, v) for k, _, v in q4_kvs)
+                self.assertEqual(q4_kv_map["qwen4exp.attention.indexer.head_count"], 4)
+                self.assertEqual(q4_kv_map["qwen4exp.ple.layers"][1], [0])
+                ple_plan = next(p for p in q4_plans if p.name == "per_layer_token_embd.weight")
+                self.assertEqual(ple_plan.dims_gguf, (128, 32))
+                ple_arr = ple_plan.loader()
+                # Verify numeric shard order: shard_0 (zeros) precedes shard_1 (ones)
+                self.assertEqual(float(ple_arr[0, 0]), 0.0)
+                self.assertEqual(float(ple_arr[16, 0]), 1.0)
+
+            # P1 #16: --target-gb accounts for exact GGUF header + alignment overhead
+            out_gb = Path(td) / "out_g4_gb"
+            mf_gb = convert_hf_checkpoint_to_vtq(
+                d_g4, out_gb, arch="gemma4", auto_mixed_bpw=True, target_gb=0.00012, verbose=False
+            )
+            if mf_gb["mixed_allocation"]["budget_feasible"]:
+                self.assertLessEqual(mf_gb["total_file_bytes"], 120_000)
 
 
 if __name__ == "__main__":

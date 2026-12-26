@@ -4469,42 +4469,59 @@ def main():
             prof = vma.load_sensitivity_json(args.sensitivity_json) if args.sensitivity_json else {}
             tensor_scores = prof.get("tensor_scores", {})
             act_energies = prof.get("act_energy", {})
-            pinned = prof.get("pinned_tiers", {})
+            min_tier_ov = prof.get("min_tiers", {})
+            raw_pinned = prof.get("pinned_tiers", {})
             n_layers_est = max((vma.parse_layer_index(str(t["name"])) for t in tensors), default=-1) + 1
 
             t_by_name = {t["name"]: t for t in tensors}
             paired_up_skip: set[str] = set()
             pair_members: dict[str, tuple[str, str]] = {}
             for t in tensors:
-                role_s = _canonical_tensor_role(str(t["name"]))
+                tname = str(t["name"])
+                role_s = _canonical_tensor_role(tname)
                 if role_s.endswith(".ffn_gate_exps"):
-                    up_cand = role_s[: -len(".ffn_gate_exps")] + ".ffn_up_exps.weight"
-                    if up_cand in t_by_name and tuple(t_by_name[up_cand]["dims"]) == tuple(t["dims"]):
-                        paired_up_skip.add(up_cand)
-                        pair_members[t["name"]] = (t["name"], up_cand)
+                    stem = role_s[: -len(".ffn_gate_exps")]
+                    up_cands = (f"{stem}.ffn_up_exps.weight", f"{stem}.ffn_up_exps") if tname.endswith(".weight") else (f"{stem}.ffn_up_exps", f"{stem}.ffn_up_exps.weight")
+                    for up_cand in up_cands:
+                        if up_cand in t_by_name and tuple(t_by_name[up_cand]["dims"]) == tuple(t["dims"]):
+                            paired_up_skip.add(up_cand)
+                            pair_members[tname] = (tname, up_cand)
+                            break
 
+            reconciled_pinned: dict[str, int] = {}
             alloc_units = []
+            preserved_out_types: dict[str, int] = {}
             for t in tensors:
-                if t["name"] in paired_up_skip:
+                tname = str(t["name"])
+                if tname in paired_up_skip:
                     continue
-                is_pair = t["name"] in pair_members
-                up_t = t_by_name[pair_members[t["name"]][1]] if is_pair else None
-                n_params = int(math.prod(t["dims"])) if t["dims"] else 0
-                if up_t is not None:
-                    n_params += int(math.prod(up_t["dims"])) if up_t["dims"] else 0
+                is_pair = tname in pair_members
+                up_t = t_by_name[pair_members[tname][1]] if is_pair else None
+                members = (t, up_t) if up_t is not None else (t,)
+                n_params = sum((int(math.prod(m["dims"])) if m["dims"] else 0) for m in members)
+                orig_nbytes = sum(ggml_nbytes(m["dims"], m["type"]) for m in members)
 
-                is_moe = (_is_moe_gu_tensor(t["name"]) or _is_moe_dn_tensor(t["name"]))
-                can_vtq = (
-                    is_moe
-                    and not _matches_preserve_prefix(t["name"], preserve_prefixes)
-                    and bool(t["dims"])
-                    and (t["dims"][0] % 128 == 0)
-                    and (t["type"] in ENCODABLE_SRC_TYPES)
+                any_preserved_prefix = any(_matches_preserve_prefix(m["name"], preserve_prefixes) for m in members)
+                all_can_vtq = all(
+                    (_is_moe_gu_tensor(m["name"]) or _is_moe_dn_tensor(m["name"]))
+                    and not _matches_preserve_prefix(m["name"], preserve_prefixes)
+                    and bool(m["dims"])
+                    and (m["dims"][0] % 128 == 0)
+                    and (m["type"] in ENCODABLE_SRC_TYPES)
+                    for m in members
                 )
-                layer_idx = vma.parse_layer_index(str(t["name"]))
-                if not can_vtq:
+                layer_idx = vma.parse_layer_index(tname)
+
+                # For --target-bpw (trunk BPW scope), exclude --preserve-prefix tensors from budget calculation
+                # so preserved blocks (e.g. embedded MTP) never eat into the trunk BPW target:
+                if args.target_bpw is not None and any_preserved_prefix:
+                    for m in members:
+                        preserved_out_types[str(m["name"])] = int(m["type"])
+                    continue
+
+                if not all_can_vtq:
                     alloc_units.append(vma.AllocUnit(
-                        name=t["name"],
+                        name=tname,
                         n_params=n_params,
                         role="protected",
                         layer=layer_idx,
@@ -4512,44 +4529,76 @@ def main():
                         protected_dtype=t["type"] if t["type"] in vma.TIER_META else vma.GGML_TYPE_BF16,
                         sensitivity=1.0,
                         allowed_tiers=(t["type"] if t["type"] in vma.TIER_META else vma.GGML_TYPE_BF16,),
+                        fixed_nbytes=orig_nbytes,
                     ))
                 else:
-                    role_k = "moe_down" if _is_moe_dn_tensor(t["name"]) else "moe_gate_up"
-                    sens = vma.compute_weight_sensitivity(
-                        None,
-                        role=role_k,
-                        layer=layer_idx,
-                        n_layers=max(1, n_layers_est),
-                        act_energy=act_energies.get(t["name"]),
-                        external_score=tensor_scores.get(t["name"]),
+                    role_k = "moe_down" if _is_moe_dn_tensor(tname) else "moe_gate_up"
+                    pins_m: list[int] = []
+                    min_tiers_m: list[int] = []
+                    sens_vals: list[float] = []
+                    for m in members:
+                        mname = str(m["name"])
+                        if mname in raw_pinned:
+                            pins_m.append(vma.resolve_tier_id(raw_pinned[mname]))
+                        if mname in min_tier_ov:
+                            min_tiers_m.append(vma.resolve_tier_id(min_tier_ov[mname]))
+                        elif role_k in min_tier_ov:
+                            min_tiers_m.append(vma.resolve_tier_id(min_tier_ov[role_k]))
+                        exp_score, exp_pop = vma.aggregate_expert_sensitivity(mname, layer_idx, prof)
+                        ext_s = tensor_scores.get(mname)
+                        if ext_s is None and exp_score is not None:
+                            ext_s = exp_score
+                        sens_vals.append(vma.compute_weight_sensitivity(
+                            None,
+                            role=role_k,
+                            layer=layer_idx,
+                            n_layers=max(1, n_layers_est),
+                            act_energy=act_energies.get(mname),
+                            expert_popularity=exp_pop,
+                            external_score=ext_s,
+                        ))
+                    if len(set(pins_m)) > 1:
+                        raise ValueError(
+                            f"Conflicting pinned_tiers for paired tensors {[m['name'] for m in members]}: {pins_m}"
+                        )
+                    if pins_m:
+                        reconciled_pinned[tname] = pins_m[0]
+                    u_min = max(min_tiers_m, key=vma.ggml_type_bpw) if min_tiers_m else vma.GGML_TYPE_VTQ_T2
+                    allowed_t = vma.default_allowed_tiers_for_role(
+                        role_k,
+                        allow_q8_upgrade=False,
+                        min_tier=u_min,
+                        max_tier=vma.GGML_TYPE_VTQ_T5,
                     )
                     alloc_units.append(vma.AllocUnit(
-                        name=t["name"],
+                        name=tname,
                         n_params=n_params,
                         role=role_k,
                         layer=layer_idx,
                         protected=False,
                         protected_dtype=t["type"],
-                        sensitivity=sens,
-                        allowed_tiers=vma.VTQ_TIER_IDS,
+                        sensitivity=sum(sens_vals) / len(sens_vals),
+                        allowed_tiers=allowed_t,
                     ))
 
             mplan = vma.allocate_mixed_vtq_plan(
                 alloc_units,
                 target_bpw=args.target_bpw,
                 target_gb=args.target_gb,
-                pinned_tiers=pinned,
+                pinned_tiers=reconciled_pinned,
             )
             mixed_plan_report = mplan.to_report_dict()
-            out_type_map: dict[str, int] = {}
+            out_type_map: dict[str, int] = dict(preserved_out_types)
             for t in tensors:
-                if t["name"] in paired_up_skip:
+                tname = str(t["name"])
+                if tname in paired_up_skip or tname in out_type_map:
                     continue
-                dec = mplan.decisions[t["name"]]
+                dec = mplan.decisions[tname]
                 assigned = t["type"] if dec.protected else dec.assigned_dtype
-                out_type_map[t["name"]] = assigned
-                if t["name"] in pair_members:
-                    out_type_map[pair_members[t["name"]][1]] = assigned
+                out_type_map[tname] = assigned
+                if tname in pair_members:
+                    up_name = pair_members[tname][1]
+                    out_type_map[up_name] = t_by_name[up_name]["type"] if dec.protected else dec.assigned_dtype
 
             for t in tensors:
                 out_t = out_type_map[t["name"]]

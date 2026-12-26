@@ -79,7 +79,7 @@ python3 tools/convert_hf_to_vtq.py \
 
 ### 4. 感度認識型混合精度自動割り当て器 (`--auto-mixed-bpw`)
 
-`--target-bpw` または `--target-gb` 予算から、レイヤー別・エキスパート別の混合 VTQ レシピ（`VTQ_T2..VTQ_T5`、例: `422B VTQ-mixed-160g`）を自動合成します。正規化層・バイアス・ルータ・埋め込み・`lm_head`・ハイパーコネクション/ワイド残差制御重み・128 非整列テンソルを厳格に保護しつつ、同一レイヤーの `ffn_gate_exps`/`ffn_up_exps` ペアのティア一致を保証します。
+`--target-bpw` または `--target-gb` 予算から、レイヤー別・テンソル別の混合 VTQ レシピ（`VTQ_T2..VTQ_T5`、例: `422B VTQ-mixed-160g`；オプションのエキスパート別 `expert_scores`/`expert_popularity` プロファイルは各 3D MoE テンソルへ集約反映）を自動合成します。正規化層・バイアス・ルータ・埋め込み・`lm_head`・ハイパーコネクション/ワイド残差制御重み・128 非整列テンソルを厳格に保護しつつ、同一レイヤーの `ffn_gate_exps`/`ffn_up_exps` ペアのティア一致を保証します。
 
 ```bash
 # HF safetensors から 160 GB 目標の混合精度 VTQ チェックポイントを自動合成
