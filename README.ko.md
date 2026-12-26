@@ -1,20 +1,20 @@
-# VTQ — Volta Tensor-Core 격자 양자화 (`sm_70`)
+# VTQ — Tensor-Core 격자 양자화 (`sm_70` – `sm_120`)
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
-  <a href="FORMAT.ko.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%28FORMAT.ko.md%29-2563EB.svg" alt="Spec VTQ 1.0" /></a>
-  <a href="#빌드-및-빠른-시작"><img src="https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg" alt="Target Volta sm_70" /></a>
+  <a href="FORMAT.ko.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%2F%201.1%20%28FORMAT.ko.md%29-2563EB.svg" alt="Spec VTQ 1.0 / 1.1" /></a>
+  <a href="#빌드-및-빠른-시작"><img src="https://img.shields.io/badge/CUDA%20Archs-sm__70%20%7C%2075%20%7C%2080%20%7C%2086%20%7C%2089%20%7C%20120-76B900.svg" alt="CUDA Archs sm_70 to sm_120" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-yellow.svg" alt="Apache-2.0" /></a>
 </p>
 
-**VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 전용으로 제1원리부터 클린룸 설계된 가중치 양자화 포맷입니다.
+**VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 전용으로 제1원리부터 클린룸 설계되었으며, **VTQ 1.1**에서 최신 CUDA 아키텍처(**`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120` / `sm_120a`**) 전반으로 확장되면서 VTQ 1.0 `VTQ_T2..VTQ_T5` 규격(GGUF 타입 `64..69`)과 100% 비트 일치(bit-exact) 호환을 유지합니다.
 
-헤더 온리 C++17/CUDA `sm_70` 디코더 라이브러리와 멀티 GPU GGUF v3 변환 엔진을 함께 제공합니다.
+헤더 온리 C++17/CUDA 디코더 라이브러리, 제로스택(`STACK:0`, `LOCAL:0`) 멀티 아키텍처 CUDA 인코더 라이브러리, `llama.cpp` 의존성 없는 5개 모델 계열 직접 HuggingFace `safetensors` → VTQ GGUF v3 변환기, 그리고 민감도 기반 혼합 정밀도 자동 할당기(`--auto-mixed-bpw`)를 함께 제공합니다.
 
-**빠른 이동:** [빌드 · 빠른 시작](#빌드-및-빠른-시작) · [왜 VTQ인가?](#설계-배경-왜-vtq인가) · [포맷 구성표](#포맷-구성표-gguf-band-6469) · [GGUF 품질 대응표](#용량-대비-품질-우위-표준-gguf-대응표) · [V100 실측 비교](#volta-sm_70-실측-비교-vtq-51-vs-fitq-51) · [포맷 명세 (`FORMAT.ko.md`)](FORMAT.ko.md)
+**빠른 이동:** [빌드 · 빠른 시작](#빌드-및-빠른-시작) · [직접 HF 변환기](#3-직접-huggingface-safetensors--vtq-gguf-v3-변환-llamacpp-불필요) · [자동 혼합 BPW](#4-민감도-기반-혼합-정밀도-자동-할당기---auto-mixed-bpw) · [왜 VTQ인가?](#설계-배경-왜-vtq인가) · [포맷 구성표](#포맷-구성표-gguf-band-6469) · [GGUF 품질 대응표](#용량-대비-품질-우위-표준-gguf-대응표) · [V100 실측 비교](#volta-sm_70-실측-비교-vtq-51-vs-fitq-51) · [포맷 명세 (`FORMAT.ko.md`)](FORMAT.ko.md)
 
 ---
 
@@ -24,35 +24,88 @@
 
 ```bash
 python3 python/vtq_codec.py --self-test
+python3 -m unittest discover -s tests -p "test_*.py" -v
 
-cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF
+cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF -DVTQ_WERROR=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### 2. Volta `sm_70` CUDA 인코더 라이브러리 및 GPU 셀프 테스트
+### 2. 멀티 아키텍처 CUDA 인코더 라이브러리 (`sm_70;75;80;86;89;120` / `120a`)
 
-`libvtq_enc.so`는 `extern "C"` ABI로 `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_f32_ldlq`를 제공합니다.
+`libvtq_enc.so`는 `extern "C"` ABI로 `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_mxfp4`, `vtq128_encode_f32_ldlq`를 제공합니다. 모든 커널이 6개 아키텍처 전반에서 경고 0건(`-DVTQ_WERROR=ON`) 및 `STACK:0`, `LOCAL:0`으로 컴파일됩니다.
 
 ```bash
-# Make 사용 시
-make all
-./vtq_enc_test 0
-
-# 또는 CMake 사용 시
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=70
+# CMake 사용 시 (기본값으로 6개 아키텍처 전체 빌드: 70;75;80;86;89;120)
+cmake -S . -B build -DVTQ_CUDA_ARCHS="70;75;80;86;89;120" -DVTQ_WERROR=ON
 cmake --build build --parallel
 ./build/vtq_enc_test 0
+
+# Blackwell 아키텍처 가속 타깃 포함 (sm_120a)
+cmake -S . -B build-120a -DVTQ_CUDA_ARCHS="70;75;80;86;89;120a" -DVTQ_WERROR=ON
+cmake --build build-120a --parallel
+
+# 또는 Make 사용 시 (기본값 VTQ_CUDA_ARCHS="70 75 80 86 89 120", 단일 지정 CUDA_ARCH=sm_70 하위 호환)
+make all
+./vtq_enc_test 0
 ```
 
-### 3. `BF16` / `FP16` / `Q8_0` GGUF 마스터 → 멀티 샤드 `VTQ 1.0` 변환
+### 3. 직접 HuggingFace `safetensors` → `VTQ` GGUF v3 변환 (`llama.cpp` 불필요)
 
-첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 샤드를 자동 탐색해 낮은 호스트 RAM 점유율로 스트리밍 변환합니다.
+`tools/convert_hf_to_vtq.py`는 단일 또는 분할 HuggingFace / 네이티브 `safetensors`(`BF16`, `FP16`, `FP32`, `FP8 E4M3FN` + 블록 스케일, OCP `MXFP4` E2M1 + UE8M0)를 `llama.cpp`나 PyTorch 없이 분할 VTQ GGUF v3로 직접 변환합니다. `--lib ./libvtq_enc.so --gpus 0,1,...`를 전달하면 멀티 GPU CUDA 인코딩을 사용하고, `--lib`를 생략하면 비트 일치 CPU 전용 NumPy 백엔드를 사용합니다.
+
+| `--arch` | 모델 계열 | 지원되는 핵심 네이티브 구조 |
+| :--- | :--- | :--- |
+| `qwen4exp` | **Qwen4-35B-A3B** / Qwen3.8-Flash-Next | 하이브리드 GDN(`-exp(A_log)`) + QSA + Indexer + HyperConnections + 3D MoE + PLE |
+| `hy_v4_flash` | **Hy4.1-flash** | 하이브리드 Gated-MLA(DSA/SWA), `kv_b_proj` → `attn_k_b`/`attn_v_b` 분리, iHC, LatentMoE, Engram |
+| `mistral5` | **Mistral-5** (`Nano-95B` & `Flash-422B`) | `params.json`/`config.json`, `tekken.json`, GDP + DSA + WideRes, 균일 및 비정형 죽은 뉴런 프루닝 `ffn_exp_ff`(128 정렬) + MXFP4 |
+| `deepseek_v41` | **DeepSeek-V4.1** (`ds41`) | CSA2 + mHC + FP8 32×32 밀집 투영 + MXFP4/BF16 라우팅 MoE(`w1/w3/w2`) + Engram |
+| `gemma4` | **Gemma-4** (`26B-A4B` MoE & Dense) | SWA + Global `K==V`(`v_proj` 생략), 비례 RoPE, 직접 RMSNorm, 라우터/전문가 스케일, `layer_scalar` |
+
+```bash
+# 아키텍처 자동 감지 후 HF safetensors에서 직접 변환 (GPU 가속)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# CPU 전용 비트 일치 변환 (--lib 생략)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-4.1bpw \
+  --arch auto --tier 4.1bpw
+```
+
+### 4. 민감도 기반 혼합 정밀도 자동 할당기 (`--auto-mixed-bpw`)
+
+`--target-bpw` 또는 `--target-gb` 예산만으로 레이어·텐서별 혼합 VTQ 레시피(`VTQ_T2..VTQ_T5`, 예: `422B VTQ-mixed-160g`; 선택형 전문가별 `expert_scores`/`expert_popularity` 프로파일은 각 3D MoE 텐서 단위로 집계 반영)를 자동 합성합니다. 노름·바이어스·라우터·임베딩·`lm_head`·하이퍼커넥션/와이드레지듀얼 제어 가중치·비128정렬 텐서는 엄격히 보호하며, 쌍을 이루는 `ffn_gate_exps`/`ffn_up_exps`의 티어 일치를 보장합니다.
+
+```bash
+# HF safetensors에서 160 GB 목표 혼합 정밀도 VTQ 체크포인트 자동 합성
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/Mistral5-Flash-422B \
+  --out-dir /path/to/Mistral5-Flash-422B-VTQ-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 선택형 활성화/헤시안 민감도 JSON 프로파일을 함께 사용해 목표 BPW로 할당
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+```
+
+### 5. 기존 `BF16` / `FP16` / `Q8_0` GGUF 마스터 → 버전형 멀티 샤드 `VTQ` 변환
+
+첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 샤드를 자동 탐색해 낮은 호스트 RAM 점유율로 스트리밍 변환합니다(기존 `--tier` 수동 옵션 및 `--auto-mixed-bpw --target-bpw/--target-gb` 모두 지원).
 
 ```bash
 python3 tools/convert_qwen4_vtq.py \
   --src /path/to/model-BF16-00001-of-00004.gguf \
-  --lib ./libvtq_enc.so \
+  --lib ./build/libvtq_enc.so \
   --out-dir /path/to/output-VTQ-5.1bpw \
   --tier 5.1bpw --gpus 0,1,2,3
 
@@ -77,7 +130,7 @@ python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.
 
 Ampere(`sm_80+`)용 격자·트렐리스 포맷은 `INT8 IMMA`, `cp.async`, `redux.sync`를 전제로 비정수 중심 `uint8` 코드를 출력합니다.
 
-Volta에서는 추가 FP16 스테이징이나 `xsum` 보정 평면이 필요하지만, **VTQ 1.0**은 Volta 고유 하드웨어에 직접 맞춰 설계되었습니다.
+Volta에서는 추가 FP16 스테이징이나 `xsum` 보정 평면이 필요하지만, **VTQ 1.0/1.1**은 Volta 고유 하드웨어에 직접 맞춰 설계되면서도 `sm_70`부터 `sm_120`까지 깔끔하게 인코딩합니다.
 
 - **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA 텐서 코어** (Quadpair 프래그먼트 직결).
 - **`INT32` + `FP16x2` + `HMMA` 동시 발행 파이프라인** (`PRMT` `__byte_perm` + `__hsub2`).
@@ -97,9 +150,9 @@ Volta에서는 추가 FP16 스테이징이나 `xsum` 보정 평면이 필요하�
 4. **`0x6000` Half-ULP Direct-HMMA 무잔차 복원 (`xsum 0 B`)**
    - 반정수 레벨 $v \in [-63.0, +63.5]$를 $m = 2(v + 64) \in [2..254]$로 인코딩하며, binary16 `[512, 1024)` 구간(`0x6000`, `1 ULP = 0.5`)을 활용.
    - `__byte_perm` + `__hsub2(..., 0x60806080u)`로 레지스터에서 중심 잔차 `0.0f`의 `half2` 프래그먼트 즉시 복원.
-5. **닫힌 형식 Conway-Sloane $O(8)$ 비터비 + Cholesky LDLQ 인코더**
-   - 멀티 GPU CUDA 솔버(`src/vtq_encoder_sm70.cu`)에 6점 멀티스케일 탐색과 2-패스 단조 FP16 스케일 보정 탑재.
-   - 선택형 인과 `LDLQ` 헤시안 피드백(`vtq128_encode_f32_ldlq`) 지원.
+5. **제로스택 닫힌 형식 Conway-Sloane $O(8)$ 비터비 + Cholesky LDLQ 인코더**
+   - 멀티 아키텍처 CUDA 솔버(`src/vtq_encoder_sm70.cu`, `sm_70..sm_120`/`120a` 전 구간 `STACK:0`/`LOCAL:0`)에 6점 멀티스케일 탐색과 2-패스 단조 FP16 스케일 보정 탑재.
+   - 직접 `BF16`, `FP16`, `FP32`, `Q8_0`, OCP `MXFP4` 및 선택형 인과 `LDLQ` 헤시안 피드백(`vtq128_encode_f32_ldlq`) 지원.
 
 ---
 
@@ -190,13 +243,18 @@ Volta에서는 추가 FP16 스테이징이나 `xsum` 보정 평면이 필요하�
 
 ```text
 vtq/
-├── include/vtq/vtq.h          # 헤더 온리 C++17 호스트 및 CUDA sm_70 VTQ 1.0 코덱 + Quadpair 스위즐러
-├── src/vtq_encoder_sm70.cu    # 멀티 GPU Volta CUDA 인코더 (BF16/FP16/FP32/Q8_0 + Cholesky LDLQ) 및 C ABI
+├── include/vtq/vtq.h          # 헤더 온리 C++17 호스트 및 CUDA VTQ 1.0/1.1 코덱 + Quadpair 스위즐러
+├── src/vtq_encoder_sm70.cu    # 제로스택 멀티 아키텍처 CUDA 인코더 (sm_70..120/120a: BF16/FP16/FP32/Q8_0/MXFP4 + LDLQ)
 ├── python/vtq_codec.py        # 클린룸 NumPy 레퍼런스 인코더/디코더 (Layer-1/Layer-2 + LDLQ 검증)
-├── tools/convert_qwen4_vtq.py # 저메모리 스트리밍 GGUF -> 분할 VTQ 1.0 GGUF v3 변환기
+├── python/vtq_mixed_alloc.py  # 민감도 기반 혼합 정밀도 율-왜곡 비트 예산 할당기 (--auto-mixed-bpw)
+├── tools/vtq_hf_common.py     # llama.cpp 비의존 순수 Python safetensors/GGUF v3/토크나이저/Q8_0/MXFP4/FP8 엔진
+├── tools/convert_hf_to_vtq.py # 직접 HF safetensors -> VTQ GGUF v3 변환기 (qwen4exp/hy_v4_flash/mistral5/deepseek_v41/gemma4)
+├── tools/convert_qwen4_vtq.py # 저메모리 스트리밍 GGUF -> 버전형 분할 VTQ GGUF v3 변환기
 ├── tests/vtq_host_test.cpp    # 순수 C++17 호스트 검증 및 Python<->C++ 바이너리 벡터 일치 테스트
+├── tests/test_vtq_v11.py      # VTQ 6개 티어, 5개 HF 모델 계열 직접 변환, --auto-mixed-bpw 통합 테스트
 ├── FORMAT.md / FORMAT.ko.md   # 바이너리 포맷 정규 명세서 (영문 / 국문)
-├── CMakeLists.txt / Makefile  # CMake 및 Make 빌드 구성 (CUDA sm_70 + 호스트 전용 모드 지원)
+├── CMakeLists.txt / Makefile  # 멀티 아키텍처 CMake/Make 빌드 구성 (VTQ_CUDA_ARCHS + VTQ_WERROR + 호스트 전용 모드)
+├── NOTICE                     # 클린룸 출처 및 알고리즘 참조 표기
 └── LICENSE                    # Apache-2.0 라이선스
 ```
 
@@ -204,8 +262,8 @@ vtq/
 
 ## 클린룸 출처 및 라이선스
 
-**VTQ 1.0**은 고전 공개 수학 이론과 공개된 NVIDIA Volta `sm_70` PTX ISA 명세만을 기반으로 독자 설계·구현된 클린룸 프로젝트입니다.
+**VTQ 1.0 / 1.1**은 고전 공개 수학 이론과 공개된 NVIDIA PTX ISA 명세만을 기반으로 독자 설계·구현된 클린룸 프로젝트입니다.
 
-핵심 알고리즘은 실베스터 월시-아다마르 변환, 8차원 고셋 $E_8$ 격자 및 Conway & Sloane(1982) 디코딩, Lloyd-Max 양자화, Cholesky LDL 오차 피드백에 기반합니다.
+핵심 알고리즘은 실베스터 월시-아다마르 변환, 8차원 고셋 $E_8$ 격자 및 Conway & Sloane(1982) 디코딩, Lloyd-Max 양자화, Cholesky LDL 오차 피드백, 그리고 라그랑주 율-왜곡 비트 할당에 기반합니다(민감도 기반 혼합 정밀도 할당 워크플로는 `Morrowmake/fitq`, Apache-2.0의 개념에서 영감을 받았으며 [`NOTICE`](NOTICE)에 명시되어 있습니다).
 
 본 저장소는 **[Apache License, Version 2.0](LICENSE)** 하에 배포됩니다.

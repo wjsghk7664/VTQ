@@ -1,0 +1,15 @@
+VTQ — Tensor-Core Lattice Quantization
+Copyright 2026 VTQ Contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Clean-Room Provenance & Algorithmic Acknowledgments:
+- VTQ 1.0/1.1 binary layouts, R_64 Walsh-Hadamard basis, 4-state Coupled
+  Companded-E8 (CCE8) codebooks, 0x6000 half-ULP direct-HMMA reconstruction,
+  multi-architecture CUDA encoder, and direct HuggingFace safetensors-to-GGUF
+  converters are original clean-room implementations.
+- Sensitivity-aware mixed-precision rate-distortion bit-budget allocation
+  (`python/vtq_mixed_alloc.py`) draws conceptual inspiration from classical
+  Lagrangian rate-distortion optimization and sensitivity-guided mixed-tier
+  allocation workflows in Morrowmake/fitq (Apache-2.0). All code in this
+  repository is written from scratch under Apache-2.0.

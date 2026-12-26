@@ -1,20 +1,20 @@
-# VTQ — Volta Tensor Core 格点量化 (`sm_70`)
+# VTQ — Tensor Core 格点量化 (`sm_70` – `sm_120`)
 
 <p align="center">
   <a href="README.md">English</a> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
 </p>
 
 <p align="center">
-  <a href="FORMAT.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%28FORMAT.md%29-2563EB.svg" alt="VTQ 1.0 规范" /></a>
-  <a href="#构建与快速开始"><img src="https://img.shields.io/badge/Target-NVIDIA%20Volta%20sm__70-76B900.svg" alt="目标平台 Volta sm_70" /></a>
+  <a href="FORMAT.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%2F%201.1%20%28FORMAT.md%29-2563EB.svg" alt="VTQ 1.0 / 1.1 规范" /></a>
+  <a href="#构建与快速开始"><img src="https://img.shields.io/badge/CUDA%20Archs-sm__70%20%7C%2075%20%7C%2080%20%7C%2086%20%7C%2089%20%7C%20120-76B900.svg" alt="CUDA 架构 sm_70 至 sm_120" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-yellow.svg" alt="Apache-2.0 许可证" /></a>
 </p>
 
-**VTQ** 是一款专为 **NVIDIA Volta（`sm_70`：Tesla V100 与 Titan V）** 从第一性原理出发净室设计的权重量化格式。
+**VTQ** 是一款专为 **NVIDIA Volta（`sm_70`：Tesla V100 与 Titan V）** 从第一性原理出发净室设计的权重量化格式，并在 **VTQ 1.1** 中扩展至主流现代 CUDA 架构（**`sm_70`、`sm_75`、`sm_80`、`sm_86`、`sm_89`、`sm_120` / `sm_120a`**），同时与 VTQ 1.0 `VTQ_T2..VTQ_T5` 规范（GGUF 类型 `64..69`）保持 100% 比特级一致（bit-exact）。
 
-项目同时提供纯头文件（header-only）的 C++17/CUDA `sm_70` 解码库以及多 GPU GGUF v3 转换引擎。
+项目提供纯头文件（header-only）的 C++17/CUDA 解码库、零栈帧（`STACK:0`、`LOCAL:0`）多架构 CUDA 编码库、零 `llama.cpp` 依赖的 5 大模型家族 HuggingFace `safetensors` → VTQ GGUF v3 直接转换器，以及敏感度感知混合精度自动分配器（`--auto-mixed-bpw`）。
 
-**快速跳转：** [构建与快速开始](#构建与快速开始) · [为什么选择 VTQ?](#为什么选择-vtq) · [格式阶梯](#格式阶梯-gguf-band-6469) · [GGUF 质量等效对比](#相比标准-gguf-的质量与体积优势) · [V100 实测基准](#volta-sm_70-实测基准-vtq-51-vs-fitq-51) · [格式规范 (`FORMAT.md`)](FORMAT.md)
+**快速跳转：** [构建与快速开始](#构建与快速开始) · [直接 HF 转换器](#3-直接从-huggingface-safetensors--vtq-gguf-v3-转换零-llamacpp-依赖) · [自动混合 BPW](#4-敏感度感知混合精度自动分配器---auto-mixed-bpw) · [为什么选择 VTQ?](#为什么选择-vtq) · [格式阶梯](#格式阶梯-gguf-band-6469) · [GGUF 质量等效对比](#相比标准-gguf-的质量与体积优势) · [V100 实测基准](#volta-sm_70-实测基准-vtq-51-vs-fitq-51) · [格式规范 (`FORMAT.md`)](FORMAT.md)
 
 ---
 
@@ -24,43 +24,96 @@
 
 ```bash
 python3 python/vtq_codec.py --self-test
+python3 -m unittest discover -s tests -p "test_*.py" -v
 
-cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF
+cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF -DVTQ_WERROR=ON
 cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 ```
 
-### 2. 构建 Volta `sm_70` CUDA 编码库与 GPU 自测
+### 2. 多架构 CUDA 编码库（`sm_70;75;80;86;89;120` / `120a`）
 
-通过 `extern "C"` 导出 `vtq128_encode_bf16`、`vtq128_encode_f16`、`vtq128_encode_f32`、`vtq128_encode_q8_0` 和 `vtq128_encode_f32_ldlq`：
+通过 `extern "C"` 导出 `vtq128_encode_bf16`、`vtq128_encode_f16`、`vtq128_encode_f32`、`vtq128_encode_q8_0`、`vtq128_encode_mxfp4` 和 `vtq128_encode_f32_ldlq`。所有核函数在全部 6 个架构上均可零警告（`-DVTQ_WERROR=ON`）且以 `STACK:0`、`LOCAL:0` 编译：
 
 ```bash
-# Via Make
-make all
-./vtq_enc_test 0
-
-# Or via CMake
-cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=70
+# 通过 CMake（默认构建全部 6 个架构：70;75;80;86;89;120）
+cmake -S . -B build -DVTQ_CUDA_ARCHS="70;75;80;86;89;120" -DVTQ_WERROR=ON
 cmake --build build --parallel
 ./build/vtq_enc_test 0
+
+# 包含 Blackwell 架构加速目标（sm_120a）
+cmake -S . -B build-120a -DVTQ_CUDA_ARCHS="70;75;80;86;89;120a" -DVTQ_WERROR=ON
+cmake --build build-120a --parallel
+
+# 或通过 Make（默认 VTQ_CUDA_ARCHS="70 75 80 86 89 120"；兼容旧版单架构 CUDA_ARCH=sm_70）
+make all
+./vtq_enc_test 0
 ```
 
-### 3. 将 `BF16` / `FP16` / `Q8_0` GGUF 母本转换为多分片 `VTQ 1.0`
+### 3. 直接从 HuggingFace `safetensors` → `VTQ` GGUF v3 转换（零 `llama.cpp` 依赖）
 
-传入第 1 个分片（`*-00001-of-0000N.gguf`）即可自动发现其余同组分片，并在受限主机内存占用下流式完成转换：
+`tools/convert_hf_to_vtq.py` 可将单文件或分片的 HuggingFace / 原生 `safetensors`（支持 `BF16`、`FP16`、`FP32`、`FP8 E4M3FN` + 分块缩放因子以及 OCP `MXFP4` E2M1 + UE8M0）直接转换为多分片 VTQ GGUF v3，无需 `llama.cpp` 或 PyTorch。传入 `--lib ./libvtq_enc.so --gpus 0,1,...` 可启用多 GPU CUDA 加速编码；省略 `--lib` 则使用比特级一致的纯 CPU NumPy 后端：
+
+| `--arch` | 模型家族 | 支持的核心原生结构特性 |
+| :--- | :--- | :--- |
+| `qwen4exp` | **Qwen4-35B-A3B** / Qwen3.8-Flash-Next | 混合 GDN（`-exp(A_log)`）+ QSA + Indexer + HyperConnections + 3D MoE + PLE |
+| `hy_v4_flash` | **Hy4.1-flash** | 混合 Gated-MLA（DSA/SWA）、`kv_b_proj` → `attn_k_b`/`attn_v_b` 拆分、iHC、LatentMoE、Engram |
+| `mistral5` | **Mistral-5**（`Nano-95B` 与 `Flash-422B`） | `params.json`/`config.json`、`tekken.json`、GDP + DSA + WideRes、均匀及死神经元剪枝非均匀 `ffn_exp_ff`（128 对齐）+ MXFP4 |
+| `deepseek_v41` | **DeepSeek-V4.1**（`ds41`） | CSA2 + mHC + FP8 32×32 稠密投影 + MXFP4/BF16 路由 MoE（`w1/w3/w2`）+ Engram |
+| `gemma4` | **Gemma-4**（`26B-A4B` MoE 与 Dense） | SWA + Global `K==V`（省略 `v_proj`）、比例 RoPE、直接 RMSNorm、路由/专家缩放因子、`layer_scalar` |
+
+```bash
+# 自动检测架构并直接从 HF safetensors 转换（GPU 加速）
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 纯 CPU 比特级一致转换（省略 --lib）
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-4.1bpw \
+  --arch auto --tier 4.1bpw
+```
+
+### 4. 敏感度感知混合精度自动分配器（`--auto-mixed-bpw`）
+
+根据 `--target-bpw` 或 `--target-gb` 预算自动合成逐层/逐张量混合 VTQ 配方（`VTQ_T2..VTQ_T5`，例如 `422B VTQ-mixed-160g`；可选的逐专家 `expert_scores`/`expert_popularity` 配置会聚合映射到对应 3D MoE 张量），同时严格保护归一化层、偏置、路由器、词嵌入、`lm_head`、超连接/宽残差控制权重以及非 128 对齐张量，并保证同层配对的 `ffn_gate_exps`/`ffn_up_exps` 档位一致：
+
+```bash
+# 直接从 HF safetensors 自动合成 160 GB 混合精度 VTQ 检查点
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/Mistral5-Flash-422B \
+  --out-dir /path/to/Mistral5-Flash-422B-VTQ-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 或结合可选的激活/Hessian 敏感度 JSON 配置文件按精确目标 BPW 分配
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+```
+
+### 5. 将已有 `BF16` / `FP16` / `Q8_0` GGUF 母本转换为版本化多分片 `VTQ`
+
+传入第 1 个分片（`*-00001-of-0000N.gguf`）即可自动发现其余同组分片，并在受限主机内存占用下流式完成转换（同时兼容传统手动 `--tier` 标志与 `--auto-mixed-bpw --target-bpw/--target-gb`）：
 
 ```bash
 python3 tools/convert_qwen4_vtq.py \
   --src /path/to/model-BF16-00001-of-00004.gguf \
-  --lib ./libvtq_enc.so \
+  --lib ./build/libvtq_enc.so \
   --out-dir /path/to/output-VTQ-5.1bpw \
   --tier 5.1bpw --gpus 0,1,2,3
 
-# Launch serving engine under a shared `.reader.lock` lease (protects active version from `--keep-versions` pruning)
+# 在共享 `.reader.lock` 租约保护下启动推理服务（防止 `--keep-versions` 清理正在使用的版本）
 python3 tools/convert_qwen4_vtq.py \
   --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
 
-# Or resolve the active version-unique shard-1 path (in Python, use `with hold_serving_version(out_dir):`)
+# 或解析当前生效版本唯一的首分片路径（Python 中可使用 `with hold_serving_version(out_dir):`）
 python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
 ```
 
@@ -77,7 +130,7 @@ python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.
 
 Ampere 时代的格点/网格（lattice/trellis）格式均以 `sm_80+` 硬件（`INT8 IMMA`、`cp.async`、`redux.sync`）为前提，并输出非整数中心化的 `uint8` 编码。
 
-在 Volta 架构上，这会迫使引入额外的 FP16 暂存（staging）或 `xsum` 残差平面；而 **VTQ 1.0** 则直接面向 Volta 原生硬件特性进行设计：
+在 Volta 架构上，这会迫使引入额外的 FP16 暂存（staging）或 `xsum` 残差平面；而 **VTQ 1.0/1.1** 则直接面向 Volta 原生硬件特性设计，并可在 `sm_70` 至 `sm_120` 全系列架构上无缝编码：
 
 - **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA Tensor Core**（直接映射 Quadpair 片段布局）。
 - **并发 `INT32` + `FP16x2` + `HMMA` 发射管线**（`PRMT` `__byte_perm` + `__hsub2`）。
@@ -97,9 +150,9 @@ Ampere 时代的格点/网格（lattice/trellis）格式均以 `sm_80+` 硬件�
 4. **`0x6000` 半 ULP 直达 HMMA 重构（`0 B` `xsum`）**
    - 利用 binary16 在 `[512, 1024)`（`0x6000`）区间内 `1 ULP = 0.5` 的特性，将半整数 $v \in [-63.0, +63.5]$ 编码为 $m = 2(v + 64) \in [2..254]$。
    - 通过 `__byte_perm` + `__hsub2(..., 0x60806080u)` 直接在寄存器中生成精确零中心化的 `half2` 片段。
-5. **闭式 Conway-Sloane $O(8)$ Viterbi + Cholesky LDLQ 编码器**
-   - 多 GPU CUDA 求解器（`src/vtq_encoder_sm70.cu`），具备 6 点多尺度搜索与两遍单调 FP16 缩放因子重拟合。
-   - 支持可选的因果 `LDLQ` Hessian 误差反馈（`vtq128_encode_f32_ldlq`）。
+5. **零栈帧闭式 Conway-Sloane $O(8)$ Viterbi + Cholesky LDLQ 编码器**
+   - 多架构 CUDA 求解器（`src/vtq_encoder_sm70.cu`，在 `sm_70..sm_120`/`120a` 全系列保持 `STACK:0`/`LOCAL:0`），具备 6 点多尺度搜索与两遍单调 FP16 缩放因子重拟合。
+   - 支持直接 `BF16`、`FP16`、`FP32`、`Q8_0`、OCP `MXFP4` 以及可选的因果 `LDLQ` Hessian 误差反馈（`vtq128_encode_f32_ldlq`）。
 
 ---
 
@@ -190,22 +243,27 @@ Ampere 时代的格点/网格（lattice/trellis）格式均以 `sm_80+` 硬件�
 
 ```text
 vtq/
-├── include/vtq/vtq.h          # Header-only C++17 host & CUDA sm_70 VTQ 1.0 codec + Quadpair swizzler
-├── src/vtq_encoder_sm70.cu    # Multi-GPU Volta CUDA encoder (BF16/FP16/FP32/Q8_0 + Cholesky LDLQ) & C ABI
-├── python/vtq_codec.py        # Clean-room NumPy reference encoder/decoder (Layer-1/Layer-2 + LDLQ)
-├── tools/convert_qwen4_vtq.py # Low-RAM streaming GGUF -> sharded VTQ 1.0 GGUF v3 converter
-├── tests/vtq_host_test.cpp    # C++17 host verification + Python<->C++ canonical parity test
-├── FORMAT.md / FORMAT.ko.md   # Normative binary specification (English / Korean)
-├── CMakeLists.txt / Makefile  # CMake & Make build definitions (CUDA sm_70 + host-only mode)
-└── LICENSE                    # Apache-2.0 License
+├── include/vtq/vtq.h          # 纯头文件 C++17 主机端与 CUDA VTQ 1.0/1.1 编解码器 + Quadpair 重排器
+├── src/vtq_encoder_sm70.cu    # 零栈帧多架构 CUDA 编码器 (sm_70..120/120a: BF16/FP16/FP32/Q8_0/MXFP4 + LDLQ)
+├── python/vtq_codec.py        # 净室 NumPy 参考编解码器 (Layer-1/Layer-2 + LDLQ)
+├── python/vtq_mixed_alloc.py  # 敏感度感知混合精度率失真比特预算分配器 (--auto-mixed-bpw)
+├── tools/vtq_hf_common.py     # 零 llama.cpp 纯 Python safetensors/GGUF v3/分词器/Q8_0/MXFP4/FP8 引擎
+├── tools/convert_hf_to_vtq.py # 直接 HF safetensors -> VTQ GGUF v3 转换器 (qwen4exp/hy_v4_flash/mistral5/deepseek_v41/gemma4)
+├── tools/convert_qwen4_vtq.py # 低内存流式 GGUF -> 版本化分片 VTQ GGUF v3 转换器
+├── tests/vtq_host_test.cpp    # C++17 主机端验证 + Python<->C++ 规范比特级一致测试
+├── tests/test_vtq_v11.py      # 全 6 档 VTQ、5 大 HF 模型家族直接转换与 --auto-mixed-bpw 端到端测试
+├── FORMAT.md / FORMAT.ko.md   # 二进制格式规范文档 (英文 / 韩文)
+├── CMakeLists.txt / Makefile  # 多架构 CMake 与 Make 构建定义 (VTQ_CUDA_ARCHS + VTQ_WERROR + 仅主机端模式)
+├── NOTICE                     # 净室来源声明与算法参考致谢
+└── LICENSE                    # Apache-2.0 许可证
 ```
 
 ---
 
 ## 净室设计来源与许可证
 
-**VTQ 1.0** 是一项原创规范及净室实现，完全基于公有领域数学理论与公开的 NVIDIA Volta `sm_70` PTX ISA 语义构建。
+**VTQ 1.0 / 1.1** 是一项原创规范及净室实现，完全基于公有领域数学理论与公开的 NVIDIA PTX ISA 语义构建。
 
-其设计完全基于 Sylvester Walsh-Hadamard 变换、8 维 Gosset $E_8$ 格（Conway-Sloane 1982 解码算法）、Lloyd-Max 量化以及 Cholesky LDL 误差反馈。
+其设计基于 Sylvester Walsh-Hadamard 变换、8 维 Gosset $E_8$ 格（Conway-Sloane 1982 解码算法）、Lloyd-Max 量化、Cholesky LDL 误差反馈以及拉格朗日率失真比特分配（敏感度引导混合精度分配工作流在概念上受 `Morrowmake/fitq`（Apache-2.0）启发，详见 [`NOTICE`](NOTICE)）。
 
 本项目基于 **[Apache License, Version 2.0](LICENSE)** 许可证发布。
