@@ -4458,6 +4458,7 @@ def main():
         src_types_seen = set()
         required_src_types: set[int] = set()
         mixed_plan_report = None
+        excluded_from_trunk: set[str] = set()
         if args.auto_mixed_bpw:
             if (args.target_bpw is None) == (args.target_gb is None):
                 raise ValueError("--auto-mixed-bpw requires exactly one of --target-bpw or --target-gb")
@@ -4516,7 +4517,9 @@ def main():
                 # so preserved blocks (e.g. embedded MTP) never eat into the trunk BPW target:
                 if args.target_bpw is not None and any_preserved_prefix:
                     for m in members:
-                        preserved_out_types[str(m["name"])] = int(m["type"])
+                        mname_p = str(m["name"])
+                        preserved_out_types[mname_p] = int(m["type"])
+                        excluded_from_trunk.add(mname_p)
                     continue
 
                 if not all_can_vtq:
@@ -4562,6 +4565,11 @@ def main():
                             f"Conflicting pinned_tiers for paired tensors {[m['name'] for m in members]}: {pins_m}"
                         )
                     if pins_m:
+                        if pins_m[0] not in vma.VTQ_TIER_IDS:
+                            raise ValueError(
+                                f"Unsupported pinned tier {vma.ggml_type_name(pins_m[0])} for {tname!r}: "
+                                f"GGUF VTQ converter only encodes VTQ tiers (VTQ_T2..VTQ_T5)"
+                            )
                         reconciled_pinned[tname] = pins_m[0]
                     u_min = max(min_tiers_m, key=vma.ggml_type_bpw) if min_tiers_m else vma.GGML_TYPE_VTQ_T2
                     allowed_t = vma.default_allowed_tiers_for_role(
@@ -4999,7 +5007,10 @@ def main():
                     copied_aux.append(link_name)
 
         total_core_bytes = sum(r["out_nbytes"] for r in planned)
-        trunk_records = [r for r in planned if not _matches_preserve_prefix(r["name"], preserve_prefixes)]
+        trunk_records = [
+            r for r in planned
+            if not _matches_preserve_prefix(r["name"], preserve_prefixes) and r["name"] not in excluded_from_trunk
+        ]
         trunk_bytes = sum(r["out_nbytes"] for r in trunk_records)
         trunk_params = sum((math.prod(r["dims"]) if r["dims"] else 1) for r in trunk_records)
         gu_out_names = sorted(

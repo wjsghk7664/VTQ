@@ -321,11 +321,35 @@ def _plan_qwen4exp(
     else:
         compress_ratios = [qsa_compress if ((l + 1) % full_attn_interval == 0) else 0 for l in range(n_layers)]
 
-    raw_ple = tc.get("ple_layer_ids") if tc.get("ple_layer_ids") is not None else tc.get("ple_layers", [])
-    ple_layers = [int(x) for x in (raw_ple or [])]
-
     # Detect HF key prefix (`model.language_model.` vs `model.`):
     pref = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
+
+    def _has_ple_weights(layer_idx: int) -> bool:
+        lp_i = f"{pref}layers.{layer_idx}"
+        return any(
+            k in st
+            for k in (
+                f"{lp_i}.ple.conv1d.weight",
+                f"{lp_i}.ple.key_proj.weight",
+                f"{lp_i}.per_layer_embedding.conv1d.weight",
+                f"{lp_i}.per_layer_embedding.key_proj.weight",
+            )
+        )
+
+    raw_ple = tc.get("ple_layer_ids") if tc.get("ple_layer_ids") is not None else tc.get("ple_layers", [])
+    raw_ple_ids = [int(x) for x in (raw_ple or [])]
+    # Official Qwen4 configs encode 1-based ple_layer_ids (e.g. [2] -> layers.1.ple.*), while 0-based configs use [0] -> layers.0.ple.*.
+    ple_layers: list[int] = []
+    for rid in raw_ple_ids:
+        if 0 <= rid < n_layers and _has_ple_weights(rid):
+            ple_layers.append(rid)
+        elif rid > 0 and (rid - 1) < n_layers and _has_ple_weights(rid - 1):
+            ple_layers.append(rid - 1)
+        else:
+            raise KeyError(
+                f"Missing required Qwen4 PLE weights for configured layer id {rid} "
+                f"(checked {pref}layers.{rid}.ple.* and {pref}layers.{rid - 1}.ple.*)"
+            )
 
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, arch),
@@ -449,46 +473,60 @@ def _plan_qwen4exp(
         add_direct(f"{gp}.ffn_down_shexp.weight", [f"{lp}.mlp.shared_expert.down_proj.weight"])
 
         # Routed MoE 3D experts (stacked OR per-expert):
-        gu_key = f"{lp}.mlp.experts.gate_up_proj"
-        dn_key = f"{lp}.mlp.experts.down_proj"
-        if gu_key in st and dn_key in st:
-            _, gu_sh = st.info(gu_key)
-            _, dn_sh = st.info(dn_key)
-            e_cnt, two_ff, d_in = gu_sh
-            ff = two_ff // 2
-            plans.append(PlannedTensor(
-                name=f"{gp}.ffn_gate_exps.weight",
-                dims_gguf=(d_in, ff, e_cnt),
-                loader=lambda k=gu_key, h=ff: np.ascontiguousarray(st.read_f32(k)[:, :h, :]),
-            ))
-            plans.append(PlannedTensor(
-                name=f"{gp}.ffn_up_exps.weight",
-                dims_gguf=(d_in, ff, e_cnt),
-                loader=lambda k=gu_key, h=ff: np.ascontiguousarray(st.read_f32(k)[:, h:, :]),
-            ))
-            plans.append(PlannedTensor(
-                name=f"{gp}.ffn_down_exps.weight",
-                dims_gguf=_pt_shape_to_gguf(dn_sh),
-                loader=lambda k=dn_key: st.read_f32(k),
-            ))
-        elif f"{lp}.mlp.experts.0.gate_proj.weight" in st:
-            for proj, gname in (("gate_proj", "ffn_gate_exps.weight"), ("up_proj", "ffn_up_exps.weight"), ("down_proj", "ffn_down_exps.weight")):
-                _, e0_sh = st.info(f"{lp}.mlp.experts.0.{proj}.weight")
-                keys_e = [f"{lp}.mlp.experts.{e}.{proj}.weight" for e in range(n_experts)]
+        if n_experts > 0:
+            gu_key = f"{lp}.mlp.experts.gate_up_proj"
+            dn_key = f"{lp}.mlp.experts.down_proj"
+            if gu_key in st or dn_key in st:
+                if gu_key not in st or dn_key not in st:
+                    missing = [k for k in (gu_key, dn_key) if k not in st]
+                    raise KeyError(f"Incomplete fused MoE experts at Qwen4 layer {l}: missing {missing}")
+                _, gu_sh = st.info(gu_key)
+                _, dn_sh = st.info(dn_key)
+                e_cnt, two_ff, d_in = gu_sh
+                ff = two_ff // 2
                 plans.append(PlannedTensor(
-                    name=f"{gp}.{gname}",
-                    dims_gguf=(e0_sh[1], e0_sh[0], n_experts),
-                    loader=lambda ks=keys_e: np.ascontiguousarray(np.stack([st.read_f32(k) for k in ks], axis=0)),
+                    name=f"{gp}.ffn_gate_exps.weight",
+                    dims_gguf=(d_in, ff, e_cnt),
+                    loader=lambda k=gu_key, h=ff: np.ascontiguousarray(st.read_f32(k)[:, :h, :]),
                 ))
+                plans.append(PlannedTensor(
+                    name=f"{gp}.ffn_up_exps.weight",
+                    dims_gguf=(d_in, ff, e_cnt),
+                    loader=lambda k=gu_key, h=ff: np.ascontiguousarray(st.read_f32(k)[:, h:, :]),
+                ))
+                plans.append(PlannedTensor(
+                    name=f"{gp}.ffn_down_exps.weight",
+                    dims_gguf=_pt_shape_to_gguf(dn_sh),
+                    loader=lambda k=dn_key: st.read_f32(k),
+                ))
+            elif f"{lp}.mlp.experts.0.gate_proj.weight" in st:
+                for proj, gname in (("gate_proj", "ffn_gate_exps.weight"), ("up_proj", "ffn_up_exps.weight"), ("down_proj", "ffn_down_exps.weight")):
+                    keys_e = [f"{lp}.mlp.experts.{e}.{proj}.weight" for e in range(n_experts)]
+                    missing_e = [k for k in keys_e if k not in st]
+                    if missing_e:
+                        raise KeyError(
+                            f"Incomplete per-expert MoE weights at Qwen4 layer {l} ({proj}): missing {missing_e[:3]}"
+                        )
+                    _, e0_sh = st.info(keys_e[0])
+                    plans.append(PlannedTensor(
+                        name=f"{gp}.{gname}",
+                        dims_gguf=(e0_sh[1], e0_sh[0], n_experts),
+                        loader=lambda ks=keys_e: np.ascontiguousarray(np.stack([st.read_f32(k) for k in ks], axis=0)),
+                    ))
+            else:
+                raise KeyError(
+                    f"Missing required MoE expert weights at Qwen4 layer {l} "
+                    f"(expected {gu_key} + {dn_key} or {lp}.mlp.experts.0..{n_experts - 1}.{{gate,up,down}}_proj.weight)"
+                )
 
         # Optional PLE per-layer weights:
         if l in ple_layers:
-            add_direct(f"{gp}.ple_conv1d.weight", [f"{lp}.ple.conv1d.weight", f"{lp}.per_layer_embedding.conv1d.weight"], force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True)
-            add_direct(f"{gp}.ple_key.weight", [f"{lp}.ple.key_proj.weight", f"{lp}.per_layer_embedding.key_proj.weight"])
-            add_direct(f"{gp}.ple_value.weight", [f"{lp}.ple.value_proj.weight", f"{lp}.per_layer_embedding.value_proj.weight"])
-            add_direct(f"{gp}.ple_norm_conv.weight", [f"{lp}.ple.norm_conv.weight", f"{lp}.per_layer_embedding.norm_conv.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ple_norm_key.weight", [f"{lp}.ple.norm_key.weight", f"{lp}.per_layer_embedding.norm_key.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.ple_norm_query.weight", [f"{lp}.ple.norm_query.weight", f"{lp}.per_layer_embedding.norm_query.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple_conv1d.weight", [f"{lp}.ple.conv1d.weight", f"{lp}.per_layer_embedding.conv1d.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32, squeeze_mid1=True)
+            add_direct(f"{gp}.ple_key.weight", [f"{lp}.ple.key_proj.weight", f"{lp}.per_layer_embedding.key_proj.weight"], required=True)
+            add_direct(f"{gp}.ple_value.weight", [f"{lp}.ple.value_proj.weight", f"{lp}.per_layer_embedding.value_proj.weight"], required=True)
+            add_direct(f"{gp}.ple_norm_conv.weight", [f"{lp}.ple.norm_conv.weight", f"{lp}.per_layer_embedding.norm_conv.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple_norm_key.weight", [f"{lp}.ple.norm_key.weight", f"{lp}.per_layer_embedding.norm_key.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple_norm_query.weight", [f"{lp}.ple.norm_query.weight", f"{lp}.per_layer_embedding.norm_query.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
 
     return arch, kvs, plans, n_layers
 
@@ -531,7 +569,7 @@ def _plan_hy_v4_flash(
         head_counts = [int(x) for x in tc["num_attention_heads"]]
     else:
         h_dsa = _opt_int(tc, "num_attention_heads", default=32)
-        h_swa = _opt_int(tc, "num_swa_attention_heads", default=h_dsa)
+        h_swa = _opt_int(tc, "swa_num_attention_heads", "num_swa_attention_heads", default=h_dsa)
         head_counts = [h_swa if swa_pat[l] else h_dsa for l in range(n_layers)]
 
     n_experts = _opt_int(tc, "n_routed_experts", "num_experts", default=512)
@@ -1077,7 +1115,7 @@ def _plan_deepseek_v41(
     n_kv = _opt_int(tc, "num_key_value_heads", default=n_heads)
     qk_nope = _opt_int(tc, "qk_nope_head_dim", default=128)
     rope_dim = _opt_int(tc, "qk_rope_head_dim", default=64)
-    qk_dim = _opt_int(tc, "qk_head_dim", default=qk_nope + rope_dim)
+    qk_dim = _opt_int(tc, "qk_head_dim", "head_dim", default=qk_nope + rope_dim)
     v_dim = _opt_int(tc, "v_head_dim", default=128)
     q_lora = _opt_int(tc, "q_lora_rank", default=1536)
     o_lora = _opt_int(tc, "o_lora_rank", default=512)
@@ -1088,9 +1126,12 @@ def _plan_deepseek_v41(
     rope_theta = _opt_float(tc, "rope_theta", default=10_000.0)
     rope_comp_theta = _opt_float(tc, "compress_rope_theta", default=rope_theta)
 
-    compress_ratios = [int(x) for x in (tc.get("csa_compress_ratios") or [4] * n_layers)]
-    kv_src_ids = [int(x) for x in (tc.get("csa_kv_source_layer_ids") or list(range(n_layers)))]
-    idx_src_ids = [int(x) for x in (tc.get("csa_index_source_layer_ids") or list(range(n_layers)))]
+    raw_cr = tc.get("csa_compress_ratios") if tc.get("csa_compress_ratios") is not None else tc.get("compress_ratios")
+    raw_kv = tc.get("csa_kv_source_layer_ids") if tc.get("csa_kv_source_layer_ids") is not None else tc.get("kv_source_layer_ids")
+    raw_idx = tc.get("csa_index_source_layer_ids") if tc.get("csa_index_source_layer_ids") is not None else tc.get("index_source_layer_ids")
+    compress_ratios = [int(x) for x in raw_cr] if raw_cr is not None else [4] * n_layers
+    kv_src_ids = [int(x) for x in raw_kv] if raw_kv is not None else list(range(n_layers))
+    idx_src_ids = [int(x) for x in raw_idx] if raw_idx is not None else list(range(n_layers))
     idx_heads = _opt_int(tc, "index_n_heads", "indexer_n_heads", default=64)
     idx_dim = _opt_int(tc, "index_head_dim", "indexer_head_dim", default=128)
     idx_topk = _opt_int(tc, "index_topk", "indexer_top_k", default=2048)
@@ -1308,14 +1349,19 @@ def _plan_gemma4(
         add_direct("output.weight", ["lm_head.weight", f"{pref}lm_head.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_Q8_0)
     add_direct("output_norm.weight", [f"{pref}norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
 
+    num_kv_shared_layers = _opt_int(tc, "num_kv_shared_layers", default=0)
+    first_kv_shared_layer = n_layers - num_kv_shared_layers if num_kv_shared_layers > 0 else n_layers
+
     for l in range(n_layers):
         lp = f"{pref}layers.{l}"
         gp = f"blk.{l}"
+        is_kv_shared = l >= first_kv_shared_layer
         add_direct(f"{gp}.attn_norm.weight", [f"{lp}.input_layernorm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.post_attention_norm.weight", [f"{lp}.post_attention_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.attn_q.weight", [f"{lp}.self_attn.q_proj.weight"], required=True)
-        add_direct(f"{gp}.attn_k.weight", [f"{lp}.self_attn.k_proj.weight"], required=True)
-        # On Gemma-4 global layers with attention_k_eq_v=True, v_proj is absent -> omit cleanly:
+        # Gemma-4 E2B/E4B KV-shared upper layers omit k_proj/v_proj; require k_proj on KV-generating layers only:
+        add_direct(f"{gp}.attn_k.weight", [f"{lp}.self_attn.k_proj.weight"], required=not is_kv_shared)
+        # On Gemma-4 global layers with attention_k_eq_v=True (or KV-shared layers), v_proj is absent -> omit cleanly:
         add_direct(f"{gp}.attn_v.weight", [f"{lp}.self_attn.v_proj.weight"])
         add_direct(f"{gp}.attn_q_norm.weight", [f"{lp}.self_attn.q_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.attn_k_norm.weight", [f"{lp}.self_attn.k_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
@@ -1338,18 +1384,32 @@ def _plan_gemma4(
 
             gu_k = _first_present(st, [f"{lp}.experts.gate_up_proj", f"{lp}.experts.gate_up_proj.weight"])
             dn_k = _first_present(st, [f"{lp}.experts.down_proj", f"{lp}.experts.down_proj.weight"])
-            if gu_k is not None and dn_k is not None:
-                add_direct(f"{gp}.ffn_gate_up_exps.weight", [gu_k])
-                add_direct(f"{gp}.ffn_down_exps.weight", [dn_k])
+            if gu_k is not None or dn_k is not None:
+                if gu_k is None or dn_k is None:
+                    raise KeyError(
+                        f"Incomplete fused MoE experts at Gemma-4 layer {l}: gate_up={gu_k!r}, down={dn_k!r}"
+                    )
+                add_direct(f"{gp}.ffn_gate_up_exps.weight", [gu_k], required=True)
+                add_direct(f"{gp}.ffn_down_exps.weight", [dn_k], required=True)
             elif f"{lp}.experts.0.gate_proj.weight" in st:
                 for proj, gname in (("gate_proj", "ffn_gate_exps.weight"), ("up_proj", "ffn_up_exps.weight"), ("down_proj", "ffn_down_exps.weight")):
-                    _, e0_sh = st.info(f"{lp}.experts.0.{proj}.weight")
                     ks = [f"{lp}.experts.{e}.{proj}.weight" for e in range(n_experts)]
+                    missing_e = [k for k in ks if k not in st]
+                    if missing_e:
+                        raise KeyError(
+                            f"Incomplete per-expert MoE weights at Gemma-4 layer {l} ({proj}): missing {missing_e[:3]}"
+                        )
+                    _, e0_sh = st.info(ks[0])
                     plans.append(PlannedTensor(
                         name=f"{gp}.{gname}",
                         dims_gguf=(e0_sh[1], e0_sh[0], n_experts),
                         loader=lambda keys=ks: np.ascontiguousarray(np.stack([st.read_f32(k) for k in keys], axis=0)),
                     ))
+            else:
+                raise KeyError(
+                    f"Missing required MoE expert weights at Gemma-4 layer {l} "
+                    f"(expected {lp}.experts.gate_up_proj + down_proj or per-expert weights)"
+                )
 
     return arch, kvs, plans, n_layers
 
@@ -1406,8 +1466,13 @@ def convert_hf_checkpoint_to_vtq(
 ) -> dict[str, Any]:
     """End-to-end direct HF safetensors -> VTQ GGUF v3 conversion returning manifest dict."""
     t0 = time.time()
-    hf_root = Path(hf_dir)
+    hf_root = Path(hf_dir).expanduser().resolve()
     out_root = Path(out_dir).expanduser().resolve()
+    if out_root == hf_root or out_root in hf_root.parents:
+        raise ValueError(
+            f"Refusing to write output to {out_root}: output directory cannot equal or contain "
+            f"input checkpoint directory {hf_root}"
+        )
     prefix = validate_model_prefix(model_prefix.strip() or out_root.name)
     max_shard_bytes = int(max_shard_gb * 1024 * 1024 * 1024)
 

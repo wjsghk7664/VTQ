@@ -696,6 +696,15 @@ def plan_sharded_gguf_layout(
             cur = []
             cur_tinfo_b = 0
             cur_data_b = 0
+            hdr_kv_b = sub_hdr_kv_b
+        if not cur:
+            single_total_b = _align_up(hdr_kv_b + tinfo_b, align) + _align_up(tb, align)
+            if single_total_b > max_shard_bytes:
+                min_gb = single_total_b / float(1024 * 1024 * 1024)
+                raise ValueError(
+                    f"Tensor {t['name']!r} ({tb:,} B, shard total {single_total_b:,} B) exceeds "
+                    f"--max-shard-gb limit ({max_shard_bytes:,} B); increase --max-shard-gb to at least {min_gb:.2f}"
+                )
         cur.append(t)
         cur_tinfo_b += tinfo_b
         cur_data_b = _align_up(cur_data_b, align) + tb

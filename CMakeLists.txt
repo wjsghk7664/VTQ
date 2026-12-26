@@ -22,14 +22,21 @@ if(VTQ_ENABLE_CUDA)
   include(CheckLanguage)
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
+    # Preserve explicit user-supplied CMAKE_CUDA_ARCHITECTURES BEFORE enable_language(CUDA),
+    # because CMake CMP0104 initializes CMAKE_CUDA_ARCHITECTURES during enable_language(CUDA).
+    set(_vtq_user_cmake_cuda_archs "")
+    if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+      set(_vtq_user_cmake_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
+    endif()
+
     enable_language(CUDA)
     set(CMAKE_CUDA_STANDARD 17)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
     set(_vtq_use_manual_gencode OFF)
     set(_vtq_arch_list "${VTQ_CUDA_ARCHS}")
-    if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
-      set(_vtq_arch_list "${CMAKE_CUDA_ARCHITECTURES}")
+    if(NOT "${_vtq_user_cmake_cuda_archs}" STREQUAL "")
+      set(_vtq_arch_list "${_vtq_user_cmake_cuda_archs}")
     endif()
 
     if("${_vtq_arch_list}" STREQUAL "")
@@ -59,7 +66,7 @@ if(VTQ_ENABLE_CUDA)
     if(_vtq_has_a_suffix AND CMAKE_VERSION VERSION_LESS "3.31")
       set(_vtq_use_manual_gencode ON)
       set(CMAKE_CUDA_ARCHITECTURES OFF)
-    elseif(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+    else()
       set(CMAKE_CUDA_ARCHITECTURES "${_vtq_arch_list}")
     endif()
 

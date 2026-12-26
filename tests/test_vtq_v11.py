@@ -1065,83 +1065,217 @@ class TestSensitivityAutoMixedAllocator(unittest.TestCase):
             self.assertGreater(agg_s, 80.0)
             self.assertAlmostEqual(agg_p, 0.5)
 
-            # P1 #5: Hy4.1 nested text_config + string indexer_types ("full", "swa")
+            # P1 #5 & R2 #2: Hy4.1 nested text_config + swa_num_attention_heads + string indexer_types ("full", "swa")
             d_hy = Path(td) / "hy_nested"
             d_hy.mkdir()
             hy_cfg = {
                 "architectures": ["HyV4FlashForConditionalGeneration"],
                 "text_config": {
                     "model_type": "hy_v4_flash",
-                    "num_hidden_layers": 1,
+                    "num_hidden_layers": 2,
                     "hidden_size": 128,
                     "vocab_size": 32,
                     "intermediate_size": 128,
-                    "first_k_dense_replace": 1,
+                    "first_k_dense_replace": 2,
                     "q_lora_rank": 128,
                     "kv_lora_rank": 128,
                     "qk_nope_head_dim": 32,
                     "qk_rope_head_dim": 32,
                     "v_head_dim": 32,
-                    "num_attention_heads": 2,
-                    "indexer_types": ["full"],
+                    "num_attention_heads": 32,
+                    "swa_num_attention_heads": 64,
+                    "sliding_window_pattern": [False, True],
+                    "indexer_types": ["full", "swa"],
                 },
             }
-            write_safetensors(d_hy / "model.safetensors", {
+            hy_ts: dict[str, object] = {
                 "model.embed_tokens.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
                 "model.norm.weight": np.ones(128, dtype=np.float32),
-                "model.layers.0.input_layernorm.weight": np.ones(128, dtype=np.float32),
-                "model.layers.0.self_attn.q_a_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.q_b_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.kv_a_proj_with_mqa.weight": ("BF16", f32_to_bf16_u16(np.zeros((160, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-                "model.layers.0.mlp.gate_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-                "model.layers.0.mlp.up_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-                "model.layers.0.mlp.down_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-            })
+            }
+            for li in range(2):
+                hy_ts.update({
+                    f"model.layers.{li}.input_layernorm.weight": np.ones(128, dtype=np.float32),
+                    f"model.layers.{li}.self_attn.q_a_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.q_b_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.kv_a_proj_with_mqa.weight": ("BF16", f32_to_bf16_u16(np.zeros((160, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.gate_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.up_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.down_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                })
+            write_safetensors(d_hy / "model.safetensors", hy_ts)  # type: ignore[arg-type]
             with SafetensorsIndex(d_hy) as st_hy:
                 _, hy_kvs, hy_plans, _ = _plan_hy_v4_flash(d_hy, hy_cfg, st_hy)
                 hy_kv_map = dict((k, v) for k, _, v in hy_kvs)
-                self.assertEqual(hy_kv_map["hy_v4_flash.attention.indexer.types"][1], [1])
+                self.assertEqual(hy_kv_map["hy_v4_flash.attention.head_count"][1], [32, 64])
+                self.assertEqual(hy_kv_map["hy_v4_flash.attention.indexer.types"][1], [1, 0])
                 self.assertGreater(len(hy_plans), 0)
 
-            # P1 #8: Qwen4 indexer_n_heads, ple_layer_ids, ngram_embedding.shard_0/1
+            # R2 #2: DeepSeek-V4.1 native head_dim / compress_ratios / kv_source_layer_ids / index_source_layer_ids
+            from convert_hf_to_vtq import _plan_deepseek_v41, _plan_gemma4
+            d_ds = Path(td) / "ds_native"
+            d_ds.mkdir()
+            ds_cfg = {
+                "model_type": "deepseek_v41",
+                "num_hidden_layers": 2,
+                "hidden_size": 128,
+                "vocab_size": 32,
+                "intermediate_size": 128,
+                "first_k_dense_replace": 2,
+                "head_dim": 512,
+                "compress_ratios": [0, 2],
+                "kv_source_layer_ids": [0, 0],
+                "index_source_layer_ids": [0, 1],
+            }
+            ds_ts: dict[str, object] = {
+                "embed.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
+                "norm.weight": np.ones(128, dtype=np.float32),
+            }
+            for li in range(2):
+                ds_ts.update({
+                    f"layers.{li}.attn_norm.weight": np.ones(128, dtype=np.float32),
+                    f"layers.{li}.ffn_norm.weight": np.ones(128, dtype=np.float32),
+                    f"layers.{li}.attn.wq_a.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.attn.wq_b.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.attn.wkv.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.attn.wo_a.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.attn.wo_b.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.ffn.w1.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.ffn.w2.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"layers.{li}.ffn.w3.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                })
+            write_safetensors(d_ds / "model.safetensors", ds_ts)  # type: ignore[arg-type]
+            with SafetensorsIndex(d_ds) as st_ds:
+                _, ds_kvs, _, _ = _plan_deepseek_v41(d_ds, ds_cfg, st_ds)
+                ds_kv_map = dict((k, v) for k, _, v in ds_kvs)
+                self.assertEqual(ds_kv_map["deepseek_v41.attention.key_length"], 512)
+                self.assertEqual(ds_kv_map["deepseek_v41.csa.compress_ratios"][1], [0, 2])
+                self.assertEqual(ds_kv_map["deepseek_v41.csa.kv_source_layer_ids"][1], [0, 0])
+                self.assertEqual(ds_kv_map["deepseek_v41.csa.index_source_layer_ids"][1], [0, 1])
+
+            # R2 #3: Gemma-4 E2B KV-shared upper layers (num_kv_shared_layers=1 -> layer 1 omits k_proj cleanly)
+            d_g4_kv = Path(td) / "g4_kv_shared"
+            d_g4_kv.mkdir()
+            g4_kv_cfg = {
+                "model_type": "gemma4_text",
+                "num_hidden_layers": 2,
+                "num_kv_shared_layers": 1,
+                "hidden_size": 128,
+                "vocab_size": 32,
+                "intermediate_size": 128,
+                "num_attention_heads": 2,
+                "num_key_value_heads": 2,
+            }
+            g4_kv_ts: dict[str, object] = {
+                "model.embed_tokens.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
+                "model.norm.weight": np.ones(128, dtype=np.float32),
+            }
+            for li in range(2):
+                g4_kv_ts.update({
+                    f"model.layers.{li}.input_layernorm.weight": np.ones(128, dtype=np.float32),
+                    f"model.layers.{li}.self_attn.q_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.pre_feedforward_layernorm.weight": np.ones(128, dtype=np.float32),
+                    f"model.layers.{li}.mlp.gate_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.up_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.down_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                })
+                if li == 0:
+                    g4_kv_ts[f"model.layers.{li}.self_attn.k_proj.weight"] = ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32)))
+            write_safetensors(d_g4_kv / "model.safetensors", g4_kv_ts)  # type: ignore[arg-type]
+            with SafetensorsIndex(d_g4_kv) as st_g4kv:
+                _, _, g4kv_plans, _ = _plan_gemma4(d_g4_kv, g4_kv_cfg, st_g4kv)
+                g4kv_names = {p.name for p in g4kv_plans}
+                self.assertIn("blk.0.attn_k.weight", g4kv_names)
+                self.assertNotIn("blk.1.attn_k.weight", g4kv_names)
+
+            # P1 #8 & R2 #1/#4: Qwen4 indexer_n_heads, 1-based ple_layer_ids=[2]->layers.1.ple.*, ngram shards, incomplete MoE rejected
             d_q4 = Path(td) / "q4_official"
             d_q4.mkdir()
             q4_cfg = {
                 "model_type": "qwen4_moe",
-                "num_hidden_layers": 1,
+                "num_hidden_layers": 2,
                 "hidden_size": 128,
                 "vocab_size": 32,
                 "num_attention_heads": 4,
                 "num_key_value_heads": 2,
                 "head_dim": 32,
                 "indexer_n_heads": 4,
-                "ple_layer_ids": [0],
-                "compress_ratios": [4],
+                "ple_layer_ids": [2],
+                "compress_ratios": [4, 4],
                 "num_experts": 2,
                 "moe_intermediate_size": 128,
             }
-            write_safetensors(d_q4 / "model.safetensors", {
+            q4_ts: dict[str, object] = {
                 "model.embed_tokens.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
                 "model.norm.weight": np.ones(128, dtype=np.float32),
                 "model.ngram_embedding.shard_1": ("BF16", f32_to_bf16_u16(np.ones((16, 128), dtype=np.float32))),
                 "model.ngram_embedding.shard_0": ("BF16", f32_to_bf16_u16(np.zeros((16, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.q_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.k_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.v_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, 128), dtype=np.float32))),
-                "model.layers.0.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+            }
+            for li in range(2):
+                q4_ts.update({
+                    f"model.layers.{li}.self_attn.q_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.k_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.v_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((64, 128), dtype=np.float32))),
+                    f"model.layers.{li}.self_attn.o_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.experts.gate_up_proj": ("BF16", f32_to_bf16_u16(np.zeros((2, 256, 128), dtype=np.float32))),
+                    f"model.layers.{li}.mlp.experts.down_proj": ("BF16", f32_to_bf16_u16(np.zeros((2, 128, 128), dtype=np.float32))),
+                })
+            # Official 1-based ple_layer_ids=[2] corresponds to layers.1.ple.*
+            q4_ts.update({
+                "model.layers.1.ple.conv1d.weight": np.zeros((128, 1, 4), dtype=np.float32),
+                "model.layers.1.ple.key_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.1.ple.value_proj.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "model.layers.1.ple.norm_conv.weight": np.ones(128, dtype=np.float32),
+                "model.layers.1.ple.norm_key.weight": np.ones(128, dtype=np.float32),
+                "model.layers.1.ple.norm_query.weight": np.ones(128, dtype=np.float32),
             })
+            write_safetensors(d_q4 / "model.safetensors", q4_ts)  # type: ignore[arg-type]
             with SafetensorsIndex(d_q4) as st_q4:
                 _, q4_kvs, q4_plans, _ = _plan_qwen4exp(d_q4, q4_cfg, st_q4)
                 q4_kv_map = dict((k, v) for k, _, v in q4_kvs)
                 self.assertEqual(q4_kv_map["qwen4exp.attention.indexer.head_count"], 4)
-                self.assertEqual(q4_kv_map["qwen4exp.ple.layers"][1], [0])
+                self.assertEqual(q4_kv_map["qwen4exp.ple.layers"][1], [1])
+                self.assertIn("blk.1.ple_key.weight", {p.name for p in q4_plans})
                 ple_plan = next(p for p in q4_plans if p.name == "per_layer_token_embd.weight")
                 self.assertEqual(ple_plan.dims_gguf, (128, 32))
                 ple_arr = ple_plan.loader()
                 # Verify numeric shard order: shard_0 (zeros) precedes shard_1 (ones)
                 self.assertEqual(float(ple_arr[0, 0]), 0.0)
                 self.assertEqual(float(ple_arr[16, 0]), 1.0)
+
+            # Incomplete MoE (missing down_proj) MUST raise KeyError
+            d_q4_inc = Path(td) / "q4_incomplete_moe"
+            d_q4_inc.mkdir()
+            q4_inc_ts = dict(q4_ts)
+            del q4_inc_ts["model.layers.0.mlp.experts.down_proj"]
+            write_safetensors(d_q4_inc / "model.safetensors", q4_inc_ts)  # type: ignore[arg-type]
+            with SafetensorsIndex(d_q4_inc) as st_inc:
+                with self.assertRaises(KeyError):
+                    _plan_qwen4exp(d_q4_inc, q4_cfg, st_inc)
+
+            # R2 P0 #1: --force MUST refuse when out_dir equals or contains hf_dir
+            with self.assertRaises(ValueError):
+                convert_hf_checkpoint_to_vtq(d_g4, d_g4, arch="gemma4", force=True, verbose=False)
+            with self.assertRaises(ValueError):
+                convert_hf_checkpoint_to_vtq(d_g4, d_g4.parent, arch="gemma4", force=True, verbose=False)
+
+            # R2 #5: Pinned tier violating allowed_tiers (e.g. Gate pinned T3 while Up min_tier=T4) MUST raise ValueError
+            with self.assertRaises(ValueError):
+                vma.allocate_mixed_vtq_plan(
+                    [vma.AllocUnit("blk.0.ffn_gate_exps.weight", 4096, "moe_gate_up", 0, False, vma.GGML_TYPE_BF16, 1.0, (vma.GGML_TYPE_VTQ_T4, vma.GGML_TYPE_VTQ_T5))],
+                    target_bpw=4.0,
+                    pinned_tiers={"blk.0.ffn_gate_exps.weight": vma.GGML_TYPE_VTQ_T3},
+                )
+
+            # R2 #7: Single tensor exceeding max_shard_bytes MUST fail fast with minimum --max-shard-gb guidance
+            from vtq_hf_common import plan_sharded_gguf_layout
+            with self.assertRaisesRegex(ValueError, "max-shard-gb"):
+                plan_sharded_gguf_layout(
+                    [("general.architecture", 8, "qwen4exp")],
+                    [{"name": "per_layer_token_embd.weight", "dims": [128, 32], "nbytes": 40 * 1024 * 1024 * 1024}],
+                    max_shard_bytes=32 * 1024 * 1024 * 1024,
+                )
 
             # P1 #16: --target-gb accounts for exact GGUF header + alignment overhead
             out_gb = Path(td) / "out_g4_gb"

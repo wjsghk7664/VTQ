@@ -666,8 +666,13 @@ def allocate_mixed_vtq_plan(
             protected_bytes += nb
             protected_params += u.n_params
         elif u.name in pins:
-            pinned_units.append(u)
             dt = pins[u.name]
+            if u.allowed_tiers and dt not in u.allowed_tiers:
+                raise ValueError(
+                    f"Pinned tier {ggml_type_name(dt)} for unit {u.name!r} violates allowed_tiers "
+                    f"{[ggml_type_name(t) for t in u.allowed_tiers]}"
+                )
+            pinned_units.append(u)
             pinned_bytes += calc_tensor_nbytes(u.n_params, dt)
             pinned_params += u.n_params
         else:
