@@ -1285,6 +1285,134 @@ class TestSensitivityAutoMixedAllocator(unittest.TestCase):
             if mf_gb["mixed_allocation"]["budget_feasible"]:
                 self.assertLessEqual(mf_gb["total_file_bytes"], 120_000)
 
+            # R3 post-review regressions (all 5 official native HF schemas + CMake managed arch marker):
+            # 1) Qwen4 PLE native metadata (max_ngram_size=3, actual table width=128, layer_multipliers/head_offsets/head_vocab_sizes)
+            q4_r3_cfg = dict(q4_cfg, max_ngram_size=3, ple_embed_dim=2048, layer_multipliers=[13, 29], head_offsets=[0, 16], head_vocab_sizes=[100, 200])
+            with SafetensorsIndex(d_q4) as st_q4_r3:
+                _, q4_r3_kvs, _, _ = _plan_qwen4exp(d_q4, q4_r3_cfg, st_q4_r3)
+                q4_r3_map = dict((k, v) for k, _, v in q4_r3_kvs)
+                self.assertEqual(q4_r3_map["qwen4exp.ple.ngram_size"], 3)
+                self.assertEqual(q4_r3_map["qwen4exp.embedding_length_per_layer_input"], 128)
+                self.assertEqual(q4_r3_map["qwen4exp.ple.layer_multipliers"][1], [13, 29])
+                self.assertEqual(q4_r3_map["qwen4exp.ple.head_offsets"][1], [0, 16])
+                self.assertEqual(q4_r3_map["qwen4exp.ple.head_vocab_sizes"][1], [100, 200])
+
+            # 2) Hy4.1 official engram_layer_ids + rope_parameters (deepseek_sparse_attention 1e7 vs sliding_attention 1e4)
+            d_hy_r3 = Path(td) / "hy_r3"
+            d_hy_r3.mkdir()
+            hy_r3_cfg = {
+                "architectures": ["HyV4FlashForConditionalGeneration"],
+                "text_config": {
+                    **hy_cfg["text_config"],
+                    "engram_layer_ids": [0],
+                    "engram_max_ngram_size": 3,
+                    "engram_n_embed_per_ngram": 768,
+                    "engram_n_head_per_ngram": 8,
+                    "rope_parameters": {
+                        "deepseek_sparse_attention": {"rope_theta": 10_000_000.0},
+                        "sliding_attention": {"rope_theta": 10_000.0},
+                    },
+                },
+            }
+            hy_r3_ts = dict(hy_ts)
+            hy_r3_ts["model.layers.0.engram.multi_head_embedding.embedding.weight"] = ("BF16", f32_to_bf16_u16(np.zeros((16, 128), dtype=np.float32)))
+            write_safetensors(d_hy_r3 / "model.safetensors", hy_r3_ts)  # type: ignore[arg-type]
+            with SafetensorsIndex(d_hy_r3) as st_hy3:
+                _, hy3_kvs, hy3_plans, _ = _plan_hy_v4_flash(d_hy_r3, hy_r3_cfg, st_hy3)
+                hy3_map = dict((k, v) for k, _, v in hy3_kvs)
+                self.assertEqual(hy3_map["hy_v4_flash.ple.layers"][1], [0])
+                self.assertEqual(hy3_map["hy_v4_flash.ple.ngram_size"], 3)
+                self.assertEqual(hy3_map["hy_v4_flash.embedding_length_per_layer_input"], 768)
+                self.assertAlmostEqual(hy3_map["hy_v4_flash.rope.freq_base"], 10_000_000.0)
+                self.assertAlmostEqual(hy3_map["hy_v4_flash.rope.freq_base_swa"], 10_000.0)
+                self.assertIn("blk.0.engram_embd.weight", {p.name for p in hy3_plans})
+
+            # 3) DeepSeek-V4.1 value_length defaults to head_dim=512 + engram_layer_ids & engram.embed.weight exported
+            d_ds_r3 = Path(td) / "ds_r3"
+            d_ds_r3.mkdir()
+            ds_r3_cfg = dict(ds_cfg, engram_layer_ids=[1], engram_max_ngram_size=4, engram_vocab_size=16000000, engram_n_heads=8, engram_head_dim=256)
+            ds_r3_ts = dict(ds_ts)
+            ds_r3_ts["layers.1.engram.embed.weight"] = ("BF16", f32_to_bf16_u16(np.zeros((16, 128), dtype=np.float32)))
+            write_safetensors(d_ds_r3 / "model.safetensors", ds_r3_ts)  # type: ignore[arg-type]
+            with SafetensorsIndex(d_ds_r3) as st_ds3:
+                _, ds3_kvs, ds3_plans, _ = _plan_deepseek_v41(d_ds_r3, ds_r3_cfg, st_ds3)
+                ds3_map = dict((k, v) for k, _, v in ds3_kvs)
+                self.assertEqual(ds3_map["deepseek_v41.attention.key_length"], 512)
+                self.assertEqual(ds3_map["deepseek_v41.attention.value_length"], 512)
+                self.assertEqual(ds3_map["deepseek_v41.engram.layers"][1], [1])
+                self.assertIn("blk.1.engram_embd.weight", {p.name for p in ds3_plans})
+
+            # 4) Mistral-5 official params.json (moe.expert_latent_dim, expert_hidden_dim, routed_scale, dsa, residual.wide_residual, gdp)
+            from convert_hf_to_vtq import _plan_mistral5
+            d_m5 = Path(td) / "m5_r3"
+            d_m5.mkdir()
+            m5_cfg = {
+                "hybrid_layer_pattern": "*-",
+                "dim": 128,
+                "vocab_size": 32,
+                "n_heads": 4,
+                "n_kv_heads": 2,
+                "head_dim": 64,
+                "squared_relu_tanh_clamp_scale": 16,
+                "dsa": {"n_heads": 8, "head_dim": 128, "topk": 2048},
+                "residual": {"wide_residual": {"num_residuals": 3}},
+                "gdp": {"n_qk_heads": 40, "n_v_heads": 40, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3, "decay": {"lower_bound": -20}},
+                "moe": {"num_experts": 4, "num_experts_per_tok": 2, "expert_latent_dim": 1536, "expert_hidden_dim": 7168, "routed_scale": 3.16},
+            }
+            write_safetensors(d_m5 / "consolidated.safetensors", {
+                "tok_embeddings.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 128), dtype=np.float32))),
+                "norm.weight": np.ones(128, dtype=np.float32),
+                "layers.0.attention_norm.weight": np.ones(128, dtype=np.float32),
+                "layers.0.attention.wq.weight": ("BF16", f32_to_bf16_u16(np.zeros((256, 128), dtype=np.float32))),
+                "layers.0.attention.wk.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "layers.0.attention.wv.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "layers.0.attention.wo.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 256), dtype=np.float32))),
+                "layers.1.ffn_norm.weight": np.ones(128, dtype=np.float32),
+                "layers.1.feed_forward.w1.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "layers.1.feed_forward.w2.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+                "layers.1.feed_forward.w3.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 128), dtype=np.float32))),
+            })
+            with SafetensorsIndex(d_m5) as st_m5:
+                _, m5_kvs, _, _ = _plan_mistral5(d_m5, m5_cfg, st_m5)
+                m5_map = dict((k, v) for k, _, v in m5_kvs)
+                self.assertEqual(m5_map["mistral5.expert_latent_length"], 1536)
+                self.assertEqual(m5_map["mistral5.attention.indexer.head_count"], 8)
+                self.assertEqual(m5_map["mistral5.wide_residual.stream_count"], 3)
+                self.assertAlmostEqual(m5_map["mistral5.expert_weights_scale"], 3.16, places=4)
+                self.assertEqual(m5_map["mistral5.ssm.group_count"], 40)
+                self.assertEqual(m5_map["mistral5.ssm.inner_size"], 2560)
+
+            # 5) Gemma-4 E2B/E4B hidden_size_per_layer_input=256 requires global & per-layer PLE weights
+            d_g4_ple = Path(td) / "g4_ple"
+            d_g4_ple.mkdir()
+            g4_ple_cfg = dict(g4_kv_cfg, hidden_size_per_layer_input=256)
+            g4_ple_ts = dict(g4_kv_ts)
+            g4_ple_ts.update({
+                "model.embed_tokens_per_layer.weight": ("BF16", f32_to_bf16_u16(np.zeros((32, 512), dtype=np.float32))),
+                "model.per_layer_model_projection.weight": ("BF16", f32_to_bf16_u16(np.zeros((512, 128), dtype=np.float32))),
+                "model.per_layer_projection_norm.weight": np.ones(256, dtype=np.float32),
+            })
+            for li in range(2):
+                g4_ple_ts.update({
+                    f"model.layers.{li}.per_layer_input_gate.weight": ("BF16", f32_to_bf16_u16(np.zeros((256, 128), dtype=np.float32))),
+                    f"model.layers.{li}.per_layer_projection.weight": ("BF16", f32_to_bf16_u16(np.zeros((128, 256), dtype=np.float32))),
+                    f"model.layers.{li}.post_per_layer_input_norm.weight": np.ones(128, dtype=np.float32),
+                })
+            write_safetensors(d_g4_ple / "model.safetensors", g4_ple_ts)  # type: ignore[arg-type]
+            with SafetensorsIndex(d_g4_ple) as st_g4p:
+                _, g4p_kvs, g4p_plans, _ = _plan_gemma4(d_g4_ple, g4_ple_cfg, st_g4p)
+                g4p_map = dict((k, v) for k, _, v in g4p_kvs)
+                g4p_names = {p.name for p in g4p_plans}
+                self.assertEqual(g4p_map["gemma4.embedding_length_per_layer_input"], 256)
+                self.assertIn("per_layer_token_embd.weight", g4p_names)
+                self.assertIn("per_layer_model_proj.weight", g4p_names)
+                self.assertIn("blk.0.inp_gate.weight", g4p_names)
+                self.assertIn("blk.1.proj.weight", g4p_names)
+
+            # 6) CMakeLists.txt distinguishes VTQ-managed cache from user CMAKE_CUDA_ARCHITECTURES
+            cm_txt = (Path(__file__).resolve().parent.parent / "CMakeLists.txt").read_text(encoding="utf-8")
+            self.assertIn("_VTQ_MANAGED_CUDA_ARCHS", cm_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

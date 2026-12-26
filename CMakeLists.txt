@@ -22,10 +22,12 @@ if(VTQ_ENABLE_CUDA)
   include(CheckLanguage)
   check_language(CUDA)
   if(CMAKE_CUDA_COMPILER)
-    # Preserve explicit user-supplied CMAKE_CUDA_ARCHITECTURES BEFORE enable_language(CUDA),
-    # because CMake CMP0104 initializes CMAKE_CUDA_ARCHITECTURES during enable_language(CUDA).
+    # Distinguish an explicit user -DCMAKE_CUDA_ARCHITECTURES=... from both CMake's CMP0104
+    # compiler default and VTQ's own cached selection across repeat configures.
     set(_vtq_user_cmake_cuda_archs "")
-    if(DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "")
+    if(DEFINED CMAKE_CUDA_ARCHITECTURES
+       AND NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL ""
+       AND (NOT DEFINED _VTQ_MANAGED_CUDA_ARCHS OR NOT "${CMAKE_CUDA_ARCHITECTURES}" STREQUAL "${_VTQ_MANAGED_CUDA_ARCHS}"))
       set(_vtq_user_cmake_cuda_archs "${CMAKE_CUDA_ARCHITECTURES}")
     endif()
 
@@ -65,9 +67,14 @@ if(VTQ_ENABLE_CUDA)
 
     if(_vtq_has_a_suffix AND CMAKE_VERSION VERSION_LESS "3.31")
       set(_vtq_use_manual_gencode ON)
-      set(CMAKE_CUDA_ARCHITECTURES OFF)
+      set(CMAKE_CUDA_ARCHITECTURES OFF CACHE STRING "CUDA architectures (managed by VTQ manual gencode)" FORCE)
+      set(_VTQ_MANAGED_CUDA_ARCHS "OFF" CACHE INTERNAL "VTQ-managed CMAKE_CUDA_ARCHITECTURES sentinel" FORCE)
+    elseif("${_vtq_user_cmake_cuda_archs}" STREQUAL "")
+      set(CMAKE_CUDA_ARCHITECTURES "${_vtq_arch_list}" CACHE STRING "CUDA architectures (managed by VTQ)" FORCE)
+      set(_VTQ_MANAGED_CUDA_ARCHS "${_vtq_arch_list}" CACHE INTERNAL "VTQ-managed CMAKE_CUDA_ARCHITECTURES sentinel" FORCE)
     else()
       set(CMAKE_CUDA_ARCHITECTURES "${_vtq_arch_list}")
+      unset(_VTQ_MANAGED_CUDA_ARCHS CACHE)
     endif()
 
     set(_vtq_cuda_flags -Wno-deprecated-gpu-targets)

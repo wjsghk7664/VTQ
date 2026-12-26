@@ -51,6 +51,7 @@ from vtq_hf_common import (  # noqa: E402
     GGUF_TYPE_BOOL,
     GGUF_TYPE_FLOAT32,
     GGUF_TYPE_INT32,
+    GGUF_TYPE_INT64,
     GGUF_TYPE_STRING,
     GGUF_TYPE_UINT32,
     SafetensorsIndex,
@@ -167,6 +168,7 @@ def _make_direct_adder(st: SafetensorsIndex, plans: list[PlannedTensor]) -> Call
         prot_dt: int | None = None,
         squeeze_mid1: bool = False,
         neg_exp: bool = False,
+        is_int: bool = False,
     ) -> bool:
         hk = _first_present(st, hf_candidates)
         if hk is None:
@@ -179,7 +181,10 @@ def _make_direct_adder(st: SafetensorsIndex, plans: list[PlannedTensor]) -> Call
         if squeeze_mid1 and len(eff_shape) == 3 and eff_shape[1] == 1:
             eff_shape = (eff_shape[0], eff_shape[2])
 
-        def _load(k: str = hk, sq: bool = squeeze_mid1, ne: bool = neg_exp) -> np.ndarray:
+        def _load(k: str = hk, sq: bool = squeeze_mid1, ne: bool = neg_exp, ii: bool = is_int) -> np.ndarray:
+            if ii:
+                _, _, arr_i = st.read_raw(k)
+                return np.ascontiguousarray(arr_i.astype(np.int32))
             arr = st.read_f32(k)
             if sq and arr.ndim == 3 and arr.shape[1] == 1:
                 arr = arr[:, 0, :]
@@ -191,6 +196,7 @@ def _make_direct_adder(st: SafetensorsIndex, plans: list[PlannedTensor]) -> Call
             name=gguf_name,
             dims_gguf=_pt_shape_to_gguf(eff_shape),
             loader=_load,
+            is_int=is_int,
             force_protected=force_prot,
             protected_dtype=prot_dt,
         ))
@@ -385,20 +391,11 @@ def _plan_qwen4exp(
     ]
     if "rope_dimension_sections" in tc:
         kvs.append((f"{arch}.rope.dimension_sections", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [int(x) for x in tc["rope_dimension_sections"]])))
-    if ple_layers:
-        kvs.extend([
-            (f"{arch}.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ple_layers)),
-            (f"{arch}.ple.ngram_size", GGUF_TYPE_UINT32, int(tc.get("ple_ngram_size", 2))),
-            (f"{arch}.ple.heads_per_ngram", GGUF_TYPE_UINT32, int(tc.get("ple_heads_per_ngram", 8))),
-            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, int(tc.get("embedding_length_per_layer_input", 256))),
-            (f"{arch}.ple.conv_kernel", GGUF_TYPE_UINT32, int(tc.get("ple_conv_kernel", 4))),
-        ])
-    if "num_nextn_predict_layers" in tc:
-        kvs.append((f"{arch}.nextn_predict_layers", GGUF_TYPE_UINT32, int(tc["num_nextn_predict_layers"])))
-    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="qwen2"))
 
+    # Resolve PLE embedding table first so actual table width feeds embedding_length_per_layer_input:
     plans: list[PlannedTensor] = []
     add_direct = _make_direct_adder(st, plans)
+    ple_table_dim: int | None = None
 
     # Global tensors:
     add_direct("token_embd.weight", [f"{pref}embed_tokens.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
@@ -407,7 +404,9 @@ def _plan_qwen4exp(
     add_direct("output_hc_norm.weight", [f"{pref}hyper_connection_mixer.hc_norm.weight", f"{pref}norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
     add_direct("output_hc_down.weight", [f"{pref}hyper_connection_mixer.input_mix_weight_down", f"{pref}hyper_connection_mixer.input_mix_weight_down.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
     add_direct("output_hc_up.weight", [f"{pref}hyper_connection_mixer.input_mix_weight_up", f"{pref}hyper_connection_mixer.input_mix_weight_up.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-    if not add_direct("per_layer_token_embd.weight", [f"{pref}embed_tokens_per_layer.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16):
+    if add_direct("per_layer_token_embd.weight", [f"{pref}embed_tokens_per_layer.weight"], force_prot=True, prot_dt=GGML_TYPE_BF16):
+        ple_table_dim = int(plans[-1].dims_gguf[0])
+    else:
         # Support official Qwen4 sharded PLE embeddings (`ngram_embedding.shard_0`, `shard_1`, ...)
         ple_shard_re = re.compile(r"(?:^|\.)ngram_embedding\.shard_(\d+)(?:\.weight)?$")
         shard_matches: list[tuple[int, str]] = []
@@ -421,13 +420,57 @@ def _plan_qwen4exp(
             first_sh = st.logical_shape(ple_keys[0])
             total_rows = sum(st.logical_shape(k)[0] for k in ple_keys)
             comb_sh = (total_rows,) + first_sh[1:]
+            ple_dims = _pt_shape_to_gguf(comb_sh)
+            ple_table_dim = int(ple_dims[0])
             plans.append(PlannedTensor(
                 name="per_layer_token_embd.weight",
-                dims_gguf=_pt_shape_to_gguf(comb_sh),
+                dims_gguf=ple_dims,
                 loader=lambda ks=ple_keys: np.ascontiguousarray(np.concatenate([st.read_f32(k) for k in ks], axis=0)),
                 force_protected=True,
                 protected_dtype=GGML_TYPE_BF16,
             ))
+
+    if ple_layers:
+        ple_cfg = tc.get("ple_config") if isinstance(tc.get("ple_config"), Mapping) else {}
+        ple_ngram_sz = _opt_int(tc, "ple_ngram_size", "max_ngram_size", "ngram_size", default=_opt_int(ple_cfg, "max_ngram_size", "ngram_size", default=2))
+        ple_heads = _opt_int(tc, "ple_heads_per_ngram", "heads_per_ngram", "ngram_num_heads", "engram_n_head_per_ngram", default=_opt_int(ple_cfg, "heads_per_ngram", "ngram_num_heads", default=8))
+        ple_conv_k = _opt_int(tc, "ple_conv_kernel", "ple_conv_kernel_size", default=_opt_int(ple_cfg, "conv_kernel_size", default=4))
+        ple_embd_len = ple_table_dim if ple_table_dim is not None else _opt_int(tc, "embedding_length_per_layer_input", "ple_embed_dim", default=256)
+        kvs.extend([
+            (f"{arch}.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ple_layers)),
+            (f"{arch}.ple.ngram_size", GGUF_TYPE_UINT32, ple_ngram_sz),
+            (f"{arch}.ple.heads_per_ngram", GGUF_TYPE_UINT32, ple_heads),
+            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, ple_embd_len),
+            (f"{arch}.ple.conv_kernel", GGUF_TYPE_UINT32, ple_conv_k),
+        ])
+        if tc.get("ple_embed_dim") is not None:
+            kvs.append((f"{arch}.ple.embed_dim", GGUF_TYPE_UINT32, int(tc["ple_embed_dim"])))
+        for kv_suffix, cfg_keys in (
+            ("layer_multipliers", ("layer_multipliers", "ple_layer_multipliers")),
+            ("head_offsets", ("head_offsets", "ngram_heads_offsets", "ple_head_offsets")),
+            ("head_vocab_sizes", ("head_vocab_sizes", "ngram_heads_vocab_sizes", "ple_head_vocab_sizes", "ngram_vocab_sizes")),
+        ):
+            raw_arr = None
+            for ck in cfg_keys:
+                if tc.get(ck) is not None:
+                    raw_arr = tc[ck]
+                    break
+                if ple_cfg.get(ck) is not None:
+                    raw_arr = ple_cfg[ck]
+                    break
+            if isinstance(raw_arr, (list, tuple)) and raw_arr:
+                flat_ints: list[int] = []
+                for item in raw_arr:
+                    if isinstance(item, (list, tuple)):
+                        flat_ints.extend(int(v) for v in item)
+                    else:
+                        flat_ints.append(int(item))
+                if flat_ints:
+                    arr_t = GGUF_TYPE_INT64 if any(v < -(1 << 31) or v >= (1 << 31) for v in flat_ints) else GGUF_TYPE_INT32
+                    kvs.append((f"{arch}.ple.{kv_suffix}", GGUF_TYPE_ARRAY, (arr_t, flat_ints)))
+    if "num_nextn_predict_layers" in tc:
+        kvs.append((f"{arch}.nextn_predict_layers", GGUF_TYPE_UINT32, int(tc["num_nextn_predict_layers"])))
+    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="qwen2"))
 
     for l in range(n_layers):
         lp = f"{pref}layers.{l}"
@@ -527,6 +570,9 @@ def _plan_qwen4exp(
             add_direct(f"{gp}.ple_norm_conv.weight", [f"{lp}.ple.norm_conv.weight", f"{lp}.per_layer_embedding.norm_conv.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ple_norm_key.weight", [f"{lp}.ple.norm_key.weight", f"{lp}.per_layer_embedding.norm_key.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
             add_direct(f"{gp}.ple_norm_query.weight", [f"{lp}.ple.norm_query.weight", f"{lp}.per_layer_embedding.norm_query.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+            add_direct(f"{gp}.ple.layer_multipliers", [f"{lp}.ple.layer_multipliers", f"{lp}.ple.ple_embedding.layer_multipliers"], force_prot=True, prot_dt=GGML_TYPE_I32, is_int=True)
+            add_direct(f"{gp}.ple.head_offsets", [f"{lp}.ple.head_offsets", f"{lp}.ple.ngram_heads_offsets", f"{lp}.ple.ple_embedding.head_offsets", f"{lp}.ple.ple_embedding.ngram_heads_offsets"], force_prot=True, prot_dt=GGML_TYPE_I32, is_int=True)
+            add_direct(f"{gp}.ple.head_vocab_sizes", [f"{lp}.ple.head_vocab_sizes", f"{lp}.ple.ngram_heads_vocab_sizes", f"{lp}.ple.ple_embedding.head_vocab_sizes", f"{lp}.ple.ple_embedding.ngram_heads_vocab_sizes"], force_prot=True, prot_dt=GGML_TYPE_I32, is_int=True)
 
     return arch, kvs, plans, n_layers
 
@@ -555,8 +601,15 @@ def _plan_hy_v4_flash(
     qk_head_dim = qk_nope + qk_rope
     rms_eps = _opt_float(tc, "rms_norm_eps", default=1e-5)
     swa_window = _opt_int(tc, "sliding_window", default=512)
-    rope_theta = _opt_float(tc, "rope_theta", default=10_000.0)
-    rope_theta_swa = _opt_float(tc, "rope_theta_swa", default=rope_theta)
+    rope_params = tc.get("rope_parameters") if isinstance(tc.get("rope_parameters"), Mapping) else {}
+    rope_dsa_p = (
+        rope_params.get("deepseek_sparse_attention")
+        if isinstance(rope_params.get("deepseek_sparse_attention"), Mapping)
+        else (rope_params.get("full_attention") if isinstance(rope_params.get("full_attention"), Mapping) else {})
+    )
+    rope_swa_p = rope_params.get("sliding_attention") if isinstance(rope_params.get("sliding_attention"), Mapping) else {}
+    rope_theta = _opt_float(rope_dsa_p, "rope_theta", default=_opt_float(tc, "rope_theta", default=10_000.0))
+    rope_theta_swa = _opt_float(rope_swa_p, "rope_theta", default=_opt_float(tc, "rope_theta_swa", default=rope_theta))
 
     if tc.get("sliding_window_pattern") is not None:
         swa_pat = [bool(x) for x in tc["sliding_window_pattern"]]
@@ -596,7 +649,11 @@ def _plan_hy_v4_flash(
         clamp_exp = [float(raw_clamp)] * n_layers
     else:
         clamp_exp = [0.0] * n_layers
-    raw_ple = tc.get("engram_layers") if tc.get("engram_layers") is not None else tc.get("ple_layers", [])
+    raw_ple = (
+        tc.get("engram_layer_ids")
+        if tc.get("engram_layer_ids") is not None
+        else (tc.get("engram_layers") if tc.get("engram_layers") is not None else tc.get("ple_layers", []))
+    )
     ple_layers = [int(x) for x in (raw_ple or [])]
 
     kvs: list[tuple[str, int, Any]] = [
@@ -642,10 +699,16 @@ def _plan_hy_v4_flash(
     if ple_layers:
         kvs.extend([
             (f"{arch}.ple.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ple_layers)),
-            (f"{arch}.ple.ngram_size", GGUF_TYPE_UINT32, _opt_int(tc, "engram_ngram_size", default=2)),
-            (f"{arch}.ple.heads_per_ngram", GGUF_TYPE_UINT32, _opt_int(tc, "engram_heads_per_ngram", default=8)),
-            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, _opt_int(tc, "engram_dim", default=256)),
+            (f"{arch}.ple.ngram_size", GGUF_TYPE_UINT32, _opt_int(tc, "engram_max_ngram_size", "engram_ngram_size", default=2)),
+            (f"{arch}.ple.heads_per_ngram", GGUF_TYPE_UINT32, _opt_int(tc, "engram_n_head_per_ngram", "engram_heads_per_ngram", default=8)),
+            (f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, _opt_int(tc, "engram_n_embed_per_ngram", "engram_dim", default=256)),
         ])
+        if tc.get("engram_pad_id") is not None:
+            kvs.append((f"{arch}.ple.pad_token_id", GGUF_TYPE_UINT32, int(tc["engram_pad_id"])))
+        if tc.get("engram_seed") is not None:
+            kvs.append((f"{arch}.ple.seed", GGUF_TYPE_UINT32, int(tc["engram_seed"])))
+        if isinstance(tc.get("engram_vocab_size"), list) and tc["engram_vocab_size"]:
+            kvs.append((f"{arch}.ple.vocab_size", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, [int(x) for x in tc["engram_vocab_size"]])))
     kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="default"))
 
     pref = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
@@ -757,33 +820,44 @@ def _plan_hy_v4_flash(
                         loader=lambda keys=ks: np.ascontiguousarray(np.stack([st.read_f32(k) for k in keys], axis=0)),
                     ))
 
-        # Optional Engram per-layer projections:
-        if l in ple_layers and f"{lp}.engram.value_proj.weight" in st:
-            key_projs = [f"{lp}.engram.key_projs.{i}.weight" for i in range(hc_count) if f"{lp}.engram.key_projs.{i}.weight" in st]
-            val_k = f"{lp}.engram.value_proj.weight"
-            all_kv = key_projs + [val_k]
-            rows_sum = sum(st.info(k)[1][0] for k in all_kv)
-            cols_kv = st.info(val_k)[1][1]
-            plans.append(PlannedTensor(
-                name=f"{gp}.engram_kv.weight",
-                dims_gguf=(cols_kv, rows_sum),
-                loader=lambda ks=all_kv: np.ascontiguousarray(np.concatenate([st.read_f32(k) for k in ks], axis=0)),
-            ))
-            add_direct(f"{gp}.engram_kv_b.weight", [f"{lp}.engram.kv_b.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            nk_k = f"{lp}.engram.norm_key.weight"
-            nq_k = f"{lp}.engram.norm_query.weight"
-            if nk_k in st and nq_k in st:
-                _, nk_sh = st.info(nk_k)
+        # Optional Engram per-layer embeddings & projections:
+        if l in ple_layers:
+            add_direct(
+                f"{gp}.engram_embd.weight",
+                [
+                    f"{lp}.engram.multi_head_embedding.embedding.weight",
+                    f"{lp}.engram.embed.weight",
+                    f"{lp}.engram.embedding.weight",
+                ],
+                force_prot=True,
+                prot_dt=GGML_TYPE_BF16,
+            )
+            if f"{lp}.engram.value_proj.weight" in st:
+                key_projs = [f"{lp}.engram.key_projs.{i}.weight" for i in range(hc_count) if f"{lp}.engram.key_projs.{i}.weight" in st]
+                val_k = f"{lp}.engram.value_proj.weight"
+                all_kv = key_projs + [val_k]
+                rows_sum = sum(st.info(k)[1][0] for k in all_kv)
+                cols_kv = st.info(val_k)[1][1]
                 plans.append(PlannedTensor(
-                    name=f"{gp}.engram_gate.weight",
-                    dims_gguf=_pt_shape_to_gguf(nk_sh),
-                    loader=lambda a=nk_k, b=nq_k: (st.read_f32(a) * st.read_f32(b)).astype(np.float32),
-                    force_protected=True,
-                    protected_dtype=GGML_TYPE_F32,
+                    name=f"{gp}.engram_kv.weight",
+                    dims_gguf=(cols_kv, rows_sum),
+                    loader=lambda ks=all_kv: np.ascontiguousarray(np.concatenate([st.read_f32(k) for k in ks], axis=0)),
                 ))
-            add_direct(f"{gp}.engram_lookup_norm.weight", [f"{lp}.engram.lookup_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.engram_pre_gamma.weight", [f"{lp}.engram.pre_gamma.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
-            add_direct(f"{gp}.engram_hc_scale.weight", [f"{lp}.engram.hc_scale.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.engram_kv_b.weight", [f"{lp}.engram.kv_b.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                nk_k = f"{lp}.engram.norm_key.weight"
+                nq_k = f"{lp}.engram.norm_query.weight"
+                if nk_k in st and nq_k in st:
+                    _, nk_sh = st.info(nk_k)
+                    plans.append(PlannedTensor(
+                        name=f"{gp}.engram_gate.weight",
+                        dims_gguf=_pt_shape_to_gguf(nk_sh),
+                        loader=lambda a=nk_k, b=nq_k: (st.read_f32(a) * st.read_f32(b)).astype(np.float32),
+                        force_protected=True,
+                        protected_dtype=GGML_TYPE_F32,
+                    ))
+                add_direct(f"{gp}.engram_lookup_norm.weight", [f"{lp}.engram.lookup_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.engram_pre_gamma.weight", [f"{lp}.engram.pre_gamma.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+                add_direct(f"{gp}.engram_hc_scale.weight", [f"{lp}.engram.hc_scale.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
     return arch, kvs, plans, n_layers
 
@@ -839,35 +913,55 @@ def _plan_mistral5(
     ln_eps = _opt_float(tc, "layer_norm_eps", default=1e-5)
 
     gdp = tc.get("gdp") if isinstance(tc.get("gdp"), Mapping) else {}
-    ssm_conv_k = _opt_int(gdp, "conv_kernel", default=_opt_int(tc, "ssm_conv_kernel", default=4))
-    ssm_inner = _opt_int(gdp, "inner_size", default=_opt_int(tc, "ssm_inner_size", default=d_model))
-    ssm_state = _opt_int(gdp, "state_size", default=_opt_int(tc, "ssm_state_size", default=128))
+    ssm_conv_k = _opt_int(gdp, "conv_kernel_size", "conv_kernel", default=_opt_int(tc, "ssm_conv_kernel", default=4))
     ssm_dt_rank = _opt_int(gdp, "n_v_heads", default=_opt_int(tc, "ssm_time_step_rank", default=32))
-    ssm_groups = _opt_int(gdp, "n_k_heads", default=_opt_int(tc, "ssm_group_count", default=16))
-    gdp_hh = _opt_int(gdp, "householder_count", default=3)
-    decay_min = _opt_float(gdp, "decay_min", default=0.0)
+    ssm_groups = _opt_int(gdp, "n_qk_heads", "n_k_heads", default=_opt_int(tc, "ssm_group_count", default=16))
+    ssm_state = _opt_int(gdp, "qk_head_dim", "state_size", default=_opt_int(tc, "ssm_state_size", default=128))
+    gdp_v_hd = _opt_int(gdp, "v_head_dim", default=0)
+    ssm_inner = _opt_int(
+        gdp,
+        "inner_size",
+        default=(ssm_dt_rank * gdp_v_hd if gdp_v_hd > 0 else _opt_int(tc, "ssm_inner_size", default=d_model)),
+    )
+    gdp_hh = _opt_int(gdp, "num_householder", "householder_count", default=3)
+    decay_cfg = gdp.get("decay") if isinstance(gdp.get("decay"), Mapping) else {}
+    decay_min = _opt_float(decay_cfg, "lower_bound", default=_opt_float(gdp, "decay_min", default=0.0))
 
-    wr = tc.get("wide_residual") if isinstance(tc.get("wide_residual"), Mapping) else {}
-    wr_streams = _opt_int(wr, "stream_count", default=_opt_int(tc, "wide_residual_streams", default=4))
+    res_cfg = tc.get("residual") if isinstance(tc.get("residual"), Mapping) else {}
+    wr = (
+        tc.get("wide_residual")
+        if isinstance(tc.get("wide_residual"), Mapping)
+        else (res_cfg.get("wide_residual") if isinstance(res_cfg.get("wide_residual"), Mapping) else {})
+    )
+    wr_streams = _opt_int(wr, "num_residuals", "stream_count", default=_opt_int(tc, "wide_residual_streams", default=4))
     wr_max_forget = _opt_float(wr, "max_forget", default=0.99)
-    relu_clamp = _opt_float(tc, "relu_sqr_clamp", default=0.0)
+    relu_clamp = _opt_float(tc, "squared_relu_tanh_clamp_scale", "relu_sqr_clamp", default=0.0)
 
-    idx_cfg = tc.get("indexer") if isinstance(tc.get("indexer"), Mapping) else {}
+    attn_cfg = tc.get("attention") if isinstance(tc.get("attention"), Mapping) else {}
+    idx_cfg = (
+        tc.get("dsa")
+        if isinstance(tc.get("dsa"), Mapping)
+        else (
+            attn_cfg.get("dsa")
+            if isinstance(attn_cfg.get("dsa"), Mapping)
+            else (tc.get("indexer") if isinstance(tc.get("indexer"), Mapping) else {})
+        )
+    )
     idx_heads = _opt_int(idx_cfg, "n_heads", default=_opt_int(tc, "index_n_heads", default=32))
     idx_dim = _opt_int(idx_cfg, "head_dim", default=_opt_int(tc, "index_head_dim", default=128))
-    idx_topk = _opt_int(idx_cfg, "top_k", default=_opt_int(tc, "index_topk", default=2048))
+    idx_topk = _opt_int(idx_cfg, "topk", "top_k", default=_opt_int(tc, "index_topk", default=2048))
 
     moe = tc.get("moe") if isinstance(tc.get("moe"), Mapping) else {}
     n_experts = _opt_int(moe, "num_experts", default=_opt_int(tc, "num_experts", default=128))
     n_used = _opt_int(moe, "num_experts_per_tok", default=_opt_int(tc, "num_experts_per_tok", default=8))
     n_shared = _opt_int(moe, "num_shared_experts", default=_opt_int(tc, "num_shared_experts", default=1))
-    shexp_ff = _opt_int(moe, "shared_intermediate_size", default=_opt_int(tc, "shared_expert_intermediate_size", default=4096))
-    exp_ff_default = _opt_int(moe, "intermediate_size", default=_opt_int(tc, "moe_intermediate_size", default=4096))
+    shexp_ff = _opt_int(moe, "shared_intermediate_size", "shared_expert_hidden_dim", default=_opt_int(tc, "shared_expert_intermediate_size", default=4096))
+    exp_ff_default = _opt_int(moe, "expert_hidden_dim", "intermediate_size", default=_opt_int(tc, "moe_intermediate_size", default=4096))
     dense_ff_default = _opt_int(tc, "hidden_dim", "intermediate_size", default=16384)
-    exp_lat = _opt_int(moe, "latent_dim", default=_opt_int(tc, "expert_latent_length", default=768))
-    exp_scale = _opt_float(moe, "weights_scale", default=1.0)
+    exp_lat = _opt_int(moe, "expert_latent_dim", "latent_dim", default=_opt_int(tc, "expert_latent_length", default=768))
+    exp_scale = _opt_float(moe, "routed_scale", "weights_scale", default=1.0)
     exp_norm = bool(moe.get("weights_norm", True))
-    exp_bias_logits = bool(moe.get("bias_in_logits", True))
+    exp_bias_logits = bool(moe.get("use_load_balancing_bias", moe.get("bias_in_logits", True)))
 
     kv_heads_arr = [n_kv if a_ch == "*" else 0 for (_, a_ch, _, _) in blocks]
     ff_dense_arr = [dense_ff_default if f_ch == "-" else 0 for (_, _, _, f_ch) in blocks]
@@ -1116,7 +1210,7 @@ def _plan_deepseek_v41(
     qk_nope = _opt_int(tc, "qk_nope_head_dim", default=128)
     rope_dim = _opt_int(tc, "qk_rope_head_dim", default=64)
     qk_dim = _opt_int(tc, "qk_head_dim", "head_dim", default=qk_nope + rope_dim)
-    v_dim = _opt_int(tc, "v_head_dim", default=128)
+    v_dim = _opt_int(tc, "v_head_dim", "head_dim", default=128)
     q_lora = _opt_int(tc, "q_lora_rank", default=1536)
     o_lora = _opt_int(tc, "o_lora_rank", default=512)
     o_groups = _opt_int(tc, "o_groups", default=4)
@@ -1186,6 +1280,24 @@ def _plan_deepseek_v41(
         (f"{arch}.hc.sinkhorn_iters", GGUF_TYPE_UINT32, hc_iters),
         (f"{arch}.hc.eps", GGUF_TYPE_FLOAT32, hc_eps),
     ]
+    ds_engram_layers = [int(x) for x in (tc.get("engram_layer_ids") or [])]
+    if ds_engram_layers:
+        kvs.append((f"{arch}.engram.layers", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, ds_engram_layers)))
+        if tc.get("engram_max_ngram_size") is not None:
+            kvs.append((f"{arch}.engram.max_ngram_size", GGUF_TYPE_UINT32, int(tc["engram_max_ngram_size"])))
+        if tc.get("engram_vocab_size") is not None:
+            kvs.append((f"{arch}.engram.vocab_size", GGUF_TYPE_UINT32, int(tc["engram_vocab_size"])))
+        if tc.get("engram_n_heads") is not None:
+            kvs.append((f"{arch}.engram.head_count", GGUF_TYPE_UINT32, int(tc["engram_n_heads"])))
+        if tc.get("engram_head_dim") is not None:
+            kvs.append((f"{arch}.engram.head_dim", GGUF_TYPE_UINT32, int(tc["engram_head_dim"])))
+        if tc.get("engram_pad_token_id") is not None:
+            kvs.append((f"{arch}.engram.pad_token_id", GGUF_TYPE_UINT32, int(tc["engram_pad_token_id"])))
+        if tc.get("engram_compressed_vocab_size") is not None:
+            kvs.append((f"{arch}.engram.compressed_vocab_size", GGUF_TYPE_UINT32, int(tc["engram_compressed_vocab_size"])))
+        if isinstance(tc.get("engram_num_embeddings"), list) and tc["engram_num_embeddings"]:
+            num_embs = [int(x) for x in tc["engram_num_embeddings"]]
+            kvs.append((f"{arch}.engram.num_embeddings", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT64, num_embs)))
     kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="deepseek-v3"))
 
     plans: list[PlannedTensor] = []
@@ -1228,7 +1340,10 @@ def _plan_deepseek_v41(
         add_direct(f"{gp}.indexer.k_norm.weight", [f"{lp}.attn.indexer.k_norm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.indexer.weights_proj.weight", [f"{lp}.attn.indexer.weights_proj.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
-        # Engram (optional):
+        # Engram (required on configured engram_layer_ids, optional otherwise):
+        is_ds_engram = l in ds_engram_layers
+        add_direct(f"{gp}.engram_embd.weight", [f"{lp}.engram.embed.weight", f"{lp}.engram.embedding.weight"], required=is_ds_engram, force_prot=True, prot_dt=GGML_TYPE_BF16)
+        add_direct(f"{gp}.engram_embd.scale", [f"{lp}.engram.embed.scale", f"{lp}.engram.scale", f"{lp}.engram.hc_scale"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.engram_kv.weight", [f"{lp}.engram.wkv.weight"])
         add_direct(f"{gp}.engram_q.weight", [f"{lp}.engram.q_weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.engram_k.weight", [f"{lp}.engram.k_weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
@@ -1307,6 +1422,7 @@ def _plan_gemma4(
     n_experts = raw_n_experts if is_moe else 0
     n_used = _opt_int(tc, "top_k_experts", "num_experts_per_tok", default=0) if is_moe else 0
     exp_ff = _opt_int(tc, "moe_intermediate_size", default=0) if is_moe else 0
+    g4_ple_dim = _opt_int(tc, "hidden_size_per_layer_input", "embedding_length_per_layer_input", default=0)
 
     kvs: list[tuple[str, int, Any]] = [
         ("general.architecture", GGUF_TYPE_STRING, arch),
@@ -1338,6 +1454,10 @@ def _plan_gemma4(
             (f"{arch}.expert_used_count", GGUF_TYPE_UINT32, n_used),
             (f"{arch}.expert_feed_forward_length", GGUF_TYPE_UINT32, exp_ff),
         ])
+    if g4_ple_dim > 0:
+        kvs.append((f"{arch}.embedding_length_per_layer_input", GGUF_TYPE_UINT32, g4_ple_dim))
+        if tc.get("vocab_size_per_layer_input") is not None:
+            kvs.append((f"{arch}.vocab_size_per_layer_input", GGUF_TYPE_UINT32, int(tc["vocab_size_per_layer_input"])))
     kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=vocab_size, cfg=tc, default_pre="gemma"))
 
     pref = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
@@ -1348,6 +1468,10 @@ def _plan_gemma4(
     if not bool(tc.get("tie_word_embeddings", True)):
         add_direct("output.weight", ["lm_head.weight", f"{pref}lm_head.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_Q8_0)
     add_direct("output_norm.weight", [f"{pref}norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
+    if g4_ple_dim > 0:
+        add_direct("per_layer_token_embd.weight", [f"{pref}embed_tokens_per_layer.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_BF16)
+        add_direct("per_layer_model_proj.weight", [f"{pref}per_layer_model_projection.weight"], required=True)
+        add_direct("per_layer_proj_norm.weight", [f"{pref}per_layer_projection_norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
 
     num_kv_shared_layers = _opt_int(tc, "num_kv_shared_layers", default=0)
     first_kv_shared_layer = n_layers - num_kv_shared_layers if num_kv_shared_layers > 0 else n_layers
@@ -1372,6 +1496,10 @@ def _plan_gemma4(
         add_direct(f"{gp}.ffn_up.weight", [f"{lp}.mlp.up_proj.weight"], required=True)
         add_direct(f"{gp}.ffn_down.weight", [f"{lp}.mlp.down_proj.weight"], required=True)
         add_direct(f"{gp}.post_ffw_norm.weight", [f"{lp}.post_feedforward_layernorm.weight"], force_prot=True, prot_dt=GGML_TYPE_F32)
+        if g4_ple_dim > 0:
+            add_direct(f"{gp}.inp_gate.weight", [f"{lp}.per_layer_input_gate.weight"], required=True)
+            add_direct(f"{gp}.proj.weight", [f"{lp}.per_layer_projection.weight"], required=True)
+            add_direct(f"{gp}.post_norm.weight", [f"{lp}.post_per_layer_input_norm.weight"], required=True, force_prot=True, prot_dt=GGML_TYPE_F32)
         add_direct(f"{gp}.layer_output_scale.weight", [f"{lp}.layer_scalar"], force_prot=True, prot_dt=GGML_TYPE_F32)
 
         if is_moe:
