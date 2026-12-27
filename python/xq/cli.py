@@ -111,9 +111,23 @@ def _run_forge_self_test() -> None:
         with open(mp, "r", encoding="utf-8") as f:
             assert f.read() == orig_text, "Existing manifest was corrupted after failed save!"
 
-    p2 = compute_safe_pow2_prescale(127.0, 12288)
+    p2 = compute_safe_pow2_prescale(30.0, 12288, act_abs_max=6.0)
     assert p2 > 0.0 and p2 <= 1.0 and (p2 == 2.0 ** round(np.log2(p2))), f"Bad pow2 prescale: {p2}"
+    assert 30.0 * 6.0 * 12288.0 * p2 <= 32768.0, f"Prescale did not prevent FP16 overflow: {p2}"
     assert E2EHealConfig().min_gain < 1.0 < E2EHealConfig().max_gain
+
+    # Regression: heal_row_scales_hessian accepts [M] and [M, 1], rejects mismatched shapes
+    rs_1d = np.full((W.shape[0],), 0.05, dtype=np.float32)
+    q_h1, rs_h1 = heal_row_scales_hessian(W / 0.05, W, H, rs_1d)
+    q_h2, rs_h2 = heal_row_scales_hessian(W / 0.05, W, H, rs_1d[:, None])
+    assert q_h1.shape == W.shape and rs_h1.shape == (W.shape[0],)
+    assert q_h2.shape == W.shape and rs_h2.shape == (W.shape[0],)
+    assert np.allclose(rs_h1, rs_h2, atol=1e-6)
+    try:
+        heal_row_scales_hessian(W / 0.05, W, H, np.ones((W.shape[0], 2), dtype=np.float32))
+        raise AssertionError("Expected ValueError for invalid rs_init shape [M, 2]")
+    except ValueError:
+        pass
 
     print(f"[PASS] XQ-Forge verified (GPTAQ {sq_plain:.2f}->{sq_gptaq:.2f} dB, rank-def={sq_rd:.2f} dB, 3-blk Schur OK, pow2={p2:g}, atomic manifest OK, MSE heal {sq_b:.2f}->{sq_a:.2f} dB, KL {kl0:.4f}->{kl1:.4f})!")
 

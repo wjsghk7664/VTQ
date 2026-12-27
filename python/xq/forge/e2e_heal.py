@@ -10,9 +10,10 @@ integer/trellis codes FROZEN:
   - Dimensionless multiplicative-gain re-parameterization:
         scale_eff = scale0 * clamp(gain, min_gain, max_gain)   (gain initialized to 1.0)
     eliminates scale-magnitude imbalance across layers (where raw scales span ~5e-4..5e-2).
-  - Exact power-of-2 FP16 pre-scaling in FrozenXQLinear prevents FP16 Tensor Core overflow
-    (>65504) when multiplying large integer trellis codes (`|q| <= 127`) over `K=12288`
-    before applying small per-row scales.
+  - Exact FP32 matmul accumulation inside `FrozenXQLinear` prevents FP16 Tensor Core overflow
+    (>65504) when multiplying integer trellis codes (`|q| <= 127`) over `K=12288` with large
+    activations, while `compute_safe_pow2_prescale(..., act_abs_max=...)` provides an exact
+    power-of-2 helper for optional FP16 pre-scaled callers.
 """
 
 from __future__ import annotations
@@ -48,13 +49,15 @@ def _require_torch():
         ) from exc
 
 
-def compute_safe_pow2_prescale(Q_int_abs_max: float, K: int) -> float:
+def compute_safe_pow2_prescale(Q_int_abs_max: float, K: int, act_abs_max: float = 1.0) -> float:
     """
-    Exact power-of-2 pre-scale `p2 = 2^floor(log2(c))` keeping `x_rot @ Q_int^T` well inside
-    FP16 finite range (<= 65504) with zero mantissa rounding error in `s_eff / p2`.
+    Exact power-of-2 pre-scale `p2 = 2^floor(log2(c))` guaranteeing the worst-case inner product
+    `K * Q_int_abs_max * act_abs_max * p2 <= 32768.0 < 65504.0` stays strictly inside FP16 finite
+    range with zero mantissa rounding error in `s_eff / p2`.
     """
-    c = 128.0 / (max(Q_int_abs_max, 1.0) * math.sqrt(max(float(K), 1.0)))
-    return float(2.0 ** math.floor(math.log2(max(c, 1e-5))))
+    denom = max(float(Q_int_abs_max), 1.0) * max(float(act_abs_max), 1e-6) * max(float(K), 1.0)
+    c = 32768.0 / denom
+    return float(2.0 ** math.floor(math.log2(max(c, 1e-12))))
 
 
 def build_frozen_xq_linear_class():
@@ -119,20 +122,19 @@ def build_frozen_xq_linear_class():
         def forward(self, x):
             xr = self.hadamard_in(x) if self.hadamard_in is not None else x
             if self.mode == "row":
-                s_eff = self.effective_scale()
-                p2 = self.prescale
-                xr_s = (xr.float() * p2).to(torch.float16)
-                y_raw = F.linear(xr_s, self.Q_int.to(torch.float16))
-                y = (y_raw.float() * (s_eff / p2)).to(x.dtype)
+                s_eff = self.effective_scale()  # FP32 [M]
+                # Exact FP32 inner product eliminates FP16 GEMM overflow for any K and activation peak.
+                y_raw = F.linear(xr.float(), self.Q_int.float())
+                y = (y_raw * s_eff).to(x.dtype)
             else:
                 M, K = self.Q_int.shape
                 nb = K // self.block_size
-                s_eff = self.effective_scale().to(torch.float16)  # [M, nb]
+                s_eff = self.effective_scale()  # FP32 [M, nb]
                 W_eff = (
-                    self.Q_int.view(M, nb, self.block_size).to(torch.float16)
+                    self.Q_int.view(M, nb, self.block_size).float()
                     * s_eff.unsqueeze(-1)
                 ).view(M, K)
-                y = F.linear(xr.to(torch.float16), W_eff).to(x.dtype)
+                y = F.linear(xr.float(), W_eff).to(x.dtype)
             if self.hadamard_out is not None:
                 y = self.hadamard_out(y)
             return y
@@ -140,19 +142,65 @@ def build_frozen_xq_linear_class():
     return FrozenXQLinear
 
 
-def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs):
+def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs, include_tail: bool = True):
     """
-    Memory-efficient exact Top-K Forward-KL:
-      KL(P_T || P_S) = sum_{k in TopK} P_T(k) * (log P_T(k) - log P_S(k))
-    Computes `log_softmax` in FP32 without materializing a full dense teacher tensor.
+    Memory-efficient exact Top-K Forward-KL in FP32 without materializing a full dense teacher tensor.
+
+    Parameters
+    ----------
+    student_logits:
+        Tensor `[..., V]` of student logits.
+    teacher_indices:
+        Integer tensor `[..., K]` of teacher top-K token indices.
+    teacher_probs:
+        Non-negative tensor `[..., K]` of teacher probabilities on `teacher_indices`.
+    include_tail:
+        If True (default), computes the exact `(K+1)`-outcome full-vocab Forward-KL including the
+        residual tail mass `p_rest = 1 - sum_k p_k` (matching `KL(P_T || P_S) >= 0` with exact
+        full-vocab gradient `q_j - p_j`; requires `0 < sum(teacher_probs) <= 1`).
+        If False, normalizes `teacher_probs` by its per-token sum over the Top-K support before
+        computing Forward-KL (`>= 0`).
     """
     torch = _require_torch()
     import torch.nn.functional as F  # type: ignore
 
+    p_t = teacher_probs.float()
+    if not torch.isfinite(p_t).all() or (p_t < 0.0).any():
+        raise ValueError("teacher_probs must be finite and non-negative")
+    p_sum = p_t.sum(dim=-1)
+    if (p_sum <= 0.0).any():
+        raise ValueError("teacher_probs must have strictly positive per-token probability mass")
+
     log_p_s = F.log_softmax(student_logits.float(), dim=-1)
     gathered = torch.gather(log_p_s, -1, teacher_indices.long())
-    p_t = teacher_probs.float().clamp_min(1e-12)
-    kl = (p_t * (torch.log(p_t) - gathered)).sum(dim=-1)
+
+    if include_tail:
+        if (p_sum > 1.0 + 1e-4).any():
+            raise ValueError("teacher_probs per-token sum exceeds 1.0 when include_tail=True")
+        p_t_clamped = p_t / p_sum.clamp_min(1.0).unsqueeze(-1)
+        pt_safe = p_t_clamped.clamp_min(1e-12)
+        kl_top = torch.where(
+            p_t_clamped > 0.0,
+            p_t_clamped * (torch.log(pt_safe) - gathered),
+            torch.zeros_like(p_t_clamped),
+        ).sum(dim=-1)
+        pt_rest = (1.0 - p_t_clamped.sum(dim=-1)).clamp_min(0.0)
+        ps_top_sum = torch.exp(gathered).sum(dim=-1).clamp(max=1.0 - 1e-7)
+        log_ps_rest = torch.log((1.0 - ps_top_sum).clamp_min(1e-12))
+        kl_rest = torch.where(
+            pt_rest > 1e-7,
+            pt_rest * (torch.log(pt_rest.clamp_min(1e-12)) - log_ps_rest),
+            torch.zeros_like(pt_rest),
+        )
+        return (kl_top + kl_rest).mean()
+
+    p_norm = p_t / p_sum.unsqueeze(-1)
+    pn_safe = p_norm.clamp_min(1e-12)
+    kl = torch.where(
+        p_norm > 0.0,
+        p_norm * (torch.log(pn_safe) - gathered),
+        torch.zeros_like(p_norm),
+    ).sum(dim=-1)
     return kl.mean()
 
 
@@ -169,9 +217,11 @@ def heal_e2e_forward_kl(
     Parameters
     ----------
     scale_params:
-        Trainable `scale_gain` parameters (initialized to 1.0) from `FrozenXQLinear` layers.
+        Trainable FP32 `scale_gain` parameters (initialized to 1.0) from `FrozenXQLinear` layers.
     norm_params:
-        Trainable `norm_gain` parameters (initialized to 1.0) wrapping existing RMSNorm weights.
+        Trainable FP32 `norm_gain` parameters (initialized to 1.0) wrapping existing RMSNorm weights.
+        Must be `torch.float32` so CUDA `GradScaler.unscale_()` never encounters FP16 gradients;
+        cast inside the model's forward pass if lower-precision activations are desired.
     step_loss_fn:
         Callable `(micro_step_idx) -> scalar_kl_tensor` executing one forward pass and returning
         the Forward-KL loss tensor (scaled internally by `1 / grad_accum`).
@@ -182,7 +232,8 @@ def heal_e2e_forward_kl(
 
     Returns
     -------
-    dict with keys `initial_kl`, `final_kl`, `skipped_steps`, `steps_completed`.
+    dict with keys `initial_kl`, `final_kl` (pre-update loss of last applied step),
+    `skipped_steps`, `steps_applied`, and `steps_completed` (total attempted steps).
     """
     torch = _require_torch()
     cfg = config or E2EHealConfig()
@@ -192,12 +243,19 @@ def heal_e2e_forward_kl(
     all_params = s_list + n_list
     if not all_params:
         raise ValueError("No trainable scale_gain or norm_gain parameters supplied")
+    for p in all_params:
+        if p.dtype != torch.float32:
+            raise ValueError(
+                f"All trainable healing gain parameters must have dtype torch.float32 (got {p.dtype}); "
+                "keep master gains in FP32 and cast inside forward if needed."
+            )
 
     param_groups = []
     if s_list:
         param_groups.append({"params": s_list, "lr": cfg.lr_scale})
     if n_list:
         param_groups.append({"params": n_list, "lr": cfg.lr_norm})
+    base_lrs = [g["lr"] for g in param_groups]
 
     opt = torch.optim.AdamW(param_groups, weight_decay=0.0)
     use_cuda = any(p.is_cuda for p in all_params)
@@ -218,16 +276,13 @@ def heal_e2e_forward_kl(
     initial_kl: Optional[float] = None
     last_kl = float("nan")
     skipped = 0
+    applied = 0
     micro_idx = 0
 
     for step in range(1, cfg.steps + 1):
         mult = lr_mult(step)
-        g_idx = 0
-        if s_list:
-            opt.param_groups[g_idx]["lr"] = cfg.lr_scale * mult
-            g_idx += 1
-        if n_list:
-            opt.param_groups[g_idx]["lr"] = cfg.lr_norm * mult
+        for group, base_lr in zip(opt.param_groups, base_lrs):
+            group["lr"] = base_lr * mult
 
         opt.zero_grad(set_to_none=True)
         acc_kl = 0.0
@@ -270,6 +325,7 @@ def heal_e2e_forward_kl(
         if initial_kl is None:
             initial_kl = acc_kl
         last_kl = acc_kl
+        applied += 1
 
         if on_log is not None and (step == 1 or step % cfg.log_interval == 0 or step == cfg.steps):
             cur_lr = opt.param_groups[0]["lr"]
@@ -280,5 +336,6 @@ def heal_e2e_forward_kl(
         "initial_kl": float(initial_kl) if initial_kl is not None else float("nan"),
         "final_kl": float(last_kl),
         "skipped_steps": int(skipped),
+        "steps_applied": int(applied),
         "steps_completed": int(cfg.steps),
     }

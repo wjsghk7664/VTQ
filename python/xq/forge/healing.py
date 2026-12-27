@@ -166,9 +166,18 @@ def heal_row_scales_hessian(
     """
     Qi = np.asarray(Q_int_rot, dtype=np.float64)
     Wr = np.asarray(W_ref_rot, dtype=np.float64)
+    if Qi.ndim != 2 or Wr.ndim != 2 or Qi.shape != Wr.shape:
+        raise ValueError(f"Q_int_rot and W_ref_rot must be 2D with matching shape, got {Qi.shape} and {Wr.shape}")
+    M, K = Qi.shape
     H = np.asarray(H_rot, dtype=np.float64)
     G_tgt = np.asarray(G_rot, dtype=np.float64) if G_rot is not None else H
+    if H.shape != (K, K) or G_tgt.shape != (K, K):
+        raise ValueError(f"H_rot and G_rot must have shape ({K}, {K}), got {H.shape} and {G_tgt.shape}")
     rs0 = np.asarray(rs_init, dtype=np.float64)
+    if rs0.shape == (M, 1):
+        rs0 = rs0.reshape(M)
+    elif rs0.shape != (M,):
+        raise ValueError(f"rs_init must have shape ({M},) or ({M}, 1), got {rs0.shape}")
 
     WG = Wr @ G_tgt
     QH = Qi @ H

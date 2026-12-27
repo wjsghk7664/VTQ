@@ -97,14 +97,14 @@ Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR b
     - `[4096×4096]`: `TXQ_T2.0` `R=1` **`0.031 ms`**, `R=16` **`0.079 ms` (`6.8 TOPS`)**, `R=64` **`0.109 ms` (`19.7 TOPS`)**, `R=256` **`0.263 ms` (`32.6 TOPS`)**; `TXQ_T3.0` `R=1` **`0.042 ms`**, `R=64` **`0.104 ms` (`20.6 TOPS`)**, `R=256` **`0.317 ms` (`27.1 TOPS`)**.
     - `[12288×8192]`: `TXQ_T2.0` `R=1` **`0.148 ms` (`170.3 GB/s`)**, `R=64` **`38.4 TOPS`**, `R=256` **`43.4 TOPS`**; `TXQ_T3.0` `R=1` **`0.194 ms` (`194.5 GB/s`)**, `R=64` **`32.1 TOPS`**, `R=256` **`34.8 TOPS`**.
 - **9-Architecture Cubin `0`-Spill & `nvdisasm` SASS Audit (`nvcc 12.9 -O3`) + Windows MSVC `/W4 /WX`**:
-  - All entry kernels across **`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, and `sm_120a`** (including `TXQ v1` `PRMT`-first `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3`, `40–57 regs`, `<= 8.5 KiB` SMEM) compile with **`0 B` spill stores / `0 B` spill loads**; Windows MSVC 2022 (`/W4 /WX`) + `nvcc 12.9 sm_86` (`CX_MODEL_SCOPE=all`, `46/46`) passes with **`0` warnings** and **`0` spills**.
+  - All entry kernels across **`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, and `sm_120a`** (both this repo's reference signed `include/xq/txq_kernels.cuh` kernels and the downstream `CUDAXceed` `1d426dc` runtime `PRMT`-first `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3` kernel, `40–57 regs`, `<= 8.5 KiB` SMEM) compile with **`0 B` spill stores / `0 B` spill loads**; Windows MSVC 2022 (`/W4 /WX`) + `nvcc 12.9 sm_86` (`CUDAXceed` `CX_MODEL_SCOPE=all`, `46/46`) passes with **`0` warnings** and **`0` spills**.
   - Decode INT32 ALU footprint (`nvdisasm`): `ATXQ T2.0` **`1.41–1.50 op/wt`**; `ATXQ T4.0-Fast` **`2.09–2.19 op/wt`**; `TXQ v1` (`32` wts → `int8x4`) **`4.56–4.59 op/wt` (`0` FP16 ops)**.
 
 ### Real 36-Layer `Qwen3-8B` End-to-End WikiText-2 PPL & Forward-KL Verification
 
-#### A. `XQ v2.2` + `XQ-Forge v2.2` (`seq = 2048`, Full `146`-Chunk = `299,078`-Token WikiText-2 Test, `131,072` Disjoint Cal Tokens)
+#### A. `XQ v2.2` + `XQ-Forge v2.2` (`seq = 2048`, Full `146`-Chunk = `299,008` Input / `298,862` Scored WikiText-2 Test Tokens, `131,072` Disjoint Cal Tokens)
 
-Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quantized, exact embedded BPE tokenizer, `146` non-overlapping `2048`-token chunks from `wiki.test.raw`, calibrated & healed strictly on disjoint `wiki.train.raw` with `64 × 2048 = 131,072` tokens = `10.67×` full rank for `K = 12,288`; `Q8_0` Teacher baseline **`PPL = 9.7397`**):
+Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quantized, exact embedded BPE tokenizer; `wiki.test.raw` tokenizes to `299,078` tokens and splits into `146` non-overlapping `2048`-token chunks = `299,008` input tokens with the trailing `70` remainder tokens dropped, scoring `146 × 2047 = 298,862` next-token targets for both PPL and full-vocab Top-64+tail Forward-KL; calibrated & healed strictly on disjoint `wiki.train.raw` with `64 × 2048 = 131,072` tokens = `10.67×` full rank for `K = 12,288`; `Q8_0` Teacher baseline **`PPL = 9.7397`**):
 
 | Configuration (`Qwen3-8B`) | Eff. `bpw` | GGUF Size | Scale Mode | Pre-Heal PPL | Pre-Heal Test KL | **Post `+0 B` Heal PPL** | **Post-Heal Test KL** | Heal Steps (`skip=0`) |
 |---|---:|---:|---|---:|---:|---:|---:|---:|

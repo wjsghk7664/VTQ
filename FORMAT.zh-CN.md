@@ -164,11 +164,11 @@
 
 ## 9. `XQ-Forge v2.2` 校准、`+0 B` 修复语义与旧版 `VTQ 1.0` 兼容性
 
-- **`XQ-Forge v2.2` 阶段 1 — 曲率排序逐层求解器（`gptaq_layer_solve(actorder=True)` + `xq_forge_v2_block128_cuda`）**：
-  - 按对角海森能量降序排列块（`TXQ` 为 `16` 列、`VXQ`/`ATXQ` 为 `128` 列，Block-ActOrder），在满秩校准（`N / K >= 10×`）下执行精确舒尔补块级 LDLQ 与非对称 GPTAQ 跨层漂移补偿（`alpha = 0.25`）。
+- **`XQ-Forge v2.2` 阶段 1 — 曲率排序逐层求解器（`gptaq_layer_solve(block_size=16|128, asym_alpha=0.25, actorder=True)` + `xq_forge_v2_block128_cuda`）**：
+  - 按对角海森能量降序排列块（`TXQ` 为 `block_size=16`、`VXQ`/`ATXQ` 为 `block_size=128`，Block-ActOrder），在满秩校准（`N / K >= 10×`）下执行精确舒尔补块级 LDLQ 与非对称 GPTAQ 跨层漂移补偿（实验参数 `asym_alpha = 0.25`）。
   - 在每个 `128` 列块（`VXQ`/`ATXQ`）内，在精确 $4 \times 4$ 海森块 $M_4$ 下执行因果 Step-4 滑动窗口 Lookahead-4 LDLQ-Viterbi，随后在不改变线缆格式的前提下，以 `+0 B` 对每行全部 `K/128` 个 FP16 块缩放执行岭稳定联合重解（`heal_block_scales_joint_hessian`）或闭式海森逐行缩放求解（`heal_row_scales_hessian`，用于 `TXQ`/`RowF32`）。
 - **`XQ-Forge v2.2` 阶段 2 — `+0 B` 乘性增益端到端 Forward-KL 修复（`xq.forge.e2e_heal`）**：
-  - 100% 冻结量化网格/整数码字，仅对现有逐行 FP32 缩放（`TXQ`）、逐块 FP16 缩放（`VXQ`/`ATXQ`）与现有 RMSNorm 权重采用无量纲乘性增益重参数化（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`，初值 `g = 1.0`），结合 Top-K 稀疏教师 Forward-KL（`KL(P_T || P_S)`）、消除 `K=12288` FP16 Tensor Core 溢出的精确 2 的幂预缩放（`compute_safe_pow2_prescale`）及动态 `GradScaler` 进行端到端优化 — **零额外线缆字节（`+0 B`），零额外运行时 FLOP**。
-- **位级一致的 `TXQ v1` 运行时解码优化（`decode_4wt_u8` + `dp4a.u32.s32`）**：
-  - 在 CUDA 路径上，`decode_4wt_u8` 先行字节重排（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`，无进位精确落在 `[0..60]`）并直接输入硬件 `dp4a.u32.s32`，每块仅执行一次 `30 · sum_a` 偏置抵消，与规范有符号 `[-30..+30]` 定义保持逐位完全一致。
+  - 100% 冻结量化网格/整数码字，仅对现有逐行 FP32 缩放（`TXQ`）、逐块 FP16 缩放（`VXQ`/`ATXQ`）与现有 FP32 RMSNorm 增益采用无量纲乘性增益重参数化（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`，初值 `g = 1.0`），结合全词表 Top-K + 残余尾分布稀疏教师 Forward-KL（`KL(P_T || P_S)`）、`FrozenXQLinear` 无溢出 FP32 内积累加（及可选 FP16 预缩放辅助函数 `compute_safe_pow2_prescale(..., act_abs_max=...)`）与动态 `GradScaler` 进行端到端优化 — **零额外线缆字节（`+0 B`），零额外运行时 FLOP**。
+- **位级一致的 `TXQ v1` CUDA 解码路径（`include/xq/txq.h` 与 `txq_kernels.cuh`）**：
+  - 在 CUDA 路径上，`decode_4wt_u8` 执行 `PRMT` 优先字节重排（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`，无进位精确落在 `[0..60]`），再由 `decode_4wt_s8` 转为对称有符号 `int8` `[-30..+30]`。本仓库参考内核（`include/xq/txq_kernels.cuh`）使用有符号 `__dp4a(int, int, ...)`（4-warp 归约，无需 `sum_a` 补偿）与 `mma.m16n8k32.s8.s8`；下游运行时（如 `CUDAXceed`）也可将 `decode_4wt_u8` 直接输入无符号权重 `dp4a.u32.s32` 并每块执行一次 `30 · sum_a` 偏置抵消（`W=8/SK=3`），与规范 `[-30..+30]` 定义保持逐位一致。
 - **旧版 `VTQ 1.0`（`VXQ v1`）兼容性**：头文件 `include/vtq/vtq.h` 自动转发至 `include/xq/vxq_v1.h`，对 `VTQ 1.0`（`GGUF Types 64..69`、4 状态 `CCE8`、`R_64` 双块 WHT 及 `Quadpair` 重排）保持 100% 二进制与 API 向后兼容。

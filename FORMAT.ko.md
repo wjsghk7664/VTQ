@@ -164,11 +164,11 @@
 
 ## 9. `XQ-Forge v2.2` 캘리브레이션·`+0 B` 힐링 규약 및 레거시 `VTQ 1.0` 호환성
 
-- **`XQ-Forge v2.2` 1단계 — 곡률 정렬 레이어 솔버 (`gptaq_layer_solve(actorder=True)` + `xq_forge_v2_block128_cuda`)**:
-  - 대각 헤시안 에너지 내림차순으로 블록(`TXQ` `16`열, `VXQ`/`ATXQ` `128`열)을 정렬(Block-ActOrder)하고, 풀랭크 캘리브레이션(`N / K >= 10×`) 기반의 정확한 슈어 보완 블록-LDLQ 및 비대칭 GPTAQ 층간 드리프트 보정(`alpha = 0.25`)을 수행합니다.
+- **`XQ-Forge v2.2` 1단계 — 곡률 정렬 레이어 솔버 (`gptaq_layer_solve(block_size=16|128, asym_alpha=0.25, actorder=True)` + `xq_forge_v2_block128_cuda`)**:
+  - 대각 헤시안 에너지 내림차순으로 블록(`TXQ` `block_size=16`, `VXQ`/`ATXQ` `block_size=128`)을 정렬(Block-ActOrder)하고, 풀랭크 캘리브레이션(`N / K >= 10×`) 기반의 정확한 슈어 보완 블록-LDLQ 및 비대칭 GPTAQ 층간 드리프트 보정(실험 인자 `asym_alpha = 0.25`)을 수행합니다.
   - 각 `128`열 블록(`VXQ`/`ATXQ`) 내부에서는 정확한 $4 \times 4$ 헤시안 블록 $M_4$ 하에서 인과 Step-4 슬라이딩 윈도우 Lookahead-4 LDLQ-비터비를 실행한 뒤, 와이어 포맷 변경 없이 행당 전체 `K/128`개 FP16 블록 스케일(`heal_block_scales_joint_hessian`) 또는 행 스케일 폐형식 헤시안 해(`heal_row_scales_hessian`, `TXQ`/`RowF32`)를 `+0 B`로 재최적화합니다.
 - **`XQ-Forge v2.2` 2단계 — `+0 B` 승수 게인 E2E Forward-KL 힐링 (`xq.forge.e2e_heal`)**:
-  - 양자화된 트렐리스·정수 코드를 100% 동결한 채 기존 행별 FP32 스케일(`TXQ`), 블록별 FP16 스케일(`VXQ`/`ATXQ`), 기존 RMSNorm 가중치만 무차원 승수 게인(`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, 초기값 `g = 1.0`)으로 재매개변수화하고, Top-K 희소 교사 Forward-KL(`KL(P_T || P_S)`), `K=12288` FP16 Tensor Core 오버플로우를 제거하는 정확한 2의 거듭제곱 프리-스케일(`compute_safe_pow2_prescale`), 동적 `GradScaler`로 최적화합니다 — **추가 와이어 바이트 `+0 B`, 런타임 추가 FLOP `0`**.
-- **비트 일치 `TXQ v1` 런타임 디코드 최적화 (`decode_4wt_u8` + `dp4a.u32.s32`)**:
-  - CUDA 경로에서 `decode_4wt_u8`는 `PRMT` 우선 바이트 재배열(`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`, 캐리 0으로 `[0..60]` 정확 계산) 후 하드웨어 `dp4a.u32.s32`와 블록당 1회 `30 · sum_a` 바이어스 보정을 수행하며, 규범 부호형 `[-30..+30]` 스펙과 비트 단위 완전 일치를 유지합니다.
+  - 양자화된 트렐리스·정수 코드를 100% 동결한 채 기존 행별 FP32 스케일(`TXQ`), 블록별 FP16 스케일(`VXQ`/`ATXQ`), 기존 FP32 RMSNorm 게인만 무차원 승수 게인(`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, 초기값 `g = 1.0`)으로 재매개변수화하고, 전체 어휘 Top-K + 잔여 꼬리 희소 교사 Forward-KL(`KL(P_T || P_S)`), `FrozenXQLinear`의 오버플로우 없는 FP32 내적 누산(및 선택적 FP16 프리-스케일 호출자용 `compute_safe_pow2_prescale(..., act_abs_max=...)`), 동적 `GradScaler`로 최적화합니다 — **추가 와이어 바이트 `+0 B`, 런타임 추가 FLOP `0`**.
+- **비트 일치 `TXQ v1` CUDA 디코드 경로 (`include/xq/txq.h` & `txq_kernels.cuh`)**:
+  - CUDA 경로에서 `decode_4wt_u8`는 `PRMT` 우선 바이트 재배열(`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`, 캐리 0으로 `[0..60]` 정확 계산)을 수행하고 `decode_4wt_s8`가 대칭 부호형 `int8` `[-30..+30]`로 변환합니다. 본 저장소 레퍼런스 커널(`include/xq/txq_kernels.cuh`)은 부호형 `__dp4a(int, int, ...)`(4-워프 축소, 별도 `sum_a` 보정 없음) 및 `mma.m16n8k32.s8.s8`을 실행하며, 하위 런타임(`CUDAXceed` 등)은 `decode_4wt_u8`를 비부호 가중치 `dp4a.u32.s32`와 블록당 1회 `30 · sum_a` 바이어스 보정(`W=8/SK=3`)에 직결해 규범 `[-30..+30]` 스펙과 비트 단위 완전 일치를 유지할 수 있습니다.
 - **레거시 `VTQ 1.0` (`VXQ v1`) 호환성**: `include/vtq/vtq.h` 헤더는 `include/xq/vxq_v1.h`로 포워딩되며 `VTQ 1.0`(`GGUF Types 64..69`, 4-상태 `CCE8`, `R_64` 이중 블록 WHT, `Quadpair` 스위즐)과 100% 바이너리·API 하위 호환을 유지합니다.

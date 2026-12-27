@@ -97,14 +97,14 @@
     - `[4096×4096]`: `TXQ_T2.0` `R=1` **`0.031 ms`**, `R=16` **`0.079 ms` (`6.8 TOPS`)**, `R=64` **`0.109 ms` (`19.7 TOPS`)**, `R=256` **`0.263 ms` (`32.6 TOPS`)**; `TXQ_T3.0` `R=1` **`0.042 ms`**, `R=64` **`0.104 ms` (`20.6 TOPS`)**, `R=256` **`0.317 ms` (`27.1 TOPS`)**.
     - `[12288×8192]`: `TXQ_T2.0` `R=1` **`0.148 ms` (`170.3 GB/s`)**, `R=64` **`38.4 TOPS`**, `R=256` **`43.4 TOPS`**; `TXQ_T3.0` `R=1` **`0.194 ms` (`194.5 GB/s`)**, `R=64` **`32.1 TOPS`**, `R=256` **`34.8 TOPS`**.
 - **9-아키텍처 Cubin `0`-스필 & `nvdisasm` SASS 감사 (`nvcc 12.9 -O3`) + Windows MSVC `/W4 /WX`**:
-  - **`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`** 전 9개 아키텍처 엔트리 커널(`TXQ v1` `PRMT` 우선 `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3` 포함, `40–57 regs`, `<= 8.5 KiB` SMEM) **`0 B` spill stores / `0 B` spill loads** 통과; Windows MSVC 2022 (`/W4 /WX`) + `nvcc 12.9 sm_86` (`CX_MODEL_SCOPE=all`, `46/46`) **경고 `0`건 · 스필 `0`건** 통과.
+  - **`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, `sm_120a`** 전 9개 아키텍처 엔트리 커널(본 저장소의 부호형 레퍼런스 `include/xq/txq_kernels.cuh` 커널 및 하위 `CUDAXceed` `1d426dc` 런타임의 `PRMT` 우선 `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3` 커널 포함, `40–57 regs`, `<= 8.5 KiB` SMEM) **`0 B` spill stores / `0 B` spill loads** 통과; Windows MSVC 2022 (`/W4 /WX`) + `nvcc 12.9 sm_86` (`CUDAXceed` `CX_MODEL_SCOPE=all`, `46/46`) **경고 `0`건 · 스필 `0`건** 통과.
   - 디코드 INT32 ALU 명령 수 (`nvdisasm`): `ATXQ T2.0` **`1.41–1.50 op/wt`**; `ATXQ T4.0-Fast` **`2.09–2.19 op/wt`**; `TXQ v1` (`32`가중치 → `int8x4`) **`4.56–4.59 op/wt` (`0` FP16 ops)**.
 
 ### 실제 36-레이어 `Qwen3-8B` 종단 WikiText-2 PPL 및 Forward-KL 검증
 
-#### A. `XQ v2.2` + `XQ-Forge v2.2` (`seq = 2048`, 전체 `146`-청크 = `299,078`-토큰 WikiText-2 Test, 완전 분리 `131,072` 캘리브레이션 토큰)
+#### A. `XQ v2.2` + `XQ-Forge v2.2` (`seq = 2048`, 전체 `146`-청크 = 입력 `299,008` / 채점 `298,862` WikiText-2 Test 토큰, 완전 분리 `131,072` 캘리브레이션 토큰)
 
-`Qwen3-8B-Q8_0.gguf` 기준(36레이어 252개 선형 행렬 전부 양자화, 내장 BPE 토크나이저, `wiki.test.raw` 비중복 `146 × 2048 = 299,078` 토큰 평가, 완전 분리 `wiki.train.raw` `64 × 2048 = 131,072` 토큰 = `K = 12,288` 대비 `10.67×` 풀랭크 캘리브레이션·힐링; `Q8_0` 교사 기준선 **`PPL = 9.7397`**):
+`Qwen3-8B-Q8_0.gguf` 기준(36레이어 252개 선형 행렬 전부 양자화, 내장 BPE 토크나이저; `wiki.test.raw` 원본 `299,078` 토큰을 비중복 `146 × 2048 = 299,008` 입력 토큰으로 분할하고 마지막 `70` 잔여 토큰은 제외했으며, PPL 및 전 어휘 Top-64+꼬리 Forward-KL 모두 `146 × 2047 = 298,862`개 다음 토큰 예측을 분모로 집계; 완전 분리 `wiki.train.raw` `64 × 2048 = 131,072` 토큰 = `K = 12,288` 대비 `10.67×` 풀랭크 캘리브레이션·힐링; `Q8_0` 교사 기준선 **`PPL = 9.7397`**):
 
 | 구성 (`Qwen3-8B`) | 실효 `bpw` | GGUF 용량 | 스케일 모드 | Pre-Heal PPL | Pre-Heal Test KL | **Post `+0 B` Heal PPL** | **Post-Heal Test KL** | 힐링 스텝 (`skip=0`) |
 |---|---:|---:|---|---:|---:|---:|---:|---:|

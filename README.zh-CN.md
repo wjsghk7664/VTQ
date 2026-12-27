@@ -97,14 +97,14 @@
     - `[4096×4096]`：`TXQ_T2.0` `R=1` **`0.031 ms`**，`R=16` **`0.079 ms`（`6.8 TOPS`）**，`R=64` **`0.109 ms`（`19.7 TOPS`）**，`R=256` **`0.263 ms`（`32.6 TOPS`）**；`TXQ_T3.0` `R=1` **`0.042 ms`**，`R=64` **`0.104 ms`（`20.6 TOPS`）**，`R=256` **`0.317 ms`（`27.1 TOPS`）**。
     - `[12288×8192]`：`TXQ_T2.0` `R=1` **`0.148 ms`（`170.3 GB/s`）**，`R=64` **`38.4 TOPS`**，`R=256` **`43.4 TOPS`**；`TXQ_T3.0` `R=1` **`0.194 ms`（`194.5 GB/s`）**，`R=64` **`32.1 TOPS`**，`R=256` **`34.8 TOPS`**。
 - **9 架构 Cubin 零溢出与 `nvdisasm` SASS 审计（`nvcc 12.9 -O3`）+ Windows MSVC `/W4 /WX`**：
-  - **`sm_70`、`sm_75`、`sm_80`、`sm_86`、`sm_89`、`sm_90a`、`sm_100a`、`sm_103a`、`sm_120a`** 全 9 架构入口内核（含 `TXQ v1` `PRMT` 优先 `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3`，`40–57 regs`，`<= 8.5 KiB` SMEM）均以 **`0 B` 溢出写 / `0 B` 溢出读**通过；Windows MSVC 2022（`/W4 /WX`）+ `nvcc 12.9 sm_86`（`CX_MODEL_SCOPE=all`，`46/46`）**`0` 警告 · `0` 溢出**通过。
+  - **`sm_70`、`sm_75`、`sm_80`、`sm_86`、`sm_89`、`sm_90a`、`sm_100a`、`sm_103a`、`sm_120a`** 全 9 架构入口内核（涵盖本仓库有符号参考 `include/xq/txq_kernels.cuh` 内核以及下游 `CUDAXceed` `1d426dc` 运行时的 `PRMT` 优先 `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3` 内核，`40–57 regs`，`<= 8.5 KiB` SMEM）均以 **`0 B` 溢出写 / `0 B` 溢出读**通过；Windows MSVC 2022（`/W4 /WX`）+ `nvcc 12.9 sm_86`（`CUDAXceed` `CX_MODEL_SCOPE=all`，`46/46`）**`0` 警告 · `0` 溢出**通过。
   - 解码 INT32 ALU 指令数（`nvdisasm`）：`ATXQ T2.0` **`1.41–1.50 op/wt`**；`ATXQ T4.0-Fast` **`2.09–2.19 op/wt`**；`TXQ v1`（`32` 权重 → `int8x4`）**`4.56–4.59 op/wt`（`0` FP16 ops）**。
 
 ### 真实 36 层 `Qwen3-8B` 端到端 WikiText-2 PPL 与 Forward-KL 验证
 
-#### A. `XQ v2.2` + `XQ-Forge v2.2`（`seq = 2048`，全量 `146` 块 = `299,078` Token WikiText-2 测试集，互不重叠 `131,072` 校准 Token）
+#### A. `XQ v2.2` + `XQ-Forge v2.2`（`seq = 2048`，全量 `146` 块 = 输入 `299,008` / 计分 `298,862` WikiText-2 测试 Token，互不重叠 `131,072` 校准 Token）
 
-基于 `Qwen3-8B-Q8_0.gguf`（36 层全部 252 个线性层量化，内嵌 BPE 分词器，`wiki.test.raw` 互不重叠 `146 × 2048 = 299,078` tokens 评测，严格在互不重叠 `wiki.train.raw` `64 × 2048 = 131,072` tokens = `K = 12,288` 的 `10.67×` 满秩上校准与修复；`Q8_0` 教师基准 **`PPL = 9.7397`**）：
+基于 `Qwen3-8B-Q8_0.gguf`（36 层全部 252 个线性层量化，内嵌 BPE 分词器；`wiki.test.raw` 共分词为 `299,078` tokens，按 `146 × 2048 = 299,008` 互不重叠输入块切分并丢弃末尾 `70` 余数 token，PPL 与全词表 Top-64+残余尾 Forward-KL 均以 `146 × 2047 = 298,862` 个下一 token 预测为分母汇总；严格在互不重叠 `wiki.train.raw` `64 × 2048 = 131,072` tokens = `K = 12,288` 的 `10.67×` 满秩上校准与修复；`Q8_0` 教师基准 **`PPL = 9.7397`**）：
 
 | 配置（`Qwen3-8B`） | 有效 `bpw` | GGUF 体积 | 缩放模式 | Pre-Heal PPL | Pre-Heal Test KL | **Post `+0 B` Heal PPL** | **Post-Heal Test KL** | 修复步数（`skip=0`） |
 |---|---:|---:|---|---:|---:|---:|---:|---:|
