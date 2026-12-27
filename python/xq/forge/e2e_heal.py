@@ -121,20 +121,21 @@ def build_frozen_xq_linear_class():
 
         def forward(self, x):
             xr = self.hadamard_in(x) if self.hadamard_in is not None else x
-            if self.mode == "row":
-                s_eff = self.effective_scale()  # FP32 [M]
-                # Exact FP32 inner product eliminates FP16 GEMM overflow for any K and activation peak.
-                y_raw = F.linear(xr.float(), self.Q_int.float())
-                y = (y_raw * s_eff).to(x.dtype)
-            else:
-                M, K = self.Q_int.shape
-                nb = K // self.block_size
-                s_eff = self.effective_scale()  # FP32 [M, nb]
-                W_eff = (
-                    self.Q_int.view(M, nb, self.block_size).float()
-                    * s_eff.unsqueeze(-1)
-                ).view(M, K)
-                y = F.linear(xr.float(), W_eff).to(x.dtype)
+            with torch.autocast(device_type=xr.device.type, enabled=False):
+                if self.mode == "row":
+                    s_eff = self.effective_scale()  # FP32 [M]
+                    # Exact FP32 inner product (even under FP16 autocast) eliminates GEMM overflow.
+                    y_raw = F.linear(xr.float(), self.Q_int.float())
+                    y = (y_raw * s_eff).to(x.dtype)
+                else:
+                    M, K = self.Q_int.shape
+                    nb = K // self.block_size
+                    s_eff = self.effective_scale()  # FP32 [M, nb]
+                    W_eff = (
+                        self.Q_int.view(M, nb, self.block_size).float()
+                        * s_eff.unsqueeze(-1)
+                    ).view(M, K)
+                    y = F.linear(xr.float(), W_eff).to(x.dtype)
             if self.hadamard_out is not None:
                 y = self.hadamard_out(y)
             return y
@@ -156,13 +157,13 @@ def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs, inclu
         Non-negative tensor `[..., K]` of teacher probabilities on `teacher_indices`.
     include_tail:
         If True (default), computes the exact `(K+1)`-outcome full-vocab Forward-KL including the
-        residual tail mass `p_rest = 1 - sum_k p_k` (matching `KL(P_T || P_S) >= 0` with exact
-        full-vocab gradient `q_j - p_j`; requires `0 < sum(teacher_probs) <= 1`).
+        residual tail mass `p_rest = 1 - sum_k p_k` in log-space via `logsumexp` over non-Top-K
+        student logits (`KL >= 0`, exact gradient of the `(K+1)`-outcome aggregated distribution
+        without tail-probability clamping; requires `0 < sum(teacher_probs) <= 1`).
         If False, normalizes `teacher_probs` by its per-token sum over the Top-K support before
         computing Forward-KL (`>= 0`).
     """
     torch = _require_torch()
-    import torch.nn.functional as F  # type: ignore
 
     p_t = teacher_probs.float()
     if not torch.isfinite(p_t).all() or (p_t < 0.0).any():
@@ -171,8 +172,10 @@ def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs, inclu
     if (p_sum <= 0.0).any():
         raise ValueError("teacher_probs must have strictly positive per-token probability mass")
 
-    log_p_s = F.log_softmax(student_logits.float(), dim=-1)
-    gathered = torch.gather(log_p_s, -1, teacher_indices.long())
+    logits_f = student_logits.float()
+    idx = teacher_indices.long()
+    log_z = torch.logsumexp(logits_f, dim=-1, keepdim=True)
+    gathered = torch.gather(logits_f, -1, idx) - log_z
 
     if include_tail:
         if (p_sum > 1.0 + 1e-4).any():
@@ -185,11 +188,20 @@ def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs, inclu
             torch.zeros_like(p_t_clamped),
         ).sum(dim=-1)
         pt_rest = (1.0 - p_t_clamped.sum(dim=-1)).clamp_min(0.0)
-        ps_top_sum = torch.exp(gathered).sum(dim=-1).clamp(max=1.0 - 1e-7)
-        log_ps_rest = torch.log((1.0 - ps_top_sum).clamp_min(1e-12))
+        # Compute log P_S(rest) directly in log-space to avoid float32 cancellation & clamp gradient death.
+        non_topk_logits = logits_f.scatter(-1, idx, float("-inf"))
+        log_ps_rest_raw = torch.logsumexp(non_topk_logits, dim=-1) - log_z.squeeze(-1)
+        if ((pt_rest > 1e-6) & (~torch.isfinite(log_ps_rest_raw))).any():
+            raise ValueError(
+                "Non-zero residual teacher tail mass (1 - sum(teacher_probs) > 0) requires at least one "
+                "vocabulary token outside teacher_indices"
+            )
+        has_tail = (pt_rest > 0.0) & torch.isfinite(log_ps_rest_raw)
+        log_ps_rest_safe = torch.where(has_tail, log_ps_rest_raw, torch.zeros_like(log_ps_rest_raw))
+        pt_rest_safe = pt_rest.clamp_min(1e-12)
         kl_rest = torch.where(
-            pt_rest > 1e-7,
-            pt_rest * (torch.log(pt_rest.clamp_min(1e-12)) - log_ps_rest),
+            has_tail,
+            pt_rest * (torch.log(pt_rest_safe) - log_ps_rest_safe),
             torch.zeros_like(pt_rest),
         )
         return (kl_top + kl_rest).mean()
