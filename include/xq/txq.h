@@ -79,11 +79,14 @@ XQ_HD XQ_FI uint32_t decode_4wt_u8(uint32_t cw0, uint32_t cw1) {
   const uint32_t h1 = (cw1 & 0xFFFFu) * kTxqMult;
   const uint32_t a0 = h0 - 15u * ((h0 >> 4) & 0x0F0F0F0Fu);
   const uint32_t a1 = h1 - 15u * ((h1 >> 4) & 0x0F0F0F0Fu);
+#if defined(__CUDA_ARCH__)
+  // PRMT-first byte add: each byte of a0/a1 is in [0..30], so lo + hi is exact in [0..60] with zero carry!
+  const uint32_t lo = __byte_perm(a0, a1, 0x5410u);
+  const uint32_t hi = __byte_perm(a0, a1, 0x7632u);
+  return lo + hi;
+#else
   const uint32_t p0 = a0 + (a0 >> 16);
   const uint32_t p1 = a1 + (a1 >> 16);
-#if defined(__CUDA_ARCH__)
-  return __byte_perm(p0, p1, 0x5410u);
-#else
   return (p0 & 0xFFFFu) | ((p1 & 0xFFFFu) << 16);
 #endif
 }

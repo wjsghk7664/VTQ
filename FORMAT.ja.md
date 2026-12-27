@@ -162,7 +162,13 @@
 
 ---
 
-## 9. `XQ-Forge v2` キャリブレーション・`+0 B` ヒーリング仕様および旧 `VTQ 1.0` 互換性
+## 9. `XQ-Forge v2.2` キャリブレーション・`+0 B` ヒーリング仕様および旧 `VTQ 1.0` 互換性
 
-- **`XQ-Forge v2`（`xq_forge_v2_block128_cuda` + `heal_block_scales_joint_hessian`）**: 厳密な $4 \times 4$ 二次ヘシアンブロック $M_4$ の下でブロック内 128 列因果 Step-4 スライディングウィンドウ Lookahead-4 LDLQ-ビタビを実行した後、ワイヤフォーマットを一切変更せず行あたり全 `K/128` 個の FP16 ブロックスケール（`Blk128F16`）をリッジ安定化連立求解または行スケールヒーリング（`RowF32`）で `+0 B` 最適化します。
+- **`XQ-Forge v2.2` ステージ 1 — 曲率順レイヤソルバ（`gptaq_layer_solve(actorder=True)` + `xq_forge_v2_block128_cuda`）**:
+  - 対角ヘシアンエネルギー降順にブロック（`TXQ` は `16` 列、`VXQ`/`ATXQ` は `128` 列、Block-ActOrder）を並べ替え、フルランク・キャリブレーション（`N / K >= 10×`）の下で厳密なシューア補元ブロック LDLQ と非対称 GPTAQ 層間ドリフト補償（`alpha = 0.25`）を実行します。
+  - 各 `128` 列ブロック（`VXQ`/`ATXQ`）内では厳密な $4 \times 4$ ヘシアンブロック $M_4$ の下で因果 Step-4 スライディングウィンドウ Lookahead-4 LDLQ-ビタビを実行した後、ワイヤフォーマットを一切変更せず行あたり全 `K/128` 個の FP16 ブロックスケールのリッジ安定化連立求解（`heal_block_scales_joint_hessian`）または閉形式ヘシアン行スケール求解（`heal_row_scales_hessian`、`TXQ`/`RowF32` 向け）を `+0 B` で適用します。
+- **`XQ-Forge v2.2` ステージ 2 — `+0 B` 乗算ゲイン E2E Forward-KL ヒーリング（`xq.forge.e2e_heal`）**:
+  - 量子化トレリス・整数コードを 100% 凍結したまま、既存の行別 FP32 スケール（`TXQ`）、ブロック別 FP16 スケール（`VXQ`/`ATXQ`）、および既存 RMSNorm 重みのみを無次元乗算ゲイン（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`、初期値 `g = 1.0`）で再パラメータ化し、Top-K スパース教師 Forward-KL（`KL(P_T || P_S)`）、`K=12288` での FP16 Tensor Core オーバーフローを防ぐ厳密な 2 のべき乗プリスケール（`compute_safe_pow2_prescale`）、動的 `GradScaler` で最適化します — **追加ワイヤバイト `+0 B`、追加ランタイム FLOP `0`**。
+- **ビット厳密一致の `TXQ v1` ランタイムデコード最適化（`decode_4wt_u8` + `dp4a.u32.s32`）**:
+  - CUDA 経路では `decode_4wt_u8` が `PRMT` 先行バイト並べ替え（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`、桁上がりゼロで `[0..60]` を厳密計算）を行い、ハードウェア `dp4a.u32.s32` とブロックあたり 1 回の `30 · sum_a` バイアス補償へ供給することで、規範符号付き `[-30..+30]` 仕様とビット完全一致を保ちます。
 - **旧 `VTQ 1.0`（`VXQ v1`）互換性**: ヘッダ `include/vtq/vtq.h` は `include/xq/vxq_v1.h` へ転送され、`VTQ 1.0`（`GGUF Types 64..69`、4 状態 `CCE8`、`R_64` 二重ブロック WHT、`Quadpair` スウィズル）との 100% バイナリ・API 後方互換性を維持します。

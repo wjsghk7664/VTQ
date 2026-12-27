@@ -13,12 +13,15 @@ import numpy as np
 from .codecs import TRELLIS_TIERS, TXQ_TIERS, dump_cross_lang_vectors, run_self_test
 from .manifest import XQManifest, XQTensorEntry
 from .forge import (
+    E2EHealConfig,
     LayerCandidate,
     allocate_mixed_precision_budget,
     compute_input_hessian,
     compute_ldl_curvature,
+    compute_safe_pow2_prescale,
     gptaq_layer_solve,
     heal_block_scales_joint_hessian,
+    heal_row_scales_hessian,
     heal_row_scales_kl_logits,
     heal_row_scales_mse,
 )
@@ -47,16 +50,25 @@ def _run_forge_self_test() -> None:
     sq_plain = 10.0 * float(np.log10(np.sum(Y_t ** 2) / (np.sum((Y_t - Xs @ Wq_plain.T) ** 2) + 1e-30)))
     Wq_gptaq, sq_gptaq = gptaq_layer_solve(W, Xt, Xs, simple_q3, block_size=64)
     assert sq_gptaq > sq_plain, f"GPTAQ failed to improve: {sq_gptaq:.2f} <= {sq_plain:.2f}"
+    Wq_ao, sq_ao = gptaq_layer_solve(W, Xt, Xs, simple_q3, block_size=16, actorder=True)
+    assert np.all(np.isfinite(Wq_ao)) and sq_ao > sq_plain, f"ActOrder GPTAQ failed: {sq_ao:.2f} <= {sq_plain:.2f}"
 
     gains, sq_b, sq_a = heal_row_scales_mse(W, Wq_gptaq, Xs)
     assert sq_a >= sq_b - 1e-5, f"MSE healing regressed: {sq_a:.2f} < {sq_b:.2f}"
 
-    # Verify XQ-Forge v2 +0 B Joint All-Block-Scale Exact Hessian Re-Solve (nb=2 blocks of 64 cols):
-    d0 = np.ones((M, 2), dtype=np.float32) * 0.25
+    # Verify XQ-Forge v2.2 +0 B Exact Closed-Form Hessian Row-Scale Re-Solve (for TXQ & RowF32):
+    rs0 = np.ones((M,), dtype=np.float32) * 0.25
     Qi_mock = np.rint(W / 0.25).astype(np.float32)
     Q_before = Qi_mock * 0.25
+    Q_rsh, rs_h = heal_row_scales_hessian(Qi_mock, W, H, rs0)
+    err_rb = float(np.sum(((W - Q_before) @ H) * (W - Q_before)))
+    err_ra = float(np.sum(((W - Q_rsh) @ H) * (W - Q_rsh)))
+    assert np.all(np.isfinite(rs_h)) and err_ra <= err_rb + 1e-6, f"Row-scale Hessian solve failed: {err_ra} > {err_rb}"
+
+    # Verify XQ-Forge v2 +0 B Joint All-Block-Scale Exact Hessian Re-Solve (nb=2 blocks of 64 cols):
+    d0 = np.ones((M, 2), dtype=np.float32) * 0.25
     Q_jnt, d_jnt = heal_block_scales_joint_hessian(Qi_mock, W, H, d0, block_size=64)
-    err_b = float(np.sum(((W - Q_before) @ H) * (W - Q_before)))
+    err_b = err_rb
     err_a = float(np.sum(((W - Q_jnt) @ H) * (W - Q_jnt)))
     assert np.all(np.isfinite(d_jnt)) and err_a <= err_b * 1.005, f"Joint block-scale solve failed: {err_a} > {err_b}"
 
@@ -99,7 +111,11 @@ def _run_forge_self_test() -> None:
         with open(mp, "r", encoding="utf-8") as f:
             assert f.read() == orig_text, "Existing manifest was corrupted after failed save!"
 
-    print(f"[PASS] XQ-Forge verified (GPTAQ {sq_plain:.2f}->{sq_gptaq:.2f} dB, rank-def={sq_rd:.2f} dB, 3-blk Schur OK, atomic manifest OK, MSE heal {sq_b:.2f}->{sq_a:.2f} dB, KL {kl0:.4f}->{kl1:.4f})!")
+    p2 = compute_safe_pow2_prescale(127.0, 12288)
+    assert p2 > 0.0 and p2 <= 1.0 and (p2 == 2.0 ** round(np.log2(p2))), f"Bad pow2 prescale: {p2}"
+    assert E2EHealConfig().min_gain < 1.0 < E2EHealConfig().max_gain
+
+    print(f"[PASS] XQ-Forge verified (GPTAQ {sq_plain:.2f}->{sq_gptaq:.2f} dB, rank-def={sq_rd:.2f} dB, 3-blk Schur OK, pow2={p2:g}, atomic manifest OK, MSE heal {sq_b:.2f}->{sq_a:.2f} dB, KL {kl0:.4f}->{kl1:.4f})!")
 
 
 def _inspect_arch(arch: str, hbm_bw_gbps: int, tier: str = "datacenter") -> int:

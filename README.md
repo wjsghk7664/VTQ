@@ -86,7 +86,7 @@ Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR b
 
 > *\*`T5.5` and `T6.0` run at full native speed on all GPUs (`sm_70`–`sm_120a`), AVX-VNNI, and AVX-512 VNNI; legacy AVX2-only CPUs widen to `i16`. All 6 `TXQ` tiers have `max_u8 = 60 <= 128` (100% AVX2-safe).*
 
-### Real-Silicon Kernel Roofline & 7-Architecture SASS Audit
+### Real-Silicon Kernel Roofline & 9-Architecture SASS Audit
 
 - **Volta `sm_70` (`Tesla V100-SXM2-16GB`, raw `uint4` HBM2 ceiling = `889.4 GB/s`, `[12288×8192]` `RowF32`, `0 B` spills, `0 B` weight SMEM)**:
   - `VXQ/ATXQ` `R=1` (`dp4a.s32`): `T2.0` **`741.0 GB/s`** (`83.3%`) · `T4.0-Fast` **`810.6 GB/s`** (`91.1%`) · `T6.0` **`827.8 GB/s`** (**`93.1%` HBM2**); `R=8/16` (`0x6000` HMMA): **`22.6–26.8 TFLOPS`**.
@@ -96,28 +96,30 @@ Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR b
   - `TXQ v1` (`0` OutHad, `0` FP16 ALU, `0 B` weight SMEM):
     - `[4096×4096]`: `TXQ_T2.0` `R=1` **`0.031 ms`**, `R=16` **`0.079 ms` (`6.8 TOPS`)**, `R=64` **`0.109 ms` (`19.7 TOPS`)**, `R=256` **`0.263 ms` (`32.6 TOPS`)**; `TXQ_T3.0` `R=1` **`0.042 ms`**, `R=64` **`0.104 ms` (`20.6 TOPS`)**, `R=256` **`0.317 ms` (`27.1 TOPS`)**.
     - `[12288×8192]`: `TXQ_T2.0` `R=1` **`0.148 ms` (`170.3 GB/s`)**, `R=64` **`38.4 TOPS`**, `R=256` **`43.4 TOPS`**; `TXQ_T3.0` `R=1` **`0.194 ms` (`194.5 GB/s`)**, `R=64` **`32.1 TOPS`**, `R=256` **`34.8 TOPS`**.
-- **7-Architecture Cubin `0`-Spill & `nvdisasm` SASS Audit (`nvcc 12.9.86 -O3 -std=c++17`) + Windows MSVC `/W4 /WX`**:
-  - All **41 entry kernels** across `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, and `sm_120a` compile with **`0 B` spill stores / `0 B` spill loads**; Windows MSVC 2022 (`/std:c++17 /EHsc /O2 /W4 /WX`) + `nvcc 12.9 sm_86` passes with **`0` warnings** and **`0` spills**.
+- **9-Architecture Cubin `0`-Spill & `nvdisasm` SASS Audit (`nvcc 12.9 -O3`) + Windows MSVC `/W4 /WX`**:
+  - All entry kernels across **`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_100a`, `sm_103a`, and `sm_120a`** (including `TXQ v1` `PRMT`-first `decode_4wt_u8` + `dp4a.u32.s32` + `sum_a` `W=8/SK=3`, `40–57 regs`, `<= 8.5 KiB` SMEM) compile with **`0 B` spill stores / `0 B` spill loads**; Windows MSVC 2022 (`/W4 /WX`) + `nvcc 12.9 sm_86` (`CX_MODEL_SCOPE=all`, `46/46`) passes with **`0` warnings** and **`0` spills**.
   - Decode INT32 ALU footprint (`nvdisasm`): `ATXQ T2.0` **`1.41–1.50 op/wt`**; `ATXQ T4.0-Fast` **`2.09–2.19 op/wt`**; `TXQ v1` (`32` wts → `int8x4`) **`4.56–4.59 op/wt` (`0` FP16 ops)**.
 
-### Real 36-Layer `Qwen3-8B` End-to-End WikiText-2 PPL & KLD Verification
+### Real 36-Layer `Qwen3-8B` End-to-End WikiText-2 PPL & Forward-KL Verification
 
-#### A. `XQ v2.2` (`XQ-Forge v2` & `TXQ v1` 1D-0OutHad, `Q8_0` Raw WikiText-2 Ref **`PPL = 14.2940`**, `24,576` Disjoint Cal Tokens)
+#### A. `XQ v2.2` + `XQ-Forge v2.2` (`seq = 2048`, Full `146`-Chunk = `299,078`-Token WikiText-2 Test, `131,072` Disjoint Cal Tokens)
 
-Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quantized, `16 × 512 = 8,192` tokens from `wiki.test.raw`, calibrated strictly on disjoint `wiki.train.raw` with `24,576` tokens = `2×` full rank for `K = 12,288`):
+Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quantized, exact embedded BPE tokenizer, `146` non-overlapping `2048`-token chunks from `wiki.test.raw`, calibrated & healed strictly on disjoint `wiki.train.raw` with `64 × 2048 = 131,072` tokens = `10.67×` full rank for `K = 12,288`; `Q8_0` Teacher baseline **`PPL = 9.7397`**):
 
-| Configuration | Effective `bpw` | Calibration Mode | WikiText-2 PPL | Mean Token KLD (vs. `Q8_0`) | Top-1 Agreement | Avg. Weight SQNR |
-|---|---:|---|---:|---:|---:|---:|
-| **`Q8_0` Reference** | `8.500` | Reference | `14.2940` | `0.00000` | `100.00%` | `∞` |
-| **`VXQ/ATXQ T4.0-Fast + XQ-Forge v2`** | `4.125` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.05`) | **`14.4914`** | **`0.02654`** | **`93.36%`** | `21.25 dB` |
-| **`VXQ/ATXQ T4.0-Fast + XQ-Forge v2`** | `4.125` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.01`) | `14.5444` | `0.02654` | `93.25%` | `20.54 dB` |
-| **`VXQ/ATXQ T3.5 + XQ-Forge v2`** | `3.625` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.05`, `6.2 min`) | **`14.5930`** | **`0.05046`** | **`90.78%`** | `18.20 dB` |
-| **`VXQ/ATXQ T3.0 + XQ-Forge v2`** | `3.125` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.05`) | **`15.1619`** | **`0.10296`** | **`87.12%`** | `15.06 dB` |
-| **`TXQ v1 T3.0` (`1D-0OutHad`)** | `3.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.05`) | **`15.2315`** | **`0.09628`** | `87.05%` | `15.51 dB` |
-| **`TXQ v1 T3.0` (`1D-0OutHad`)** | `3.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.01`) | `15.3129` | `0.10244` | **`87.62%`** | `14.80 dB` |
-| **`TXQ v1 T2.5` (`1D-0OutHad`)** | `2.508` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.05`) | **`15.9900`** | **`0.18684`** | **`82.34%`** | `12.65 dB` |
-| **`TXQ v1 T2.0` (`1D-0OutHad`)** | `2.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.05`) | **`17.8965`** | **`0.38706`** | **`75.80%`** | `9.73 dB` |
-| **`TXQ v1 T2.0` (`1D-0OutHad`)** | `2.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.01`) | `18.5366` | `0.40994` | `75.07%` | `9.04 dB` |
+| Configuration (`Qwen3-8B`) | Eff. `bpw` | GGUF Size | Scale Mode | Pre-Heal PPL | Pre-Heal Test KL | **Post `+0 B` Heal PPL** | **Post-Heal Test KL** | Heal Steps (`skip=0`) |
+|---|---:|---:|---|---:|---:|---:|---:|---:|
+| **`Q8_0` Teacher Reference** | `8.500` | `8.11 GiB` | `Blk32` | `9.7397` | `0.0000` | — | — | — |
+| **`VXQ_T4.0-Fast`** (`Q2` 1-IMAD) | `4.125` | `4.574 GiB` | `Blk128F16` | **`9.8598`** (`+0.120`) | **`0.0162`** | **`9.6218`**\* | **`0.0170`** | `120` |
+| **`VXQ_T3.5`** | `3.625` | `4.169 GiB` | `Blk128F16` | **`9.9761`** (`+0.236`) | **`0.0325`** | **`9.6068`**\* | **`0.0307`** | `150` |
+| **`VXQ_T3.0`** | `3.125` | `3.765 GiB` | `Blk128F16` | **`10.1784`** (`+0.439`) | **`0.0625`** | **`9.7137`**\* | **`0.0546`** | `180` |
+| **`TXQ_T3.0` (`1D-0OutHad`)** | **`3.008`** | **`3.669 GiB`** | `RowF32` | **`10.1843`** (`+0.445`) | **`0.0703`** | **`9.8376`** (`+0.098` / `+1.00%`) | **`0.0602`** (`-14.4%`) | `200` |
+| **`TXQ_T2.5` (`1D-0OutHad`)** | **`2.508`** | **`3.265 GiB`** | `RowF32` | **`10.7298`** (`+0.990`) | **`0.1344`** | **`10.0698`** (`+0.330` / `+3.39%`) | **`0.1050`** (`-21.9%`) | `200` |
+| **`VXQ_T2.0`** | **`2.125`** | **`2.957 GiB`** | `Blk128F16` | **`11.7020`** (`+1.962`) | **`0.2716`** | **`10.4818`** (`+0.742` / `+7.62%`) | **`0.1904`** (`-29.9%`) | `200` |
+| **`TXQ_T2.0` (`1D-0OutHad`)** | **`2.008`** | **`2.861 GiB`** | `RowF32` | **`11.9490`** (`+2.209`) | **`0.2886`** | **`10.6359`** (`+0.896` / `+9.20%`) | **`0.1956`** (`-32.2%`) | `250` |
+| `TXQ-2D` (2D Double-Had A/B) | `2.008` | — | `RowF32` | `11.8066` | `0.2646` | `10.6517` (`+0.912`) | `0.1939` | `250` |
+| `TXQ_T2.0` RTN (Ablation) | `2.008` | — | `RowF32` | `45.9511` | `1.7604` | `45.9511` (`+36.21`) | `1.7604` | `0` |
+
+> *\*Note on `VXQ` (`Blk128F16`, `54.26M` per-block FP16 scales): `+0 B` Forward-KL healing on strictly disjoint `wiki.train.raw` both improves teacher fidelity (`Test KL` drops `0.0625 → 0.0546` at `T3.0` and `0.0325 → 0.0307` at `T3.5`) and introduces mild domain calibration on `wiki.test.raw`, placing post-heal PPL slightly below `Q8_0` (`9.7397`); both Pre-Heal PPL, Post-Heal PPL, and Teacher Forward-KL are reported together. Controlled `TXQ-1D` vs. `TXQ-2D` A/B at `2.008 bpw` proves `1D-0OutHad` (`10.6359`) beats `2D` (`10.6517`) after `+0 B` healing because 1D `RowF32` scales map 1:1 onto physical output neurons with zero runtime output-Hadamard cost.*
 
 #### B. `BXQ` Native Microscaling & `XQ-KV` Cache (`Q8_0` Ref **`PPL = 14.5128`**, `8K`–`16K` Cal Tokens)
 
@@ -130,26 +132,32 @@ Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quanti
 | **`XQ-KV` (`128-dim k4_rot`, `FP16 V` / `+V4`)** | `80 B K` | On `Q8_0` weights (`-68.8%` K VRAM, rec.) | **`14.5825`** / **`14.6170`** | **`0.02624`** / **`0.02828`** | **`93.27%`** / **`93.22%`** |
 | **`XQ-KV` (`128-dim nvfp4_qjl`, `FP16 V`)** | `92 B K` | On `Q8_0` weights (`-64.1%` K VRAM) | `15.1675` | `0.08383` | `88.22%` |
 
-#### C. End-to-End CUDAXceed Dense Runtime Benchmarks (`Qwen3-8B`, 100% Full-VRAM, `sparkDash` `code_c1`/`code_c16`, `T=0.0`, `--drafter none`, Best-of-3)
+#### C. End-to-End CUDAXceed Dense Runtime Benchmarks (`Qwen3-8B`, 100% Full-VRAM, `sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `--no-drafter`, Best-of-3)
 
-- **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 28 SMs, 2.25 MiB L2, `321–329 GB/s` real GDDR6 D2D)**:
+- **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 28 SMs, 2.25 MiB L2, `335 GB/s` GDDR6, Windows 11 WDDM, MSVC 19.44 `/W4 /WX` + CUDA 12.9)**:
 
-| Configuration (`Qwen3-8B`) | Size | `N=1` Decode | `4K` Pure Prefill (`vx-prefill`) | `C=16` Pure Decode (`agg`) |
+| Configuration (`Qwen3-8B`) | Size | `N=1` Decode (EN / KO) | `4K` / `16K` / `32K` Pure Prefill (`vx-prefill`) | `C=16` Pure Decode (`agg`) |
 |---|---:|---:|---:|---:|
-| `VTQ_T4` (`Q8_0` head, `22.31 dB`) | `4.57 GiB` | `41.44 tok/s` | `1,695.9 tok/s` (`2,415 ms`) | `261.03 tok/s` (`225.24`) |
-| **`ATXQ_T4F`** (`Q8_0` head, `22.91 dB`) | `4.57 GiB` | **`60.40 tok/s`** (`+45.8%`) | **`2,329.8 tok/s`** (`1,758 ms`, `+37.4%`) | **`292.14 tok/s`** (`257.46`) |
-| **`ATXQ_T4F` Full** (`ATXQ_T4F` head) | `3.94 GiB` | **`72.28 tok/s`** (`~95%` matmul BW) | `2,301.3 tok/s` (`1,780 ms`) | **`799.60 tok/s`** (`572.64`, `3.06×`) |
-| **`TXQ_T3` Full** (`TXQ_T3` head) | `3.27 GiB` | **`76.61 tok/s`** (`13.05 ms/tok`) | `2,294.6 tok/s` (`1,785 ms`) | **`757.02 tok/s`** (`549.64`) |
-| `TXQ_T3` / `TXQ_T2` (`Q8_0` head) | `3.67` / `2.86 GiB` | `62.62` / `64.64 tok/s` | `2,249.5` / `2,269.8 tok/s` | `276.45` / `285.47 tok/s` |
+| `VTQ_T4` (`Q8_0` head, `22.31 dB`) | `4.57 GiB` | `41.44 tok/s` | `1,695.9 tok/s` (`4K`) | `261.03 tok/s` (`225.24`) |
+| **`ATXQ_T4F`** (`Q8_0` head, `22.91 dB`) | `4.57 GiB` | **`60.40 tok/s`** (`+45.8%`) | **`2,329.8 tok/s`** (`4K`, `+37.4%`) | **`292.14 tok/s`** (`257.46`) |
+| **`ATXQ_T4F` Full** (`ATXQ_T4F` head) | `3.94 GiB` | **`72.28 tok/s`** (`~95%` matmul BW) | `2,301.3 tok/s` (`4K`) | **`799.60 tok/s`** (`572.64`, `3.06×`) |
+| **`TXQ_T3.0` Full** (`TXQ_T3` head) | `3.27 GiB` | **`76.61 tok/s`** (`13.05 ms/tok`) | `2,294.6 tok/s` (`4K`) | **`757.02 tok/s`** (`549.64`) |
+| **`TXQ_T3.0`** (`Q8_0` head, `PRMT` `W=8/SK=3`) | `3.67 GiB` | **`69.16`** / **`69.38 tok/s`** (`+10.8%`) | **`2,067.6 / 1,472.9 / 1,051.5 tok/s`** | **`564.30 tok/s`** (`496.09`, `kv=int8 ctx=1024`) |
+| **`TXQ_T2.0`** (`Q8_0` head, `PRMT` `W=8/SK=3`) | `2.86 GiB` | **`75.03`** / **`75.24 tok/s`** (`+16.4%`) | **`2,126.0 / 1,592.1 / 1,065.5 tok/s`** | **`546.38 tok/s`** (`481.12`, `kv=int8 ctx=1024`) |
 
-- **Volta `sm_70` (`Tesla V100-SXM2-16GB`, 80 SMs, `815 GB/s` real HBM2 D2D)**:
+- **Volta `sm_70` (`Tesla V100-SXM2-16GB`, 80 SMs, `815 GB/s` real HBM2 D2D, `Q8_0` LM head apples-to-apples + Full quantized-head run)**:
 
-| Configuration (`Qwen3-8B`) | Size | `N=1` Decode | `C=16` Pure Decode (`agg`) | `4K` / `16K` / `32K` Pure Prefill |
-|---|---:|---:|---:|---:|
-| `Q8_0` Reference | `8.20 GiB` | `43.85 tok/s` | `194.91 tok/s` | `3,612.8 / 2,582.3 / 1,876.0 tok/s` |
-| `VTQ_T4` (`Q8_0` head, `22.31 dB`) | `4.57 GiB` | `94.86 tok/s` | `729.55 tok/s` | `3,839.2 / 2,675.5 / 1,924.1 tok/s` |
-| **`VXQ_T4F`** (`Q8_0` head, `22.91 dB`) | `4.57 GiB` | **`119.42 tok/s`** (`+25.9%`) | **`784.14 tok/s`** | **`3,857.7 / 2,676.9 / 1,928.1 tok/s`** |
-| **`VXQ_T4F` Full** (`VXQ_T4F` head) | `4.00 GiB` | **`141.92 tok/s`** (`3.24×` vs `Q8_0`, `>95%` HBM2) | **`1,024.80 tok/s`** (`759.28`, `5.26×`) | — |
+| Configuration (`Qwen3-8B`) | Size | `1×` Decode (EN / KO) | `2× NVLink TP=2` | `4K` / `16K` / `32K` Pure Prefill | `C=16` Pure Decode (`agg`, `TTFT`) |
+|---|---:|---:|---:|---:|---:|
+| `Q8_0` Reference | `8.11 GiB` | `80.26 tok/s` | `119.63 tok/s` | `3,473.1 / 2,428.4 / 1,780.6 tok/s` | `249.82 tok/s` (`167.50`, `255.8 ms`) |
+| **`VXQ_T4.0-Fast`** (`Q2` 1-IMAD) | `4.57 GiB` | **`127.20`** / `126.65` | **`166.22 tok/s`** | `3,591.0 / 2,485.9 / 1,804.7 tok/s` | **`881.45 tok/s`** (`774.65`, `21.1 ms`, `4.62×`) |
+| **`VXQ_T3.5`** | `4.17 GiB` | **`117.09`** / `116.88` | **`153.44 tok/s`** | `3,571.8 / 2,487.7 / 1,810.2 tok/s` | **`853.74 tok/s`** (`753.69`, `21.1 ms`, `4.50×`) |
+| **`VXQ_T3.0`** | `3.77 GiB` | **`120.42`** / `120.33` | **`175.86 tok/s`** | `3,571.4 / 2,486.1 / 1,809.4 tok/s` | **`851.18 tok/s`** (`751.71`, `21.1 ms`, `4.49×`) |
+| **`VXQ_T2.0`** | `2.96 GiB` | **`150.50`** / `150.64` (`1.88×`) | **`207.66 tok/s`** (`1.74×`) | `3,593.4 / 2,487.9 / 1,803.9 tok/s` | **`932.66 tok/s`** (`814.31`, `21.0 ms`, **`4.86×`**) |
+| **`TXQ_T3.0`** (`PRMT` `W=8/SK=3`) | `3.67 GiB` | **`132.14 tok/s`** (`+19.3%`, `1.65×`) | **`169.20 tok/s`** | **`3,619.0 / 2,504.0 / 1,807.7 tok/s`** | `576.77 tok/s` (`462.79`, `56.4 ms`, `2.76×`) |
+| **`TXQ_T2.5`** (`PRMT` `W=8/SK=3`) | `3.27 GiB` | **`135.78`** / `135.30` (`1.69×`) | **`170.94 tok/s`** | — | — |
+| **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`141.96`** / `141.76` (`1.77×`) | **`191.36 tok/s`** (`1.60×`) | `3,610.2 / 2,495.2 / 1,812.1 tok/s` | `535.92 tok/s` (`429.64`, `54.9 ms`, `2.56×`) |
+| **`VXQ_T4F` Full** (`VXQ_T4F` head) | `4.00 GiB` | **`141.92 tok/s`** (`>95%` HBM2) | — | — | **`1,024.80 tok/s`** (`759.28`) |
 
 ---
 

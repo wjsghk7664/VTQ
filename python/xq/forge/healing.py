@@ -147,3 +147,36 @@ def heal_block_scales_joint_hessian(
         d_new = d_new.astype(np.float32)
     Q_healed = (Qi_blk.astype(np.float32) * d_new[:, :, None]).reshape(M, K)
     return Q_healed, d_new
+
+
+def heal_row_scales_hessian(
+    Q_int_rot: np.ndarray,
+    W_ref_rot: np.ndarray,
+    H_rot: np.ndarray,
+    rs_init: np.ndarray,
+    G_rot: np.ndarray | None = None,
+    min_gain: float = 0.50,
+    max_gain: float = 1.50,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    +0 B Exact Closed-Form Hessian-Weighted Per-Row Scale Re-Solve (`XQ-Forge v2.2` for TXQ & RowF32):
+      Minimizes sum_m (rs_m^2 * q_m^T H_rot q_m - 2 * rs_m * q_m^T G_rot^T w_m) over existing per-row FP32 scales:
+        rs_new[m] = <q_m, (W_ref_rot @ G_tgt)[m]> / (q_m^T H_rot q_m)
+      Returns (Q_healed_rot [M, K], rs_new [M]). Zero extra wire bytes, zero runtime cost!
+    """
+    Qi = np.asarray(Q_int_rot, dtype=np.float64)
+    Wr = np.asarray(W_ref_rot, dtype=np.float64)
+    H = np.asarray(H_rot, dtype=np.float64)
+    G_tgt = np.asarray(G_rot, dtype=np.float64) if G_rot is not None else H
+    rs0 = np.asarray(rs_init, dtype=np.float64)
+
+    WG = Wr @ G_tgt
+    QH = Qi @ H
+    num = np.sum(Qi * WG, axis=1)
+    den = np.maximum(np.sum(Qi * QH, axis=1), 1e-18)
+    rs_new = num / den
+    lo = rs0 * min_gain
+    hi = rs0 * max_gain
+    rs_new = np.where(rs0 > 1e-12, np.clip(rs_new, lo, hi), 0.0).astype(np.float32)
+    Q_healed = (Qi.astype(np.float32) * rs_new[:, None])
+    return Q_healed, rs_new

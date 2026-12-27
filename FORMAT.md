@@ -162,7 +162,13 @@ For block size $N \in \{64, 128, 256\}$, $\tilde{w} = \frac{1}{\sqrt{N}} H_N (s_
 
 ---
 
-## 9. `XQ-Forge v2` Calibration & `+0 B` Healing Semantics & Legacy `VTQ 1.0` Compatibility
+## 9. `XQ-Forge v2.2` Calibration, `+0 B` Healing Semantics, & Legacy `VTQ 1.0` Compatibility
 
-- **`XQ-Forge v2` (`xq_forge_v2_block128_cuda` + `heal_block_scales_joint_hessian`)**: Executes exact in-block 128-column causal Step-4 sliding-window Lookahead-4 LDLQ-Viterbi under exact $4 \times 4$ quadratic Hessian blocks $M_4$, followed by a `+0 B` ridge-stabilized joint solve across all `K/128` FP16 block scales per row (`Blk128F16`) or per-row scale healing (`RowF32`), without altering any wire format.
+- **`XQ-Forge v2.2` Stage 1 — Curvature-Ordered Layer Solver (`gptaq_layer_solve(actorder=True)` + `xq_forge_v2_block128_cuda`)**:
+  - Sorts blocks (`16`-col for `TXQ`, `128`-col for `VXQ`/`ATXQ`) in descending diagonal Hessian energy (Block-ActOrder) and executes exact Schur-complement block-LDLQ with Asymmetric GPTAQ cross-layer drift compensation (`alpha = 0.25`) using full-rank calibration (`N / K >= 10×`).
+  - Inside each `128`-col block (`VXQ`/`ATXQ`), runs exact causal Step-4 sliding-window Lookahead-4 LDLQ-Viterbi under $4 \times 4$ Hessian blocks $M_4$, followed by a `+0 B` ridge-stabilized joint solve across all `K/128` FP16 block scales per row (`heal_block_scales_joint_hessian`) or closed-form Hessian per-row scale solve (`heal_row_scales_hessian` for `TXQ`/`RowF32`).
+- **`XQ-Forge v2.2` Stage 2 — `+0 B` Multiplicative-Gain E2E Forward-KL Healing (`xq.forge.e2e_heal`)**:
+  - Freezes 100% of quantized trellis/integer codes and optimizes only existing per-row FP32 scales (`TXQ`), per-block FP16 scales (`VXQ`/`ATXQ`), and existing RMSNorm weights via dimensionless multiplicative gains (`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, initialized at `g = 1.0`), Top-K sparse teacher Forward-KL (`KL(P_T || P_S)`), exact power-of-2 FP16 pre-scaling (`compute_safe_pow2_prescale`) to eliminate `K=12288` FP16 Tensor Core overflow, and dynamic `GradScaler` — adding **+0 wire bytes** and **0 runtime FLOPs**.
+- **Bit-Exact `TXQ v1` Runtime Decode Optimization (`decode_4wt_u8` + `dp4a.u32.s32`)**:
+  - On CUDA, `decode_4wt_u8` performs `PRMT`-first byte lane permutation (`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`, exact in `[0..60]` with zero carry), feeding hardware `dp4a.u32.s32` with a single per-block `30 · sum_a` bias compensation — preserving exact bit-for-bit parity with the normative `[-30..+30]` signed specification.
 - **Legacy `VTQ 1.0` (`VXQ v1`) Compatibility**: Header `include/vtq/vtq.h` forwards to `include/xq/vxq_v1.h`, preserving 100% binary and API compatibility for `VTQ 1.0` (`GGUF Types 64..69`, `4`-state `CCE8`, `R_64` Dual-Block WHT, and `Quadpair` swizzle).
