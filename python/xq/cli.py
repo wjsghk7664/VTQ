@@ -1,0 +1,174 @@
+# xq/python/xq/cli.py
+"""Command-line entry point for XQ v2.2 (`python -m xq`)."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+import numpy as np
+
+from .codecs import TRELLIS_TIERS, TXQ_TIERS, dump_cross_lang_vectors, run_self_test
+from .forge import (
+    LayerCandidate,
+    allocate_mixed_precision_budget,
+    compute_input_hessian,
+    compute_ldl_curvature,
+    gptaq_layer_solve,
+    heal_block_scales_joint_hessian,
+    heal_row_scales_kl_logits,
+    heal_row_scales_mse,
+)
+
+
+def _run_forge_self_test() -> None:
+    rng = np.random.default_rng(999)
+    N, K, M = 1024, 128, 32
+    # Correlated activations (realistic LLM hidden states) + upstream quantization drift:
+    A_mix = rng.standard_normal((K, K)).astype(np.float32) * (1.0 / np.sqrt(K))
+    Xt = rng.standard_normal((N, K)).astype(np.float32) @ A_mix
+    Xs = Xt * 0.94 + 0.08 * rng.standard_normal((N, K)).astype(np.float32)
+    W = rng.standard_normal((M, K)).astype(np.float32)
+
+    H = compute_input_hessian(Xs)
+    _, D = compute_ldl_curvature(H)
+    assert D.shape == (K,) and np.all(D > 0)
+
+    def simple_q3(blk_w: np.ndarray, _curv: np.ndarray) -> np.ndarray:
+        amax = np.max(np.abs(blk_w), axis=1, keepdims=True) + 1e-30
+        d = amax / 3.5
+        return np.clip(np.rint(blk_w / d), -4, 3) * d
+
+    Wq_plain = simple_q3(W, D)
+    Y_t = Xt @ W.T
+    sq_plain = 10.0 * float(np.log10(np.sum(Y_t ** 2) / (np.sum((Y_t - Xs @ Wq_plain.T) ** 2) + 1e-30)))
+    Wq_gptaq, sq_gptaq = gptaq_layer_solve(W, Xt, Xs, simple_q3, block_size=64)
+    assert sq_gptaq > sq_plain, f"GPTAQ failed to improve: {sq_gptaq:.2f} <= {sq_plain:.2f}"
+
+    gains, sq_b, sq_a = heal_row_scales_mse(W, Wq_gptaq, Xs)
+    assert sq_a >= sq_b - 1e-5, f"MSE healing regressed: {sq_a:.2f} < {sq_b:.2f}"
+
+    # Verify XQ-Forge v2 +0 B Joint All-Block-Scale Exact Hessian Re-Solve (nb=2 blocks of 64 cols):
+    d0 = np.ones((M, 2), dtype=np.float32) * 0.25
+    Qi_mock = np.rint(W / 0.25).astype(np.float32)
+    Q_before = Qi_mock * 0.25
+    Q_jnt, d_jnt = heal_block_scales_joint_hessian(Qi_mock, W, H, d0, block_size=64)
+    err_b = float(np.sum(((W - Q_before) @ H) * (W - Q_before)))
+    err_a = float(np.sum(((W - Q_jnt) @ H) * (W - Q_jnt)))
+    assert np.all(np.isfinite(d_jnt)) and err_a <= err_b * 1.005, f"Joint block-scale solve failed: {err_a} > {err_b}"
+
+    z_t = rng.standard_normal((64, 32)).astype(np.float32) * 2.0
+    z_s = z_t * rng.uniform(0.85, 1.15, size=(1, 32)).astype(np.float32) + 0.15 * rng.standard_normal((64, 32)).astype(np.float32)
+    _, kl0, kl1 = heal_row_scales_kl_logits(z_t, z_s, steps=80, lr=0.05)
+    assert kl1 < kl0, f"KL healing did not decrease KL: {kl1:.5f} >= {kl0:.5f}"
+
+    cands = {
+        "attn": [LayerCandidate("T2", 2.0, 200, 0.20), LayerCandidate("T4", 4.0, 400, 0.02)],
+        "mlp":  [LayerCandidate("T2", 2.0, 400, 0.08), LayerCandidate("T4", 4.0, 800, 0.01)],
+    }
+    sel, tot_b, _ = allocate_mixed_precision_budget(cands, max_total_bytes=800)
+    assert sel["attn"].tier_name == "T4" and sel["mlp"].tier_name == "T2" and tot_b == 800
+    # Also verify rank-deficient N < K stability (e.g. wide FFN down_proj):
+    Xs_short = Xs[:64]
+    Xt_short = Xt[:64]
+    Wq_rd, sq_rd = gptaq_layer_solve(W, Xt_short, Xs_short, simple_q3, block_size=64)
+    assert np.all(np.isfinite(Wq_rd)) and np.isfinite(sq_rd), "Rank-deficient GPTAQ produced non-finite values"
+    print(f"[PASS] XQ-Forge verified (GPTAQ {sq_plain:.2f}->{sq_gptaq:.2f} dB, rank-def={sq_rd:.2f} dB, MSE heal {sq_b:.2f}->{sq_a:.2f} dB, KL {kl0:.4f}->{kl1:.4f})!")
+
+
+def _inspect_arch(arch: str, hbm_bw_gbps: int, tier: str = "datacenter") -> int:
+    a = arch.strip().lower()
+    t = tier.strip().lower()
+    is_cons = (t == "consumer")
+    if a == "sm_70":
+        fam, tile, rec4, rec2 = "VXQ v2.1 + TXQ v1", "[8x128] Quadpair (0x6000 HMMA) / [16x16] TXQ-IH4", "VXQ_T4_FAST (id=92)", "TXQ_T2.0/T3.0 (id=113/115)"
+        note = "Volta HBM2 (889 GB/s, 96 KiB SMEM, 6 MiB L2), 0 B weight SMEM"
+    elif a in ("sm_75", "sm_80", "sm_86"):
+        fam = "ATXQ v2 + TXQ v1"
+        tile = "[8x128] AdaPair-S8 / [16x16] TXQ-IH4 -> Direct mma.m16n8k32 s8.s8"
+        rec4, rec2 = "ATXQ_T4_FAST (id=108)", "TXQ_T2.0/T3.0 (id=113/115, 0 OutHad)"
+        smem = "64 KiB" if a == "sm_75" else ("163 KiB" if a == "sm_80" else "99 KiB")
+        fuse = "Consumer 0.50x accF32 fuse -> unthrottled 1.00x INT8 IMMA (4x over FP16 accF32!)" if is_cons else f"Full 1.00x accF32 & INT8 IMMA ({smem} SMEM)"
+        note = f"{smem} SMEM; {fuse}"
+    elif a == "sm_89":
+        fam = "AXQ v1 (ATXQ v2 + TXQ v1 + FP8)"
+        tile = "Dual-8: M<=16 AdaPair-S8/TXQ + M>16 Block-128 FP8 E4M3"
+        rec4, rec2 = "ATXQ_T4_FAST (id=108)", "TXQ_T2.0/T3.0 (id=113/115, 0 OutHad)"
+        note = "99 KiB SMEM; Consumer FP8 accF16 (2,015 F/SM/c = 2.00x accF32!)" if is_cons else "99 KiB SMEM; DC/WS FP8 accF32 (2,045 F/SM/c, 1.00x)"
+    elif a in ("sm_90", "sm_90a"):
+        bw = hbm_bw_gbps if hbm_bw_gbps > 0 else 3158
+        l2 = "60 MiB L2 (H200)" if bw >= 4000 else "50 MiB L2 (H100)"
+        eng = "TmaAtxqQ2Wgmma + WGMMA_FP16_accF32_RS (99.9% sat)"
+        fam, tile, rec4, rec2 = f"HXQ v2 ({eng})", "[8x128] AdaPair-S8 / TMA WGMMA FP8", "ATXQ_T4_FAST (id=108, 2.19 INT32 op/wt)", "TXQ_T2.0/T3.0 (id=113/115)"
+        note = f"227 KiB SMEM, {l2}, HBM read={bw} GB/s"
+    elif a in ("sm_100", "sm_100a"):
+        fam, tile, rec4, rec2 = "BXQ v1.1 (HW-Native Only)", "tcgen05 2CTA NVFP4-SP / MXFP4 / MXFP6-SP / MXFP8", "BXQ-FP4 HMS5 (id=40) / MXFP4 (id=39, +5.9% TDP)", "HW-Native Only (sw_trellis=False)"
+        note = "B200: 227 KiB SMEM, 126.5 MiB L2, 7.47 TB/s HBM3e, 8,023/8,497 TFLOPS FP4"
+    elif a in ("sm_103", "sm_103a"):
+        fam, tile, rec4, rec2 = "BXQ-Ultra (HW-Native Ultra K=96)", "tcgen05 Ultra K=96 NVFP4/MXFP4 (13,377 TFLOPS, 1.50x!)", "BXQ-FP4 Ultra K=96 (id=40) / MXFP4 (id=39)", "HW-Native Only (sw_trellis=False)"
+        note = "B300 Ultra: 287.4 GB HBM3e, 227 KiB SMEM, 2.00x MUFU.EX2 (31.92 ops/c/SM)"
+    elif a in ("sm_120", "sm_120a", "sm_121a"):
+        if is_cons:
+            fam = "BXQ v1.1 (Consumer MXFP8 2.00x + NVFP4) + ATXQ/TXQ Sub-4"
+            tile = "NVFP4-SP / MXFP8 blk32 UE8M0 (2.00x plain FP8!) + 1.00x INT8 IMMA TXQ/ATXQ"
+            rec4 = "BXQ-FP4 HMS5 (id=40) / MXFP8 (id=70, avoid 0.50x FP6 on GeForce!)"
+            note = "99 KiB SMEM, no tcgen05; GeForce MXFP8 accF32=2,044 F/SM/c (2.00x plain FP8!), FP6=0.50x fused"
+        else:
+            fam = "BXQ v1.1 (Workstation 1.00x All Modes) + ATXQ/TXQ Sub-4"
+            tile = "NVFP4-SP / MXFP6-SP (1.00x WS) / MXFP8 + INT8 IMMA TXQ/ATXQ"
+            rec4 = "BXQ-FP4 HMS5 (id=40) / BXQ-FP6-E2M3 (id=71, 1.00x WS)"
+            note = "99 KiB SMEM, no tcgen05; RTX PRO 6000..4000 full 1.00x across all 11 TC modes"
+        rec2 = "TXQ_T2.0/T3.0 (id=113/115, 0 OutHad, 1.00x INT8 IMMA)"
+    else:
+        print(f"Unknown architecture: {arch} (expected sm_70, sm_75, sm_80, sm_86, sm_89, sm_90a, sm_100a, sm_103a, sm_120a)", file=sys.stderr)
+        return 2
+    print(f"Architecture : {a} (tier={t})")
+    print(f"Codec Family : {fam}")
+    print(f"Tile / Path  : {tile}")
+    print(f"Rec. 4-bit+  : {rec4}")
+    print(f"Rec. 1.5-3b  : {rec2}")
+    print(f"Roofline Note: {note}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else list(argv)
+    if args_in and args_in[0] == "inspect":
+        ip = argparse.ArgumentParser(prog="xq inspect", description="Inspect XQ v2.2 40-GPU Silicon Atlas dispatch & roofline policy")
+        ip.add_argument("--arch", required=True, help="CUDA SM target (e.g. sm_70, sm_86, sm_89, sm_90a, sm_100a, sm_103a, sm_120a)")
+        ip.add_argument("--hbm-bw-gbps", type=int, default=0, help="HBM bandwidth in GB/s (e.g. 4679 for H200)")
+        ip.add_argument("--tier", choices=("datacenter", "workstation", "consumer"), default="datacenter", help="Silicon product tier")
+        ia = ip.parse_args(args_in[1:])
+        return _inspect_arch(ia.arch, ia.hbm_bw_gbps, ia.tier)
+
+    ap = argparse.ArgumentParser(prog="xq", description="XQ v2.2 Architecture-Specialized Quantization Toolkit")
+    ap.add_argument("--self-test", action="store_true", help="Run full XQ codecs + TXQ + XQ-Forge v2 self-test")
+    ap.add_argument("--dump-test-vectors", metavar="PATH", help="Dump cross-language binary vectors for C++ verification")
+    ap.add_argument("--list-tiers", action="store_true", help="Print normative 13-tier VXQ/ATXQ + 6-tier TXQ tables")
+    args = ap.parse_args(args_in)
+
+    if args.list_tiers:
+        print(f"{'Idx':>3s} {'Name':10s} {'bpw':>4s} {'Coarse':6s} {'L':>2s} {'kSc':>3s} {'f':>1s} {'sc':>2s} {'dl':>2s} {'ctr':>3s} {'max':>3s} {'AVX2':>4s} {'B/128':>5s}")
+        for sp in TRELLIS_TIERS:
+            print(f"{sp.tier_idx:3d} {sp.name:10s} {sp.bpw_x2/2:4.1f} {sp.coarse:6s} {sp.L:2d} {sp.kS_c:3d} {sp.f_bits:1d} {sp.sc:2d} {sp.delta:2d} {sp.center_u8:3d} {sp.max_u8:3d} {'YES' if sp.safe_avx2_maddubs else 'no':>4s} {sp.payload_bytes_128:5d}")
+        print("\nTXQ v1 (16x16 Row-Normalized 1D R_128 Edge-Indexed W=16 Pure-INT8 IH4, 0 Output Hadamard):")
+        print(f"{'ID':>4s} {'Name':10s} {'bpw':>4s} {'kS':>3s} {'M_bits':>6s} {'States':>6s} {'B/tile':>6s} {'Range':>10s}")
+        for gid, kS, name, _ in TXQ_TIERS:
+            print(f"{gid:4d} {name:10s} {kS*0.5:4.1f} {kS:3d} {16-kS:6d} {1<<(16-kS):6d} {16*kS:6d} {'[-30,+30]':>10s}")
+        return 0
+    if args.self_test:
+        run_self_test()
+        _run_forge_self_test()
+        assert _inspect_arch("sm_120a", 0, "consumer") == 0
+        assert _inspect_arch("sm_103a", 0, "datacenter") == 0
+        assert _inspect_arch("sm_90a", 4679, "datacenter") == 0
+        return 0
+    if args.dump_test_vectors:
+        dump_cross_lang_vectors(args.dump_test_vectors)
+        return 0
+    ap.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

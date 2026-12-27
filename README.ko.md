@@ -1,269 +1,241 @@
-# VTQ — Tensor-Core 격자 양자화 (`sm_70` – `sm_120`)
+# XQ (Xceed Quantization) v2.2
 
-<p align="center">
-  <a href="README.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
-</p>
+[English](README.md) | **한국어** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-<p align="center">
-  <a href="FORMAT.ko.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%2F%201.1%20%28FORMAT.ko.md%29-2563EB.svg" alt="Spec VTQ 1.0 / 1.1" /></a>
-  <a href="#빌드-및-빠른-시작"><img src="https://img.shields.io/badge/CUDA%20Archs-sm__70%20%7C%2075%20%7C%2080%20%7C%2086%20%7C%2089%20%7C%20120-76B900.svg" alt="CUDA Archs sm_70 to sm_120" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-yellow.svg" alt="Apache-2.0" /></a>
-</p>
+**NVIDIA GPU(`sm_70` – `sm_120a` / `sm_103a`) 및 AVX2 / AVX-VNNI / AVX-512 CPU를 위한 아키텍처 특화 양자화 스위트.**
 
-**VTQ (Volta Tensor-Core Lattice Quantization)**는 **NVIDIA Volta (`sm_70`: Tesla V100 및 Titan V)** 전용으로 제1원리부터 클린룸 설계되었으며, **VTQ 1.1**에서 최신 CUDA 아키텍처(**`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120` / `sm_120a`**) 전반으로 확장되면서 VTQ 1.0 `VTQ_T2..VTQ_T5` 규격(GGUF 타입 `64..69`)과 100% 비트 일치(bit-exact) 호환을 유지합니다.
-
-헤더 온리 C++17/CUDA 디코더 라이브러리, 제로스택(`STACK:0`, `LOCAL:0`) 멀티 아키텍처 CUDA 인코더 라이브러리, `llama.cpp` 의존성 없는 5개 모델 계열 직접 HuggingFace `safetensors` → VTQ GGUF v3 변환기, 그리고 민감도 기반 혼합 정밀도 자동 할당기(`--auto-mixed-bpw`)를 함께 제공합니다.
-
-**빠른 이동:** [빌드 · 빠른 시작](#빌드-및-빠른-시작) · [직접 HF 변환기](#3-직접-huggingface-safetensors--vtq-gguf-v3-변환-llamacpp-불필요) · [자동 혼합 BPW](#4-민감도-기반-혼합-정밀도-자동-할당기---auto-mixed-bpw) · [왜 VTQ인가?](#설계-배경-왜-vtq인가) · [포맷 구성표](#포맷-구성표-gguf-band-6469) · [GGUF 품질 대응표](#용량-대비-품질-우위-표준-gguf-대응표) · [V100 실측 비교](#volta-sm_70-실측-비교-vtq-51-vs-fitq-51) · [포맷 명세 (`FORMAT.ko.md`)](FORMAT.ko.md)
+규범 이진·수학 명세서: [`FORMAT.ko.md`](FORMAT.ko.md) ([English](FORMAT.md) · [简体中文](FORMAT.zh-CN.md) · [日本語](FORMAT.ja.md))
 
 ---
 
-## 빌드 및 빠른 시작
+## 1. 설계 철학
 
-### 1. Python 및 호스트 C++17 자체 검증 (GPU 불필요)
+모든 GPU 마이크로아키텍처는 HBM/GDDR 대역폭, INT32 대 FP32 ALU 발행 비율, 텐서 코어 입력 포맷(`FP16`, `INT8`, `FP8`, `NVFP4`, `MXFP4`, `MXFP6`, `MXFP8`), SMEM 상한(`64–227 KiB`), 소비자 `accF32` 퓨즈 제한에서 서로 다른 물리 병목을 가집니다. **XQ v2.2**는 **0-LUT 대수 트렐리스 코어**, **`XQ-Forge v2`**, **40-GPU 실리콘 아틀라스 디스패처**, 이식형 **`xq_manifest.json`** 기술자 위에 **아키텍처별 전용 와이어·커널 패밀리**를 분리 설계합니다:
+
+- **초경량 0-`rotr` 대수 트렐리스 코어 (`VXQ v2.1` & `ATXQ v2`, `3.5–6.0 bpw` 주력)**:
+  - `Q2` (`1-IMAD`): `A = x * K0(phase); cv = A - 15 * ((A >> 4) & 0x0F0F0F0F)` → `[0..30]`, 정확한 정수 중심 `15`, **`1.25 op/wt`** (`0.75 INT32 op/wt`).
+  - `Q4` (`2-IMAD` Irwin-Hall): `qA + qB` → `[0..60]`, 정확한 정수 중심 `30`, 가우시안형 꼬리(`3.19σ`, 첨도 `2.68`), **`~2.70 op/wt`**.
+  - 13개 전 티어에서 **정확한 정수 `center_u8` (`0.00000` 소수 잔차)** 달성 → Volta `0x6000` (`m8n8k4`) 및 Blackwell `0x4C00` (`FP16`) 직결 HMMA에서 **`xsum` 0회**, **가중치 SMEM `0 B`**, **LUT 0개**.
+  - 동일한 비트스트림 위에서 **이중 모드 `u8` / 대칭 `s8`** 동시 지원: `(q_u8 + splat(s8_bias)) ^ 0x80808080`로 `xsum` 없는 `[-center_u8, +center_u8]` `int8`을 복원해 모든 소비자 GeForce 및 DC/WS GPU에서 **`1.00×` 무제한 INT8 IMMA**를 구동합니다.
+  - **AVX2 `vpmaddubsw` 안전성**: **11/13 티어**(`T0.5`–`T5.0` 및 `T4.0-Fast`)에서 `max_u8 <= 128` (`2 × 88 × 127 = 22,352 < 32,767`, `i16` 포화 0건).
+- **초저비트 에지 인덱싱 `W=16` 순수-INT8 트렐리스 (`TXQ v1`, `1.5–4.0 bpw`, GGUF ID `112..117`)**:
+  - **무위상 `1-IMAD` `IH4` 페어 디코더** (`[-30..+30]`, 정확 중심 `30`, `0` LUT, `0` `rotr`, `0` FP16 ALU, AVX2 `vpmaddubsw` 안전)를 `[16×16]` 타일(`48..128 B`, 항상 `16B` 정렬) 및 풀-애벌랜치 원형 테일바이팅(`0.000 bpw` 상태 오버헤드)에 결합했습니다.
+  - **1D `R_128` 행 정규화 기하 (2D 출력 아다마르 0회!)**: 런타임 출력 아다마르 오버헤드를 완전히 제거했으며, 인접한 두 `[16×16]` 타일이 정확히 하나의 `[16×32]` `mma.m16n8k32.s8.s8` A-피연산자 슈퍼타일을 이루어 워프 레지스터에서 직접 디코딩됩니다(`include/xq/txq_kernels.cuh`, 가중치 SMEM `0 B`, `0 B` 스필).
+- **오픈-스타트 워프-체인 128-원소(32-스텝) 스트림**:
+  - 각 128-원소 `VXQ`/`ATXQ` 블록을 4개 쿼터(`q = 0..3`, 레인당 8스텝 = 32가중치)로 분할합니다. 각 GPU 레인은 자기 쿼터만 로드(`1× LDG.64/128`)하고 **단 1회 `__shfl_sync`**(`0.03 op/wt`, `q == 0`은 `0` 마스킹)로 `prev_tail`을 수신해 가중치 SMEM `0 B`·와이어 `+0 B`로 완전한 32스텝 품질을 유지합니다.
+- **40-GPU 실리콘 아틀라스 디스패치 (`AXQ v1` / `HXQ v2` / `BXQ v1.2`)**:
+  - **소비자 `sm_120a` (`RTX 5090..5060`) `MXFP8` `2.00×` 공짜 가속 & `FP6` 가드**: 블록 스케일 `MXFP8` (`UE8M0`, `accF32`)을 `1.00×` 무제한 속도(일반 `FP8 accF32` 대비 `2.00×`)로 활용하며, 워크스테이션(`RTX PRO 6000..4000`)/DC에서 `1.00×`인 `MXFP6-E2M3`가 소비자 GeForce에서 `0.50×`로 제한되는 퓨즈를 자동 가드합니다.
+  - **Blackwell Ultra `sm_103a` (`B300`)**: 네이티브 `Ultra K=96` `NVFP4`/`MXFP4` (`1.50×` 처리량) 및 `2×` `MUFU.EX2` (`227 KiB` SMEM vs. `sm_120a` `99 KiB`)를 자동 디스패치합니다.
+  - **4세대 소비자 `accF32` `0.50×` 퓨즈 인지 (`sm_75`/`86`/`89`/`120a`)**: Sub-4/4비트 디코드를 무제한 `1.00×` `INT8 IMMA`(`ATXQ`/`TXQ`)로, Ada 소비자 `FP8` 프리필을 `accF16` (`2.00×`)으로 라우팅합니다.
+  - **Hopper `sm_90a` (`H100` `50 MiB` L2 / `H200` `60 MiB` L2)**: `WGMMA_FP8` 및 레지스터 상주 `WGMMA_FP16_accF32_RS`(`H200` `4.8 TB/s` ALU 상한용 `T4.0-Fast` `Q2`)를 디스패치합니다.
+- **무편향 KV-캐시 양자화 (`XQ-KV`)**:
+  - `head_dim = 128`: 스트리밍 회전 Group-32 INT4 Key (`R_128`, **`80 B`** vs. `256 B` FP16 = **`-68.8%` KV VRAM**, 권장) 및 무편향 `H_128` + `NVFP4` + `1-bit` 라데마허 QJL Key (`92 B`).
+  - `head_dim = 256`: 직교 `H_256` 아다마르 회전 + `NVFP4` (`16`-원소 `UE4M3`) + `1-bit` 라데마허 QJL 잔차 (`180 B`), Query는 항상 무손실 `FP32`/`FP16` 유지.
+- **공통 캘리브레이션·힐링 엔진 (`XQ-Forge v2`)**:
+  - **블록 내 128열 인과 Step-4 슬라이딩 윈도우 Lookahead-4 LDLQ-비터비**(`xq_forge_v2_block128_cuda`: 정확한 `4×4` 이차 헤시안 블록 `M4` + 다중 스케일 탐색 `n_scales=3`)와 유한 캘리브레이션 랭크용 마르첸코-파스투르 감쇠(`damp=0.05`) 기반 **`+0 B` 전 블록 스케일 결합 헤시안 재해법**(`heal_block_scales_joint_hessian`)을 와이어 포맷 변경 없이 적용합니다.
+- **100% 레거시 호환성 (`VXQ v1` / `VTQ 1.0`)**:
+  - `include/vtq/vtq.h`, `python/vtq_codec.py`, `libvtq_enc.so`로 기존 `VTQ 1.0` (`GGUF 64..69`) 아티팩트와 비트 단위 완전 호환을 유지합니다.
+
+---
+
+## 2. 아키텍처별 코덱 매트릭스
+
+| 코덱 패밀리 | 대상 실리콘 | GGUF / XQ ID | 타일 레이아웃 및 실행 경로 | 스케일 모드 |
+|---|---|---|---|---|
+| **`VXQ v2.1`** | Volta (`sm_70`: V100 / Titan V) | `80..92` | `[8×128]` Quadpair → `0x6000` 직결 `FP16` HMMA (`m8n8k4`, 가중치 SMEM `0 B`, `xsum` 0) | `RowF32` / `Blk128F16` |
+| **`VXQ v1` (`VTQ 1.0`)** | Volta (`sm_70` 레거시) | `64..69` | 레거시 `[8×128]` Quadpair `VTQ_T2..VTQ_T5` (`+0.125 bpw` FP16 스케일) | `Blk128F16` |
+| **`ATXQ v2`** | Turing (`sm_75`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90a`), Blackwell Sub-4 (`sm_120a`), x86 AVX2 / VNNI | `96..108` | `[8×128]` `AdaPair-S8` → 이중 모드 `u8` (`vpmaddubsw`) / 대칭 `s8` (`1.00×` `mma.s8`, `xsum` 0) | `RowF32` / `Blk128F16` |
+| **`TXQ v1`** | 전 GPU (`sm_70`–`sm_120a`) 및 CPU (`1.5..3.0 bpw` 주력) | `112..117` | `[16×16]` 1D `R_128` (`0` OutHad) → `[16×32]` 순수-`INT8` `IH4` (`0` FP16 ALU, `1.00×` `dp4a`/`mma.s8`) | `RowF32` (`+0.008 bpw`) |
+| **`AXQ v1`** | Ada Lovelace (`sm_89`: RTX 4090 / 6000 Ada / L40S) | `ATXQ`/`TXQ` + `FP8` 정책 | 듀얼-8: `ATXQ`/`TXQ` 디코드 + 소비자 `FP8 accF16` (`2.00×`) / DC-WS `FP8 accF32` 프리필 | `RowF32` / `Blk128F16` |
+| **`HXQ v2`** | Hopper (`sm_90a`: H100 `50 MiB` L2 / H200 `60 MiB` L2) | `ATXQ` + `FP8` 정책 | `WGMMA_FP8` & `WGMMA_FP16_accF32_RS`; H200 `4.8 TB/s`용 `T4.0-Fast` (`Q2`) 자동 선택 | `RowF32` / `Blk128F16` |
+| **`BXQ v1.2`** | Blackwell (`sm_100a` B200, `sm_103a` B300 Ultra, `sm_120a` PRO/50xx) | `39` (`MXFP4`), `40` (`NVFP4`), `70` (`MXFP8`), `71` (`MXFP6`) | 네이티브 `NVFP4`/`MXFP4` (`sm_103a` `K=96`), `MXFP6-E2M3` (DC/WS `1.00×`), `MXFP8` (소비자 `2.00×` `accF32`) | `UE4M3` / `UE8M0` |
+| **`XQ-KV`** | 전 GPU 및 CPU 대상 | `80 B` / `92 B` (`128-dim`), `180 B` (`256-dim`) | `R_128` + `4×32` `k4_rot` (`80 B`, 권장); `H_128`/`H_256` + `NVFP4` + `1-bit` QJL (`92`/`180 B`) | `FP16` / `UE4M3` + `FP32` |
+
+---
+
+## 3. 규범 트렐리스 표 및 실제 실리콘 검증 결과
+
+### 3.1 `VXQ v2.1` & `ATXQ v2` 13-티어 표 (`V100 sm_70` & `RTX 3060 sm_86`, 오차 `0.0e+00`, 스필 `0`)
+
+| 티어 | VXQ / ATXQ ID | 명목 `bpw` | 코어 | `L` / `kS_c` / `f` | `sc` / `Δ` | `center_u8` / `max_u8` | AVX2 `vpmaddubsw` 안전 | `VXQ v2.1` 가우시안 SQNR (V100, `R_128`) | `ATXQ v2` 가우시안 SQNR (V100, `R_128`) | 자사 `VXQ v1` (`VTQ 1.0`, V100) 대비 |
+|---|---:|---:|---|---|---|---:|:---:|---:|---:|---:|
+| **`T0.5`** | `80` / `96` | `0.5` | `Q2` | `16` / `2` / `0` | `1` / `0` | `15` / `30` | 예 | `2.23 dB` | `2.23 dB` | — |
+| **`T1.0`** | `81` / `97` | `1.0` | `Q2` | `32` / `4` / `0` | `1` / `0` | `15` / `30` | 예 | `5.03 dB` | `5.03 dB` | — |
+| **`T1.5`** | `82` / `98` | `1.5` | `Q2` | `24` / `6` / `0` | `1` / `0` | `15` / `30` | 예 | `8.07 dB` | `8.04 dB` | — |
+| **`T2.0`** | `83` / `99` | `2.0` | `Q2` | `32` / `8` / `0` | `1` / `0` | `15` / `30` | 예 | `10.94 dB` | `10.94 dB` | `+0.73 dB` (`10.21 dB`) |
+| **`T2.5`** | `84` / `100` | `2.5` | `Q2` | `24` / `6` / `1` | `1` / `6` | `18` / `36` | 예 | `13.83 dB` | `13.83 dB` | `+1.02 dB` (`12.81 dB`) |
+| **`T3.0`** | `85` / `101` | `3.0` | `Q4` | `32` / `8` / `1` | `1` / `8` | `34` / `68` | 예 | `16.65 dB` | `16.62 dB` | `+0.48 dB` (`16.17 dB`) |
+| **`T3.5`** | `86` / `102` | `3.5` | `Q2` | `24` / `6` / `2` | `1` / `4` | `21` / `42` | 예 | `19.86 dB` | `19.86 dB` | `+0.94 dB` (`18.92 dB`) |
+| **`T4.0`** | `87` / `103` | `4.0` | `Q4` | `32` / `8` / `2` | `1` / `4` | `36` / `72` | 예 | `22.67 dB` | `22.70 dB` | `+0.36 dB` (`22.31 dB`) |
+| **`T4.5`** | `88` / `104` | `4.5` | `Q4` | `24` / `6` / `3` | `1` / `4` | `44` / `88` | 예 | `25.64 dB` | `25.68 dB` | — |
+| **`T5.0`** | `89` / `105` | `5.0` | `Q4` | `32` / `8` / `3` | `1` / `4` | `44` / `88` | 예 | `28.79 dB` | `28.82 dB` | `+0.43 dB` (`28.36 dB`) |
+| **`T5.5`** | `90` / `106` | `5.5` | `Q2` | `24` / `6` / `4` | `3` / `4` | `75` / `150` | `i16` 경로* | `31.76 dB` | `31.78 dB` | — |
+| **`T6.0`** | `91` / `107` | `6.0` | `Q4` | `32` / `8` / `4` | `3` / `4` | `120` / `240` | `i16` 경로* | `34.77 dB` | `34.81 dB` | — |
+| **`T4.0-Fast`** | `92` / `108` | `4.0` | `Q2` | `32` / `8` / `2` | `1` / `4` | `21` / `42` | 예 | `22.93 dB` | `22.96 dB` | `+0.62 dB` (`22.31 dB`) |
+
+### 3.2 `TXQ v1` 6-티어 표 (`W=16` 풀-애벌랜치 링, `V100` & `RTX 3060`, `ring/dp4a/imma = 0.0e+00`, 스필 `0`)
+
+| 티어 | GGUF ID | 명목 `bpw` | `kS` / `S` | 타일 크기 (`[16×16]`) | `V100` 가우시안 SQNR (`262K` wts) | `RTX 3060` `xq_enc_test` SQNR (`32K` wts) | 링 / `dp4a` / `IMMA` 패리티 |
+|---|---:|---:|---|---:|---:|---:|:---:|
+| **`TXQ_T1.5`** | `112` | `1.5` | `3` / `8,192` | `48 B` | `8.40 dB` | `8.41 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T2.0`** | `113` | `2.0` | `4` / `4,096` | `64 B` | `11.47 dB` | `11.32 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T2.5`** | `114` | `2.5` | `5` / `2,048` | `80 B` | `14.41 dB` | `14.28 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T3.0`** | `115` | `3.0` | `6` / `1,024` | `96 B` | `17.36 dB` | `17.24 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T3.5`** | `116` | `3.5` | `7` / `512` | `112 B` | `20.26 dB` | `20.13 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T4.0`** | `117` | `4.0` | `8` / `256` | `128 B` | `23.01 dB` | `22.94 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+
+> *\*`T5.5` 및 `T6.0`은 전 GPU(`sm_70`–`sm_120a`), AVX-VNNI, AVX-512 VNNI에서 정속 동작하며 구형 AVX2 전용 CPU만 `i16` 경로를 사용합니다. `TXQ` 6개 티어는 모두 `max_u8 = 60 <= 128`로 100% AVX2 안전합니다.*
+
+### 실제 실리콘 커널 루프라인 및 7-아키텍처 SASS 감사
+
+- **Volta `sm_70` (`Tesla V100-SXM2-16GB`, 순수 `uint4` HBM2 상한 = `889.4 GB/s`, `[12288×8192]` `RowF32`, 스필 `0 B`, 가중치 SMEM `0 B`)**:
+  - `VXQ/ATXQ` `R=1` (`dp4a.s32`): `T2.0` **`741.0 GB/s`** (`83.3%`) · `T4.0-Fast` **`810.6 GB/s`** (`91.1%`) · `T6.0` **`827.8 GB/s`** (**`93.1%` HBM2**); `R=8/16` (`0x6000` HMMA): **`22.6–26.8 TFLOPS`**.
+  - `TXQ v1` `R=1` (`dp4a.s32`, `0` OutHad): `TXQ_T2.0` **`0.071 ms` (`353.4 GB/s`)** · `TXQ_T3.0` **`0.094 ms` (`401.7 GB/s`)**.
+- **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 순수 `uint4` GDDR6 상한 = `335.5 GB/s`, dense INT8 `IMMA` 상한 = `100.1 TOPS`, 스필 `0 B`, 오차 `0.0e+00`)**:
+  - `ATXQ v2` (`[12288×8192]`): `R=1` `T4.0-Fast` **`310.4 GB/s`** (`92.7%` GDDR6); `R=8` IMMA `T4.0-Fast` **`323.5 GB/s`** (`96.4%`) · `T5.0` **`328.1 GB/s`** (`97.8%`); `R=256` `T4.0-Fast` **`55.7 TOPS`** · `T2.0` **`64.0 TOPS`**.
+  - `TXQ v1` (`0` OutHad, `0` FP16 ALU, 가중치 SMEM `0 B`):
+    - `[4096×4096]`: `TXQ_T2.0` `R=1` **`0.031 ms`**, `R=16` **`0.079 ms` (`6.8 TOPS`)**, `R=64` **`0.109 ms` (`19.7 TOPS`)**, `R=256` **`0.263 ms` (`32.6 TOPS`)**; `TXQ_T3.0` `R=1` **`0.042 ms`**, `R=64` **`0.104 ms` (`20.6 TOPS`)**, `R=256` **`0.317 ms` (`27.1 TOPS`)**.
+    - `[12288×8192]`: `TXQ_T2.0` `R=1` **`0.148 ms` (`170.3 GB/s`)**, `R=64` **`38.4 TOPS`**, `R=256` **`43.4 TOPS`**; `TXQ_T3.0` `R=1` **`0.194 ms` (`194.5 GB/s`)**, `R=64` **`32.1 TOPS`**, `R=256` **`34.8 TOPS`**.
+- **7-아키텍처 Cubin `0`-스필 & `nvdisasm` SASS 감사 (`nvcc 12.9.86 -O3 -std=c++17`) + Windows MSVC `/W4 /WX`**:
+  - `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, `sm_120a` 전 타겟 **41개 엔트리 커널** **`0 B` spill stores / `0 B` spill loads** 통과; Windows MSVC 2022 (`/std:c++17 /EHsc /O2 /W4 /WX`) + `nvcc 12.9 sm_86` **경고 `0`건 · 스필 `0`건** 통과.
+  - 디코드 INT32 ALU 명령 수 (`nvdisasm`): `ATXQ T2.0` **`1.41–1.50 op/wt`**; `ATXQ T4.0-Fast` **`2.09–2.19 op/wt`**; `TXQ v1` (`32`가중치 → `int8x4`) **`4.56–4.59 op/wt` (`0` FP16 ops)**.
+
+### 실제 36-레이어 `Qwen3-8B` 종단 WikiText-2 PPL 및 KLD 검증
+
+#### A. `XQ v2.2` (`XQ-Forge v2` & `TXQ v1` 1D-0OutHad, `Q8_0` 원문 WikiText-2 기준 **`PPL = 14.2940`**, 분리 캘리브레이션 `24,576` 토큰)
+
+`Qwen3-8B-Q8_0.gguf` 기준(36레이어 252개 선형 행렬 전부 양자화, `wiki.test.raw` `16 × 512 = 8,192` 토큰 평가, 완전 분리 `wiki.train.raw` `24,576` 토큰 = `K = 12,288` 대비 `2×` 풀랭크):
+
+| 구성 | 실효 `bpw` | 캘리브레이션 모드 | WikiText-2 PPL | 평균 토큰 KLD (`Q8_0` 대비) | Top-1 일치율 | 평균 가중치 SQNR |
+|---|---:|---|---:|---:|---:|---:|
+| **`Q8_0` 기준선** | `8.500` | 기준선 | `14.2940` | `0.00000` | `100.00%` | `∞` |
+| **`VXQ/ATXQ T4.0-Fast + XQ-Forge v2`** | `4.125` | `Step-4 LDLQ` + `+0 B` 결합 (`d=0.05`) | **`14.4914`** | **`0.02654`** | **`93.36%`** | `21.25 dB` |
+| **`VXQ/ATXQ T4.0-Fast + XQ-Forge v2`** | `4.125` | `Step-4 LDLQ` + `+0 B` 결합 (`d=0.01`) | `14.5444` | `0.02654` | `93.25%` | `20.54 dB` |
+| **`VXQ/ATXQ T3.5 + XQ-Forge v2`** | `3.625` | `Step-4 LDLQ` + `+0 B` 결합 (`d=0.05`, `6.2분`) | **`14.5930`** | **`0.05046`** | **`90.78%`** | `18.20 dB` |
+| **`VXQ/ATXQ T3.0 + XQ-Forge v2`** | `3.125` | `Step-4 LDLQ` + `+0 B` 결합 (`d=0.05`) | **`15.1619`** | **`0.10296`** | **`87.12%`** | `15.06 dB` |
+| **`TXQ v1 T3.0` (`1D-0OutHad`)** | `3.008` | `Block-16 LDLQ` + `+0 B` 행 힐링 (`d=0.05`) | **`15.2315`** | **`0.09628`** | `87.05%` | `15.51 dB` |
+| **`TXQ v1 T3.0` (`1D-0OutHad`)** | `3.008` | `Block-16 LDLQ` + `+0 B` 행 힐링 (`d=0.01`) | `15.3129` | `0.10244` | **`87.62%`** | `14.80 dB` |
+| **`TXQ v1 T2.5` (`1D-0OutHad`)** | `2.508` | `Block-16 LDLQ` + `+0 B` 행 힐링 (`d=0.05`) | **`15.9900`** | **`0.18684`** | **`82.34%`** | `12.65 dB` |
+| **`TXQ v1 T2.0` (`1D-0OutHad`)** | `2.008` | `Block-16 LDLQ` + `+0 B` 행 힐링 (`d=0.05`) | **`17.8965`** | **`0.38706`** | **`75.80%`** | `9.73 dB` |
+| **`TXQ v1 T2.0` (`1D-0OutHad`)** | `2.008` | `Block-16 LDLQ` + `+0 B` 행 힐링 (`d=0.01`) | `18.5366` | `0.40994` | `75.07%` | `9.04 dB` |
+
+#### B. `BXQ` 네이티브 마이크로스케일링 & `XQ-KV` 캐시 (`Q8_0` 기준 **`PPL = 14.5128`**, `8K`–`16K` 캘리브레이션 토큰)
+
+| 구성 | 실효 `bpw` | 모드 | WikiText-2 PPL | 평균 토큰 KLD (`Q8_0` 대비) | Top-1 일치율 |
+|---|---:|---|---:|---:|---:|
+| **`Q8_0` 기준선** | `8.500` | 기준선 | `14.5128` | `0.00000` | `100.00%` |
+| **`VXQ v2.1 T5.0` / `T6.0`** | `5.125` / `6.125` | 데이터 프리 (`Blk128F16`) | `14.4811` / `14.5805` | `0.01967` / `0.00529` | `93.46%` / `96.83%` |
+| **`BXQ-FP4` (`HMS5` / `+Real-H`)** | `4.500` | `+0 B` 5-분모 / `diag(H)` 가중 | `14.8915` / `14.9827` | `0.06254` / `0.05133` | `88.81%` / `89.91%` |
+| **`BXQ-FP6-E2M3` (`+Real-H`)** | `6.250` | `diag(H)` 가중 (`+0 B`) | **`14.5366`** | **`0.00747`** | **`96.14%`** |
+| **`XQ-KV` (`128-dim k4_rot`, `FP16 V` / `+V4`)** | `80 B K` | `Q8_0` 가중치 상 (`-68.8%` K VRAM, 권장) | **`14.5825`** / **`14.6170`** | **`0.02624`** / **`0.02828`** | **`93.27%`** / **`93.22%`** |
+| **`XQ-KV` (`128-dim nvfp4_qjl`, `FP16 V`)** | `92 B K` | `Q8_0` 가중치 상 (`-64.1%` K VRAM) | `15.1675` | `0.08383` | `88.22%` |
+
+#### C. CUDAXceed Dense 런타임 종단 실측 벤치마크 (`Qwen3-8B`, 100% Full-VRAM, `sparkDash` `code_c1`/`code_c16`, `T=0.0`, `--drafter none`, Best-of-3)
+
+- **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 28 SMs, 2.25 MiB L2, 실측 GDDR6 D2D `321–329 GB/s`)**:
+
+| 구성 (`Qwen3-8B`) | 용량 | `N=1` 디코드 | `4K` 순수 프리필 (`vx-prefill`) | `C=16` 순수 디코드 (`agg`) |
+|---|---:|---:|---:|---:|
+| `VTQ_T4` (`Q8_0` 헤드, `22.31 dB`) | `4.57 GiB` | `41.44 tok/s` | `1,695.9 tok/s` (`2,415 ms`) | `261.03 tok/s` (`225.24`) |
+| **`ATXQ_T4F`** (`Q8_0` 헤드, `22.91 dB`) | `4.57 GiB` | **`60.40 tok/s`** (`+45.8%`) | **`2,329.8 tok/s`** (`1,758 ms`, `+37.4%`) | **`292.14 tok/s`** (`257.46`) |
+| **`ATXQ_T4F` Full** (`ATXQ_T4F` 헤드) | `3.94 GiB` | **`72.28 tok/s`** (matmul 대역 `~95%`) | `2,301.3 tok/s` (`1,780 ms`) | **`799.60 tok/s`** (`572.64`, `3.06×`) |
+| **`TXQ_T3` Full** (`TXQ_T3` 헤드) | `3.27 GiB` | **`76.61 tok/s`** (`13.05 ms/tok`) | `2,294.6 tok/s` (`1,785 ms`) | **`757.02 tok/s`** (`549.64`) |
+| `TXQ_T3` / `TXQ_T2` (`Q8_0` 헤드) | `3.67` / `2.86 GiB` | `62.62` / `64.64 tok/s` | `2,249.5` / `2,269.8 tok/s` | `276.45` / `285.47 tok/s` |
+
+- **Volta `sm_70` (`Tesla V100-SXM2-16GB`, 80 SMs, 실측 HBM2 D2D `815 GB/s`)**:
+
+| 구성 (`Qwen3-8B`) | 용량 | `N=1` 디코드 | `C=16` 순수 디코드 (`agg`) | `4K` / `16K` / `32K` 순수 프리필 |
+|---|---:|---:|---:|---:|
+| `Q8_0` 기준선 | `8.20 GiB` | `43.85 tok/s` | `194.91 tok/s` | `3,612.8 / 2,582.3 / 1,876.0 tok/s` |
+| `VTQ_T4` (`Q8_0` 헤드, `22.31 dB`) | `4.57 GiB` | `94.86 tok/s` | `729.55 tok/s` | `3,839.2 / 2,675.5 / 1,924.1 tok/s` |
+| **`VXQ_T4F`** (`Q8_0` 헤드, `22.91 dB`) | `4.57 GiB` | **`119.42 tok/s`** (`+25.9%`) | **`784.14 tok/s`** | **`3,857.7 / 2,676.9 / 1,928.1 tok/s`** |
+| **`VXQ_T4F` Full** (`VXQ_T4F` 헤드) | `4.00 GiB` | **`141.92 tok/s`** (`Q8_0` 대비 `3.24×`, HBM2 `>95%`) | **`1,024.80 tok/s`** (`759.28`, `5.26×`) | — |
+
+---
+
+## 4. 빌드 및 빠른 시작
+
+### CMake (C++17 헤더, CUDA 인코더 공유 라이브러리 및 전체 7종 CTest)
 
 ```bash
-python3 python/vtq_codec.py --self-test
-python3 -m unittest discover -s tests -p "test_*.py" -v
-
-cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF -DVTQ_WERROR=ON
-cmake --build build --parallel
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DXQ_ENABLE_CUDA=ON -DXQ_BUILD_TESTS=ON -DXQ_WERROR=ON \
+  -DXQ_CUDA_ARCHS="70;75;80;86;89;120"
+cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-### 2. 멀티 아키텍처 CUDA 인코더 라이브러리 (`sm_70;75;80;86;89;120` / `120a`)
-
-`libvtq_enc.so`는 `extern "C"` ABI로 `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_mxfp4`, `vtq128_encode_f32_ldlq`를 제공합니다. 모든 커널이 6개 아키텍처 전반에서 경고 0건(`-DVTQ_WERROR=ON`) 및 `STACK:0`, `LOCAL:0`으로 컴파일됩니다.
+CUDA GPU에서 실제 실리콘 검증 실행 (`VXQ`/`ATXQ` 13티어, `TXQ v1` 6티어 링+`dp4a`+`IMMA`, `XQ-Forge v2`, `BXQ-FP4`/`BXQ-FP6`, 예외 케이스 및 레거시 `VTQ 1.0`):
 
 ```bash
-# CMake 사용 시 (기본값으로 6개 아키텍처 전체 빌드: 70;75;80;86;89;120)
-cmake -S . -B build -DVTQ_CUDA_ARCHS="70;75;80;86;89;120" -DVTQ_WERROR=ON
-cmake --build build --parallel
+./build/xq_enc_test
 ./build/vtq_enc_test 0
-
-# Blackwell 아키텍처 가속 타깃 포함 (sm_120a)
-cmake -S . -B build-120a -DVTQ_CUDA_ARCHS="70;75;80;86;89;120a" -DVTQ_WERROR=ON
-cmake --build build-120a --parallel
-
-# 또는 Make 사용 시 (기본값 VTQ_CUDA_ARCHS="70 75 80 86 89 120", 단일 지정 CUDA_ARCH=sm_70 하위 호환)
-make all
-./vtq_enc_test 0
 ```
 
-### 3. 직접 HuggingFace `safetensors` → `VTQ` GGUF v3 변환 (`llama.cpp` 불필요)
-
-`tools/convert_hf_to_vtq.py`는 단일 또는 분할 HuggingFace / 네이티브 `safetensors`(`BF16`, `FP16`, `FP32`, `FP8 E4M3FN` + 블록 스케일, OCP `MXFP4` E2M1 + UE8M0)를 `llama.cpp`나 PyTorch 없이 분할 VTQ GGUF v3로 직접 변환합니다. `--lib ./libvtq_enc.so --gpus 0,1,...`를 전달하면 멀티 GPU CUDA 인코딩을 사용하고, `--lib`를 생략하면 비트 일치 CPU 전용 NumPy 백엔드를 사용합니다.
-
-| `--arch` | 모델 계열 | 지원되는 핵심 네이티브 구조 |
-| :--- | :--- | :--- |
-| `qwen4exp` | **Qwen4-35B-A3B** / Qwen3.8-Flash-Next | 하이브리드 GDN(`-exp(A_log)`) + QSA + Indexer + HyperConnections + 3D MoE + PLE |
-| `hy_v4_flash` | **Hy4.1-flash** | 하이브리드 Gated-MLA(DSA/SWA), `kv_b_proj` → `attn_k_b`/`attn_v_b` 분리, iHC, LatentMoE, Engram |
-| `mistral5` | **Mistral-5** (`Nano-95B` & `Flash-422B`) | `params.json`/`config.json`, `tekken.json`, GDP + DSA + WideRes, 균일 및 비정형 죽은 뉴런 프루닝 `ffn_exp_ff`(128 정렬) + MXFP4 |
-| `deepseek_v41` | **DeepSeek-V4.1** (`ds41`) | CSA2 + mHC + FP8 32×32 밀집 투영 + MXFP4/BF16 라우팅 MoE(`w1/w3/w2`) + Engram |
-| `gemma4` | **Gemma-4** (`26B-A4B` MoE & Dense) | SWA + Global `K==V`(`v_proj` 생략), 비례 RoPE, 직접 RMSNorm, 라우터/전문가 스케일, `layer_scalar` |
+### Python CLI 및 `XQ-Forge v2`
 
 ```bash
-# 아키텍처 자동 감지 후 HF safetensors에서 직접 변환 (GPU 가속)
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/hf-checkpoint \
-  --out-dir /path/to/output-VTQ-5.1bpw \
-  --arch auto --tier 5.1bpw --dense-q8 \
-  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+# 전체 코덱 + TXQ v1 + XQ-Forge v2 (결합 스케일 힐링, GPTAQ, 할당기) 자체 테스트 실행
+PYTHONPATH=python python3 -m xq --self-test
 
-# CPU 전용 비트 일치 변환 (--lib 생략)
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/hf-checkpoint \
-  --out-dir /path/to/output-VTQ-4.1bpw \
-  --arch auto --tier 4.1bpw
+# 40-GPU 실리콘 아틀라스 디스패치 정책 조회
+PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
+PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier workstation
+PYTHONPATH=python python3 -m xq inspect --arch sm_103a
+PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
 ```
 
-### 4. 민감도 기반 혼합 정밀도 자동 할당기 (`--auto-mixed-bpw`)
+### 레거시 VTQ 1.1 직접 HF 변환기 및 자동 혼합 BPW
 
-`--target-bpw` 또는 `--target-gb` 예산만으로 레이어·텐서별 혼합 VTQ 레시피(`VTQ_T2..VTQ_T5`, 예: `422B VTQ-mixed-160g`; 선택형 전문가별 `expert_scores`/`expert_popularity` 프로파일은 각 3D MoE 텐서 단위로 집계 반영)를 자동 합성합니다. 노름·바이어스·라우터·임베딩·`lm_head`·하이퍼커넥션/와이드레지듀얼 제어 가중치·비128정렬 텐서는 엄격히 보호하며, 쌍을 이루는 `ffn_gate_exps`/`ffn_up_exps`의 티어 일치를 보장합니다.
-
-```bash
-# HF safetensors에서 160 GB 목표 혼합 정밀도 VTQ 체크포인트 자동 합성
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/Mistral5-Flash-422B \
-  --out-dir /path/to/Mistral5-Flash-422B-VTQ-160G \
-  --auto-mixed-bpw --target-gb 160.0 \
-  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
-
-# 선택형 활성화/헤시안 민감도 JSON 프로파일을 함께 사용해 목표 BPW로 할당
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/hf-checkpoint \
-  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
-  --auto-mixed-bpw --target-bpw 3.4 \
-  --sensitivity-json /path/to/sensitivity.json \
-  --lib ./build/libvtq_enc.so --gpus 0,1
-```
-
-### 5. 기존 `BF16` / `FP16` / `Q8_0` GGUF 마스터 → 버전형 멀티 샤드 `VTQ` 변환
-
-첫 번째 샤드(`*-00001-of-0000N.gguf`)만 지정하면 나머지 샤드를 자동 탐색해 낮은 호스트 RAM 점유율로 스트리밍 변환합니다(기존 `--tier` 수동 옵션 및 `--auto-mixed-bpw --target-bpw/--target-gb` 모두 지원).
-
-```bash
-python3 tools/convert_qwen4_vtq.py \
-  --src /path/to/model-BF16-00001-of-00004.gguf \
-  --lib ./build/libvtq_enc.so \
-  --out-dir /path/to/output-VTQ-5.1bpw \
-  --tier 5.1bpw --gpus 0,1,2,3
-
-# 공유 `.reader.lock` 임대를 유지한 채 서빙 실행 (`--keep-versions` 정리로부터 활성 버전 보호)
-python3 tools/convert_qwen4_vtq.py \
-  --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
-
-# 또는 현재 활성 버전의 첫 번째 샤드 경로만 조회 (Python에서는 `with hold_serving_version(out_dir):` 사용)
-python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
-```
-
-> [!NOTE]
-> **구형 평면(비버전) 체크포인트 전환 안내**
->
-> 루트에 `.gguf`가 직접 놓인 구형 출력 디렉터리(`.vtq_versions/` 없음)는 인플레이스 덮어쓰기가 거부됩니다.
->
-> 새 `--out-dir`에 버전형 체크포인트를 생성한 뒤 `--exec-serving` 또는 `--resolve-serving-path`로 전환하세요.
+`tools/convert_hf_to_vtq.py`, `tools/convert_qwen4_vtq.py`, `python/vtq_mixed_alloc.py`는 HuggingFace `safetensors` 또는 GGUF 체크포인트를 `--auto-mixed-bpw` 지원 `VTQ 1.0/1.1` (`VXQ v1`, GGUF `64..69`)로 변환하는 용도로 100% 하위 호환 유지됩니다.
 
 ---
 
-## 설계 배경: 왜 VTQ인가?
-
-Ampere(`sm_80+`)용 격자·트렐리스 포맷은 `INT8 IMMA`, `cp.async`, `redux.sync`를 전제로 비정수 중심 `uint8` 코드를 출력합니다.
-
-Volta에서는 추가 FP16 스테이징이나 `xsum` 보정 평면이 필요하지만, **VTQ 1.0/1.1**은 Volta 고유 하드웨어에 직접 맞춰 설계되면서도 `sm_70`부터 `sm_120`까지 깔끔하게 인코딩합니다.
-
-- **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA 텐서 코어** (Quadpair 프래그먼트 직결).
-- **`INT32` + `FP16x2` + `HMMA` 동시 발행 파이프라인** (`PRMT` `__byte_perm` + `__hsub2`).
-- **`0 B` SMEM 스테이징 & `0` `__syncwarp`** (`cp.async` 없는 `6 MiB` L2 / `96 KiB` SMEM 구조 최적화).
-- **8-wide x86 AVX2 (`__m256`)** 브로드캐스트 FMA 대칭성 (하이브리드 CPU+GPU 3계층 실행).
-
-### 5대 핵심 아키텍처 혁신
-
-1. **전 토폴로지 2계층 레이아웃 (`128원소 GGUF 블록` $\leftrightarrow$ `[8×128]` Quadpair 슈퍼타일)**
-   - **디스크 (`Layer 1`)**: 행 독립 128원소 블록(`34..82 B`)으로 재인코딩 없이 오프로드·`PP`·`TP+EP` 바이트 슬라이싱 가능.
-   - **메모리 (`Layer 2`)**: 적재 시 $O(1)$ `memcpy` 스위즐(`pack_vtq_matrix_qp`)만으로 추가 용량 `0 B`로 `mma.m8n8k4` 레인 순서 배치(`16 B` 스케일 + `64 B` 정렬 페이로드).
-2. **하프워프 `R_64` 정규직교 월시-아다마르 기저**
-   - 128원소를 2개의 64원소 부호화 WHT 블록(`1/8 = 2^-3` 정확한 정규화)으로 분할해 단일 워프에서 **4회 `__shfl_xor_sync`**(`mask = 1, 2, 4, 8`)로 회전 완료.
-3. **`0-IMUL` 4-상태 결합 압신-$E_8$ (`CCE8`) 코드북**
-   - 8차원 고셋 격자($E_8 = D_8 \cup (D_8 + \frac{1}{2})$), 가우시안 Lloyd-Max 분위수, 레인 내부 4-상태 쉘 결합 적용.
-   - 레인 간 셔플과 32비트 `IMUL` 명령을 완전히 제거.
-4. **`0x6000` Half-ULP Direct-HMMA 무잔차 복원 (`xsum 0 B`)**
-   - 반정수 레벨 $v \in [-63.0, +63.5]$를 $m = 2(v + 64) \in [2..254]$로 인코딩하며, binary16 `[512, 1024)` 구간(`0x6000`, `1 ULP = 0.5`)을 활용.
-   - `__byte_perm` + `__hsub2(..., 0x60806080u)`로 레지스터에서 중심 잔차 `0.0f`의 `half2` 프래그먼트 즉시 복원.
-5. **제로스택 닫힌 형식 Conway-Sloane $O(8)$ 비터비 + Cholesky LDLQ 인코더**
-   - 멀티 아키텍처 CUDA 솔버(`src/vtq_encoder_sm70.cu`, `sm_70..sm_120`/`120a` 전 구간 `STACK:0`/`LOCAL:0`)에 6점 멀티스케일 탐색과 2-패스 단조 FP16 스케일 보정 탑재.
-   - 직접 `BF16`, `FP16`, `FP32`, `Q8_0`, OCP `MXFP4` 및 선택형 인과 `LDLQ` 헤시안 피드백(`vtq128_encode_f32_ldlq`) 지원.
-
----
-
-## 포맷 구성표 (`GGUF Band 64..69`)
-
-| GGUF ID | 포맷명 | 디스크 블록 (`128`원소) | 슈퍼타일 (`8×128`) | 유효 BPW | 가우시안 SQNR | 레인당 페이로드 (`32`가중치 = `4 × E8`) |
-| :---: | :--- | :---: | :---: | :---: | :---: | :--- |
-| `64` | `VTQ_T2` | `34 B` | `272 B` (`16B d + 256B`) | `2.125` | `~10.2 dB` | `64 bits` (`1× LDG.64`: `4 × 16b` `CCE8-B2`) |
-| `65` | `VTQ_T2P5` | `42 B` | `336 B` (`16B d + 320B`) | `2.625` | `~12.8 dB` | `80 bits` (`LDG.64 + u16`: `4 × 20b` `CCE8-B3/B2`) |
-| `66` | `VTQ_T3` | `50 B` | `400 B` (`16B d + 384B`) | `3.125` | `~16.2 dB` | `96 bits` (`LDG.64 + LDG.32`: `4 × 24b` `CCE8-B3`) |
-| `67` | `VTQ_T3P5` | `58 B` | `464 B` (`16B d + 448B`) | `3.625` | `~18.9 dB` | `112 bits` (`LDG.64 + LDG.32 + u16`: `4 × 28b`) |
-| `68` | `VTQ_T4` | `66 B` | `528 B` (`16B d + 512B`) | `4.125` | `~22.3 dB` | `128 bits` (`1× LDG.128`: `4 × 32b` `CCE8-B4`) |
-| `69` | `VTQ_T5` | `82 B` | `656 B` (`16B d + 640B`) | `5.125` | `~28.4 dB` | `160 bits` (`LDG.128 + LDG.32`: `4 × 40b` `CCE8-B5`) |
-
----
-
-## 용량 대비 품질 우위: 표준 GGUF 대응표
-
-**VTQ는 더 작은 용량으로 표준 GGUF 대비 `1~1.5단계` 상위 품질을 달성합니다.**
-
-- **최소 스케일 오버헤드 (`0.125 bpw`)**: 전체 용량의 `94–98%`를 순수 가중치에 투입(`Q*_0`/`Q*_K`는 `0.44–1.56 bpw` 오버헤드).
-- **`R_64` 이상치 평탄화**: 고첨도 LLM 채널 이상치(`kurtosis > 90`)를 가우시안 분포로 분산.
-- **`CCE8` 격자 + 선택형 `LDLQ`**: 헤시안 보정 시 레이어 출력 `WX SQNR`이 **`+2.0 ~ +3.4 dB`** 추가 상승.
-
-| VTQ 티어 | BPW | 기본 `WX SQNR` | `+LDLQ` `WX SQNR` | 표준 GGUF 대응 등급 | 용량 절감률 및 특징 |
-| :--- | :---: | :---: | :---: | :--- | :--- |
-| **`VTQ_T5`** | **`5.125`** | **`28.47 dB`** | **`31.81 dB`** | 기본 `> Q5_K_M` / LDLQ **`> Q6_K`** | `Q6_K` 대비 **`-21.9%`**, `Q8_0` 대비 **`-39.7%`** (`DFlash2` $\mathbb{E}[\tau]=9.00\text{–}9.22$) |
-| **`VTQ_T4`** | **`4.125`** | **`22.41 dB`** | **`25.65 dB`** | 기본 `> Q5_0` / LDLQ **`Q5_K_M`** | `Q4_K_M`보다 **`-8.3%`** 작으면서 `Q5_0` 상회; `Q5_K_M` 대비 **`-25.0%`** |
-| **`VTQ_T3P5`** | **`3.625`** | **`19.25 dB`** | **`22.51 dB`** | `Q4_K_M` 근접 / LDLQ **`> Q5_0`** | 기본 `Q4_0` 대비 `+3.7 dB`; LDLQ 시 `Q5_0` 대비 **`-34.1%`** 절감 |
-| **`VTQ_T3`** | **`3.125`** | **`16.56 dB`** | **`19.87 dB`** | `> Q3_K_M·Q4_0` / LDLQ **`Q4_K_M`** | `Q3_K_M` 대비 **`-9.1%`**; LDLQ 시 `Q4_K_M` 대비 **`-30.6%`** 절감 |
-| **`VTQ_T2P5`** | **`2.625`** | **`13.15 dB`** | **`16.55 dB`** | `Q2_K` 용량으로 `Q3_K_M`~`Q4_0`급 | 동일 `2.625 bpw` `Q2_K` 대비 **`+5.8 ~ +9.2 dB`** 우위 |
-| **`VTQ_T2`** | **`2.125`** | **`10.53 dB`** | **`14.13 dB`** | `Q2_K` 상회 *(LDLQ 시 `Q3_K_M` 근접)* | `Q2_K` 대비 **`-19.0%`** 더 작은 용량 |
-
-> **표준 GGUF 참조 `WX SQNR`** (고첨도 LLM MoE 가중치, `kurtosis = 92.8`):
->
-> - `Q2_K`: `7.39 dB` (`2.625`) · `Q3_K_M`: `15.25` (`3.438`) · `Q4_0`: `15.56` (`4.50`) · `Q4_K_M`: `20.08` (`4.50`)
->
-> - `Q5_0`: `21.97` (`5.50`) · `Q5_K_M`: `25.99` (`5.50`) · `Q6_K`: `30.53` (`6.563`) · `Q8_0`: `40.19 dB` (`8.50 bpw`)
-
----
-
-## Volta `sm_70` 실측 비교: `VTQ-5.1` vs `FITQ-5.1`
-
-**`2× Tesla V100-SXM2-16GB`**에서 **`Qwen4-35B-A3B-KO` (`5.1bpw`)** `TP-2` (`100%` VRAM) 동일 조건 실측 비교 결과입니다:
-
-- **하드웨어 & 측정 조건**: `GPU A: 1053 MHz`, `GPU B: 1080 MHz`, `350 W` 제한, `30–53°C`, `ECC DBE = 0`; **`DFlash2-B16`**(`rows=16`, Best-of-3, `256` 토큰, `ctx=4096`).
-- **핵심 요약**: `[8×128]` Quadpair → `m8n8k4` 직결 실행으로 **무손실 최고 `663.5 tok/s`(`FITQ` 대비 `+10% ~ +31.7%` 가속)**와 **`20–25 W` 낮은 소비 전력** 달성.
-- **Raw 디코드 (`R=1`)**: `160.36` vs `164.69 tok/s`(NVLink), `139.68` vs `143.59 tok/s`(PCIe).
-- **순수 프리필 (`4K / 16K / 32K`)**:
-  - **NVLink**: **`6,176.7 / 5,824.4 / 5,762.0 tok/s`** (`FITQ` `6,375.4 / 5,997.8 / 5,925.0`의 `~97%`).
-  - **PCIe**: **`3,473.7 / 3,355.1 / 3,334.8 tok/s`** (vs `FITQ` `4,295.7 / 4,117.2 / 4,081.2`).
-
-### 1. `DFlash2-B16` 엄격 무손실 (`--no-relax`, 불일치 `0건`, `C=1`)
-
-| 워크로드 (`T=0.0` / `T=0.7`) | NVLink `FITQ-5.1` | NVLink `VTQ-5.1` | NVL 향상 | PCIe `FITQ-5.1` | PCIe `VTQ-5.1` | PCIe 향상 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **EN Struct (`T=0.0`)** | `595.86` ($\tau=8.79$) | **`663.50`** ($\tau=9.00$) | **`+11.4%`** | `522.11` ($\tau=8.90$) | **`559.47`** ($\tau=8.90$) | **`+7.2%`** |
-| **KO Struct (`T=0.0`)** | `601.74` ($\tau=9.11$) | **`662.93`** ($\tau=9.11$) | **`+10.2%`** | `517.68` ($\tau=9.11$) | **`574.30`** ($\tau=9.00$) | **`+10.9%`** |
-| **EN Code (`T=0.0`)** | `571.87` ($\tau=9.11$) | **`625.79`** ($\tau=9.22$) | **`+9.4%`** | `497.02` ($\tau=8.90$) | **`542.57`** ($\tau=7.89$) | **`+9.2%`** |
-| **KO Code (`T=0.0`)** | `615.99` ($\tau=8.60$) | **`646.49`** ($\tau=7.65$) | **`+5.0%`** | `460.54` ($\tau=6.95$) | **`559.60`** ($\tau=8.32$) | **`+21.5%`** |
-| **EN JSON 자유 (`T=0.0`)** | `363.19` ($\tau=4.18$) | **`445.62`** ($\tau=4.84$) | **`+22.7%`** | `341.66` ($\tau=4.40$) | **`374.05`** ($\tau=4.64$) | **`+9.5%`** |
-| **KO JSON 자유 (`T=0.0`)** | `445.92` ($\tau=5.93$) | **`492.62`** ($\tau=5.50$) | **`+10.5%`** | `389.04` ($\tau=5.84$) | `369.22` ($\tau=4.72$) | `-5.1%` |
-| **EN JSON 스키마 (`T=0.0`)** | `301.00` ($\tau=4.25$) | **`312.42`** ($\tau=4.45$) | **`+3.8%`** | `260.06` ($\tau=4.18$) | **`293.58`** ($\tau=4.64$) | **`+12.9%`** |
-| **KO JSON 스키마 (`T=0.0`)** | `310.67` ($\tau=4.64$) | **`328.57`** ($\tau=4.66$) | **`+5.8%`** | `288.18` ($\tau=4.81$) | **`326.61`** ($\tau=5.88$) | **`+13.3%`** |
-| **EN Struct (`T=0.7`)** | `547.47` ($\tau=8.50$) | **`599.63`** ($\tau=8.69$) | **`+9.5%`** | `471.78` ($\tau=8.90$) | **`506.80`** ($\tau=8.79$) | **`+7.4%`** |
-| **KO Struct (`T=0.7`)** | `556.95` ($\tau=9.11$) | **`614.76`** ($\tau=9.11$) | **`+10.4%`** | `472.14` ($\tau=8.90$) | **`498.37`** ($\tau=8.90$) | **`+5.6%`** |
-| **KO Code (`T=0.7`)** | `526.17` ($\tau=8.23$) | **`586.11`** ($\tau=8.60$) | **`+11.4%`** | `398.53` ($\tau=6.89$) | **`506.24`** ($\tau=8.90$) | **`+27.0%`** |
-| **KO JSON 자유 (`T=0.7`)** | `410.45` ($\tau=5.93$) | **`491.21`** ($\tau=6.59$) | **`+19.7%`** | `346.14` ($\tau=5.93$) | **`410.47`** ($\tau=6.32$) | **`+18.6%`** |
-| **최대 소비 전력** | `327.0 / 348.9 W` | **`304.2 / 324.4 W`** | **`-24.5 W`** | `286.7 / 314.9 W` | **`262.1 / 296.0 W`** | **`-24.6 W`** |
-
-### 2. `DFlash2-B16` 풀가속 (`--relax 0.30`, `pf_hi`, `T=0.0`, `C=1`)
-
-| 워크로드 | NVLink `FITQ-5.1` | NVLink `VTQ-5.1` | NVL 향상 | PCIe `FITQ-5.1` | PCIe `VTQ-5.1` | PCIe 향상 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **EN Structured** | `592.45 tok/s` | **`653.04 tok/s`** | **`+10.2%`** | `524.41 tok/s` | **`559.65 tok/s`** | **`+6.7%`** |
-| **EN Code** | `584.74 tok/s` | **`643.34 tok/s`** | **`+10.0%`** | `494.70 tok/s` | **`568.32 tok/s`** | **`+14.9%`** |
-| **EN JSON** | `396.02 tok/s` | **`451.74 tok/s`** | **`+14.1%`** | `341.85 tok/s` | **`384.44 tok/s`** | **`+12.5%`** |
-| **EN Prose** | `352.22 tok/s` | **`355.45 tok/s`** | **`+0.9%`** | `295.55 tok/s` | **`315.97 tok/s`** | **`+6.9%`** |
-| **KO Structured** | `598.54 tok/s` | **`656.77 tok/s`** | **`+9.7%`** | `510.12 tok/s` | **`558.28 tok/s`** | **`+9.4%`** |
-| **KO Code** | `611.86 tok/s` | **`660.45 tok/s`** | **`+7.9%`** | `510.04 tok/s` | **`557.95 tok/s`** | **`+9.4%`** |
-| **KO JSON** | `431.35 tok/s` | **`568.08 tok/s`** | **`+31.7%`** | `373.84 tok/s` | **`452.85 tok/s`** | **`+21.1%`** |
-| **KO Prose** | `282.24 tok/s` | `280.02 tok/s` | `-0.8%` | `245.63 tok/s` | **`277.44 tok/s`** | **`+13.0%`** |
-| **최대 소비 전력** | `322.6 / 341.7 W` | **`299.0 / 318.7 W`** | **`-23.0 W`** | `280.3 / 307.3 W` | **`260.4 / 297.7 W`** | **`-19.9 W`** |
-
----
-
-## 디렉터리 구조
+## 5. 저장소 구성
 
 ```text
-vtq/
-├── include/vtq/vtq.h          # 헤더 온리 C++17 호스트 및 CUDA VTQ 1.0/1.1 코덱 + Quadpair 스위즐러
-├── src/vtq_encoder_sm70.cu    # 제로스택 멀티 아키텍처 CUDA 인코더 (sm_70..120/120a: BF16/FP16/FP32/Q8_0/MXFP4 + LDLQ)
-├── python/vtq_codec.py        # 클린룸 NumPy 레퍼런스 인코더/디코더 (Layer-1/Layer-2 + LDLQ 검증)
-├── python/vtq_mixed_alloc.py  # 민감도 기반 혼합 정밀도 율-왜곡 비트 예산 할당기 (--auto-mixed-bpw)
-├── tools/vtq_hf_common.py     # llama.cpp 비의존 순수 Python safetensors/GGUF v3/토크나이저/Q8_0/MXFP4/FP8 엔진
-├── tools/convert_hf_to_vtq.py # 직접 HF safetensors -> VTQ GGUF v3 변환기 (qwen4exp/hy_v4_flash/mistral5/deepseek_v41/gemma4)
-├── tools/convert_qwen4_vtq.py # 저메모리 스트리밍 GGUF -> 버전형 분할 VTQ GGUF v3 변환기
-├── tests/vtq_host_test.cpp    # 순수 C++17 호스트 검증 및 Python<->C++ 바이너리 벡터 일치 테스트
-├── tests/test_vtq_v11.py      # VTQ 6개 티어, 5개 HF 모델 계열 직접 변환, --auto-mixed-bpw 통합 테스트
-├── FORMAT.md / FORMAT.ko.md   # 바이너리 포맷 정규 명세서 (영문 / 국문)
-├── CMakeLists.txt / Makefile  # 멀티 아키텍처 CMake/Make 빌드 구성 (VTQ_CUDA_ARCHS + VTQ_WERROR + 호스트 전용 모드)
-├── NOTICE                     # 클린룸 출처 및 알고리즘 참조 표기
-└── LICENSE                    # Apache-2.0 라이선스
+xq/
+├── include/
+│   ├── xq/
+│   │   ├── xq.h             # v2.2 마스터 통합 헤더 및 40-GPU 실리콘 아틀라스 디스패치
+│   │   ├── xq_common.h      # 0-rotr Q2/Q4, 13-티어 표, 0x6000/0x4C00, 워프-체인, FWHT R_64/128/256
+│   │   ├── vxq.h            # VXQ v2.1 (Volta sm_70 Quadpair, ID 80..92)
+│   │   ├── vxq_kernels.cuh  # 프로덕션 Volta sm_70 R=1 dp4a 및 R=8/16 0x6000 HMMA CUDA 커널
+│   │   ├── vxq_v1.h         # VXQ v1 / 레거시 VTQ 1.0 (ID 64..69)
+│   │   ├── atxq.h           # ATXQ v2 (AdaPair-S8 이중 u8/s8, ID 96..108)
+│   │   ├── atxq_kernels.cuh # 프로덕션 sm_80..sm_120a R=1 정렬 및 R=8..256 직결 IMMA 커널
+│   │   ├── txq.h            # TXQ v1 (초저비트 W=16 순수-INT8 IH4, ID 112..117, 0 OutHad)
+│   │   ├── txq_kernels.cuh  # 프로덕션 sm_70..sm_120a TXQ R=1 dp4a 및 K64 직결 IMMA 커널
+│   │   ├── axq.h            # AXQ v1 (Ada sm_89) 및 HXQ v2 (Hopper sm_90a H100/H200 정책)
+│   │   ├── bxq.h            # BXQ v1.2 (Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8)
+│   │   └── xq_kv.h          # XQ-KV (128-dim k4_rot 80 B 및 128/256-dim NVFP4 + 1-bit QJL KV 캐시)
+│   └── vtq/vtq.h            # xq/vxq_v1.h로 연결되는 100% 하위 호환 포워딩 심
+├── src/
+│   ├── xq_encoder_cuda.cu   # 멀티-아키텍처 CUDA 인코더 (VXQ/ATXQ/TXQ/ForgeV2/BXQ) 및 `xq_enc_test`
+│   └── vtq_encoder_sm70.cu  # 레거시 VTQ 1.0 CUDA 인코더 (`libvtq_enc.so`, `vtq_enc_test`)
+├── python/
+│   ├── xq/
+│   │   ├── codecs.py        # 비트 완전 일치 Python/NumPy 레퍼런스 코덱 (VXQ/ATXQ/TXQ/BXQ/XQ-KV)
+│   │   ├── manifest.py      # 이식형 `xq_manifest.json` 스키마 및 입출력
+│   │   ├── cli.py           # 40-GPU 실리콘 아틀라스 `--tier` 지원 `python -m xq` CLI
+│   │   └── forge/           # 곡률, GPTAQ, 할당기, +0 B 결합 헤시안 / MSE / KL 힐링
+│   ├── vtq_codec.py         # 레거시 VTQ 1.0/1.1 Python 레퍼런스 코덱
+│   └── vtq_mixed_alloc.py   # VTQ 1.1 민감도 기반 혼합 정밀도 자동 할당기 (`--auto-mixed-bpw`)
+├── tools/
+│   ├── vtq_hf_common.py     # 순수 Python safetensors / GGUF v3 / MXFP4 / FP8 변환 유틸리티
+│   ├── convert_hf_to_vtq.py # 직접 HF safetensors -> VTQ GGUF v3 변환기 (5개 모델 계열)
+│   └── convert_qwen4_vtq.py # 저RAM 스트리밍 GGUF -> 버전 관리 분할 VTQ GGUF v3 변환기
+├── tests/
+│   ├── xq_host_test.cpp     # C++17 호스트 및 크로스 언어 비트 일치 검증기 (TXQ v1 및 아틀라스 포함)
+│   ├── vtq_host_test.cpp    # 레거시 VTQ 1.0/1.1 C++17 호스트 검증기
+│   └── test_vtq_v11.py      # VTQ 1.1 직접 HF 변환기 및 --auto-mixed-bpw 검증 스위트
+├── FORMAT{,.ko,.zh-CN,.ja}.md
+├── README{,.ko,.zh-CN,.ja}.md
+└── NOTICE / LICENSE
 ```
 
 ---
 
-## 클린룸 출처 및 라이선스
+## 라이선스
 
-**VTQ 1.0 / 1.1**은 고전 공개 수학 이론과 공개된 NVIDIA PTX ISA 명세만을 기반으로 독자 설계·구현된 클린룸 프로젝트입니다.
-
-핵심 알고리즘은 실베스터 월시-아다마르 변환, 8차원 고셋 $E_8$ 격자 및 Conway & Sloane(1982) 디코딩, Lloyd-Max 양자화, Cholesky LDL 오차 피드백, 그리고 라그랑주 율-왜곡 비트 할당에 기반합니다(민감도 기반 혼합 정밀도 할당 워크플로는 `Morrowmake/fitq`, Apache-2.0의 개념에서 영감을 받았으며 [`NOTICE`](NOTICE)에 명시되어 있습니다).
-
-본 저장소는 **[Apache License, Version 2.0](LICENSE)** 하에 배포됩니다.
+Apache License 2.0 — 자세한 내용은 [`LICENSE`](LICENSE)를 참고하세요.

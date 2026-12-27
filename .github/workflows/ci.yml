@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  verify-codec-and-host-header:
+  verify-xq-and-vtq-v11:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,8 +21,8 @@ jobs:
 
       - name: Configure and build C++17 host tests (CMake, -Werror)
         run: |
-          cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF -DVTQ_BUILD_TESTS=ON -DVTQ_WERROR=ON
+          cmake -S . -B build -DXQ_ENABLE_CUDA=OFF -DXQ_BUILD_TESTS=ON -DXQ_WERROR=ON
           cmake --build build --parallel
 
-      - name: Run CTest (C++17 host header + Python 6-tier parity + v1.1 Direct HF & Auto-Mixed suite)
+      - name: Run CTest (XQ v2.2 26-tier + TXQ v1 + BXQ + XQ-KV + XQ-Forge v2 + VTQ 1.0/1.1 Direct HF & Auto-Mixed)
         run: ctest --test-dir build --output-on-failure

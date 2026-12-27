@@ -1,269 +1,241 @@
-# VTQ — Tensor-Core Lattice Quantization (`sm_70` – `sm_120`)
+# XQ (Xceed Quantization) v2.2
 
-<p align="center">
-  <strong>English</strong> &nbsp;|&nbsp; <a href="README.ko.md">한국어</a> &nbsp;|&nbsp; <a href="README.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="README.ja.md">日本語</a>
-</p>
+**English** | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-<p align="center">
-  <a href="FORMAT.md"><img src="https://img.shields.io/badge/Spec-VTQ%201.0%20%2F%201.1%20%28FORMAT.md%29-2563EB.svg" alt="Spec VTQ 1.0 / 1.1" /></a>
-  <a href="#build--quick-start"><img src="https://img.shields.io/badge/CUDA%20Archs-sm__70%20%7C%2075%20%7C%2080%20%7C%2086%20%7C%2089%20%7C%20120-76B900.svg" alt="CUDA Archs sm_70 to sm_120" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-yellow.svg" alt="Apache-2.0" /></a>
-</p>
+**Architecture-Specialized Quantization Suite for NVIDIA GPUs (`sm_70` – `sm_120a` / `sm_103a`) & AVX2 / AVX-VNNI / AVX-512 CPUs.**
 
-**VTQ** is a clean-room weight quantization format built from first principles for **NVIDIA Volta (`sm_70`: Tesla V100 & Titan V)** and generalized in **VTQ 1.1** across modern CUDA architectures (**`sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120` / `sm_120a`**) with 100% bit-exact parity with the VTQ 1.0 `VTQ_T2..VTQ_T5` specification (GGUF types `64..69`).
-
-It ships a header-only C++17/CUDA decoder library, a zero-stack (`STACK:0`, `LOCAL:0`) multi-architecture CUDA encoder library, a zero-`llama.cpp` direct HuggingFace `safetensors` → VTQ GGUF v3 converter covering 5 model families, and a sensitivity-aware mixed-precision auto-allocator (`--auto-mixed-bpw`).
-
-**Jump to:** [Build & Quick Start](#build--quick-start) · [Direct HF Converters](#3-direct-huggingface-safetensors--vtq-gguf-v3-zero-llamacpp) · [Auto-Mixed BPW](#4-sensitivity-aware-mixed-precision-auto-allocator---auto-mixed-bpw) · [Why VTQ?](#why-vtq) · [Format Ladder](#format-ladder-gguf-band-6469) · [GGUF Quality Equivalence](#quality--size-advantage-vs-standard-gguf) · [V100 Benchmarks](#empirical-volta-sm_70-benchmark-vtq-51-vs-fitq-51) · [Spec (`FORMAT.md`)](FORMAT.md)
+Normative binary & mathematical specification: [`FORMAT.md`](FORMAT.md) ([한국어](FORMAT.ko.md) · [简体中文](FORMAT.zh-CN.md) · [日本語](FORMAT.ja.md))
 
 ---
 
-## Build & Quick Start
+## 1. Design Philosophy
 
-### 1. Pure Python & Host C++17 Verification (No GPU Required)
+Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR bandwidth, INT32 vs. FP32 ALU issue ratio, Tensor Core input formats (`FP16`, `INT8`, `FP8`, `NVFP4`, `MXFP4`, `MXFP6`, `MXFP8`), SMEM ceilings (`64–227 KiB`), and consumer `accF32` fuse limits. **XQ v2.2** separates quantization into **architecture-specialized wire & kernel families** backed by **0-LUT algebraic trellis cores**, **`XQ-Forge v2`**, a **40-GPU Real-Silicon Atlas dispatcher**, and a portable **`xq_manifest.json`** descriptor:
+
+- **Ultra-Lean 0-`rotr` Algebraic Trellis Core (`VXQ v2.1` & `ATXQ v2`, `3.5–6.0 bpw` primary)**:
+  - `Q2` (`1-IMAD`): `A = x * K0(phase); cv = A - 15 * ((A >> 4) & 0x0F0F0F0F)` → `[0..30]`, exact integer midpoint `15`, **`1.25 op/wt`** (`0.75 INT32 op/wt`).
+  - `Q4` (`2-IMAD` Irwin-Hall): `qA + qB` → `[0..60]`, exact integer midpoint `30`, Gaussian-like tail (`3.19σ`, kurtosis `2.68`), **`~2.70 op/wt`**.
+  - **Exact integer `center_u8` (`0.00000` fractional residual)** across all 13 tiers → direct `0x6000` (Volta `m8n8k4`) and `0x4C00` (Blackwell `FP16`) HMMA with **0 `xsum`**, **0 B weight SMEM**, and **0 LUT**.
+  - **Dual-mode `u8` / symmetric `s8`** on the exact same bitstream: `(q_u8 + splat(s8_bias)) ^ 0x80808080` produces zero-`xsum` `int8` in `[-center_u8, +center_u8]` feeding **`1.00×` unthrottled INT8 IMMA** across all Consumer GeForce & DC/WS GPUs.
+  - **AVX2 `vpmaddubsw` safety**: `max_u8 <= 128` on **11/13 tiers** (`T0.5`–`T5.0` and `T4.0-Fast`, `2 × 88 × 127 = 22,352 < 32,767`, zero `i16` saturation).
+- **Ultra-Low-Bit Edge-Indexed `W=16` Pure-INT8 Trellis (`TXQ v1`, `1.5–4.0 bpw`, GGUF IDs `112..117`)**:
+  - **Zero-phase `1-IMAD` `IH4` pair decoder** (`[-30..+30]`, exact midpoint `30`, `0` LUT, `0` `rotr`, `0` FP16 ALU, AVX2 `vpmaddubsw`-safe) on `[16×16]` tiles (`48..128 B`, always `16B`-aligned) with full-avalanche circular tail-biting (`0.000 bpw` state overhead).
+  - **1D `R_128` Row-Normalized Geometry (ZERO 2D Output Hadamard!)**: Eliminates runtime output Hadamard overhead completely; two adjacent `[16×16]` tiles form one exact `[16×32]` `mma.m16n8k32.s8.s8` A-operand super-tile decoded directly in warp registers (`include/xq/txq_kernels.cuh`, `0 B` weight SMEM, `0 B` spills).
+- **Open-Start Warp-Chained 128-Element (32-Step) Stream**:
+  - Each 128-element `VXQ`/`ATXQ` block splits into 4 quarters (`q = 0..3`, 8 steps = 32 weights/lane). Every GPU lane loads only its own quarter (`1× LDG.64/128`) and receives `prev_tail` via **one `__shfl_sync`** (`0.03 op/wt`, masked to `0` at `q == 0`), preserving full 32-step quality at `0 B` weight SMEM and `+0 B` wire overhead.
+- **40-GPU Real-Silicon Atlas Dispatch (`AXQ v1` / `HXQ v2` / `BXQ v1.2`)**:
+  - **Consumer `sm_120a` (`RTX 5090..5060`) `MXFP8` `2.00×` Free Speedup & `FP6` Guard**: Uses block-scaled `MXFP8` (`UE8M0`, `accF32`) at full `1.00×` unthrottled rate (`2.00×` faster than `0.50×`-fused plain `FP8 accF32`), and guards `MXFP6-E2M3` (`1.00×` on Workstation `RTX PRO 6000..4000` / DC, `0.50×` on Consumer GeForce).
+  - **Blackwell Ultra `sm_103a` (`B300`)**: Dispatches native `Ultra K=96` `NVFP4`/`MXFP4` (`1.50×` throughput) and `2×` `MUFU.EX2` (`227 KiB` SMEM vs. `99 KiB` on `sm_120a`).
+  - **4-Gen Consumer `accF32` `0.50×` Fuse Awareness (`sm_75`/`86`/`89`/`120a`)**: Routes sub-4 / 4-bit decode to unthrottled `1.00×` `INT8 IMMA` (`ATXQ`/`TXQ`) and Ada Consumer `FP8` prefill to `accF16` (`2.00×`).
+  - **Hopper `sm_90a` (`H100` `50 MiB` L2 / `H200` `60 MiB` L2)**: Dispatches `WGMMA_FP8` and register-resident `WGMMA_FP16_accF32_RS` (`T4.0-Fast` `Q2` for `H200` `4.8 TB/s` ALU ceiling).
+- **Unbiased KV-Cache Quantization (`XQ-KV`)**:
+  - `head_dim = 128`: Streaming rotated Group-32 INT4 Keys (`R_128`, **`80 B`** vs. `256 B` FP16 = **`-68.8%` KV VRAM**, recommended) and unbiased `H_128` + `NVFP4` + `1-bit` Rademacher QJL Keys (`92 B`).
+  - `head_dim = 256`: Orthonormal `H_256` Hadamard rotation + `NVFP4` (`16`-elem `UE4M3`) + `1-bit` Rademacher QJL residual (`180 B`), always keeping exact `FP32`/`FP16` Queries.
+- **Shared Calibration & Healing (`XQ-Forge v2`)**:
+  - **Exact In-Block 128-Col Causal Step-4 Sliding-Window Lookahead-4 LDLQ-Viterbi** (`xq_forge_v2_block128_cuda`) under exact `4×4` quadratic Hessian blocks `M4` + multi-scale grid search (`n_scales=3`), plus **`+0 B` Joint All-Block-Scale Exact Hessian Re-Solve** (`heal_block_scales_joint_hessian`) with Marcenko-Pastur damping (`damp=0.05` for finite calibration rank) — zero wire-format change.
+- **100% Legacy Compatibility (`VXQ v1` / `VTQ 1.0`)**:
+  - `include/vtq/vtq.h`, `python/vtq_codec.py`, and `libvtq_enc.so` preserve full bit-exact compatibility with existing `VTQ 1.0` (`GGUF 64..69`) artifacts.
+
+---
+
+## 2. Architecture Codec Matrix
+
+| Codec Family | Target Silicon | GGUF / XQ IDs | Tile Layout & Execution Path | Scale Modes |
+|---|---|---|---|---|
+| **`VXQ v2.1`** | Volta (`sm_70`: V100 / Titan V) | `80..92` | `[8×128]` Quadpair → `0x6000` Direct `FP16` HMMA (`m8n8k4`, `0 B` weight SMEM, `0` `xsum`) | `RowF32` / `Blk128F16` |
+| **`VXQ v1` (`VTQ 1.0`)** | Volta (`sm_70` legacy) | `64..69` | Legacy `[8×128]` Quadpair `VTQ_T2..VTQ_T5` (`+0.125 bpw` FP16 scale) | `Blk128F16` |
+| **`ATXQ v2`** | Turing (`sm_75`), Ampere (`sm_80`/`sm_86`), Ada (`sm_89`), Hopper (`sm_90a`), Blackwell Sub-4 (`sm_120a`), x86 AVX2 / VNNI | `96..108` | `[8×128]` `AdaPair-S8` → dual-mode `u8` (`vpmaddubsw`) / symmetric `s8` (`1.00×` `mma.s8`, `0` `xsum`) | `RowF32` / `Blk128F16` |
+| **`TXQ v1`** | All GPU (`sm_70`–`sm_120a`) & CPU (`1.5..3.0 bpw` primary) | `112..117` | `[16×16]` 1D `R_128` (`0` OutHad) → `[16×32]` pure-`INT8` `IH4` (`0` FP16 ALU, `1.00×` `dp4a`/`mma.s8`) | `RowF32` (`+0.008 bpw`) |
+| **`AXQ v1`** | Ada Lovelace (`sm_89`: RTX 4090 / 6000 Ada / L40S) | `ATXQ`/`TXQ` + `FP8` policy | Dual-8: `ATXQ`/`TXQ` decode + Consumer `FP8 accF16` (`2.00×`) / DC-WS `FP8 accF32` prefill | `RowF32` / `Blk128F16` |
+| **`HXQ v2`** | Hopper (`sm_90a`: H100 `50 MiB` L2 / H200 `60 MiB` L2) | `ATXQ` + `FP8` policy | `WGMMA_FP8` & `WGMMA_FP16_accF32_RS`; auto-selects `T4.0-Fast` (`Q2`) for H200 `4.8 TB/s` | `RowF32` / `Blk128F16` |
+| **`BXQ v1.2`** | Blackwell (`sm_100a` B200, `sm_103a` B300 Ultra, `sm_120a` PRO/50xx) | `39` (`MXFP4`), `40` (`NVFP4`), `70` (`MXFP8`), `71` (`MXFP6`) | Native `NVFP4`/`MXFP4` (`K=96` on `sm_103a`), `MXFP6-E2M3` (DC/WS `1.00×`), `MXFP8` (Consumer `2.00×` `accF32`) | `UE4M3` / `UE8M0` |
+| **`XQ-KV`** | All GPU & CPU targets | `80 B` / `92 B` (`128-dim`), `180 B` (`256-dim`) | `R_128` + `4×32` `k4_rot` (`80 B`, rec.); `H_128`/`H_256` + `NVFP4` + `1-bit` QJL (`92`/`180 B`) | `FP16` / `UE4M3` + `FP32` |
+
+---
+
+## 3. Normative Trellis Tables & Verified Real-Silicon Measurements
+
+### 3.1 `VXQ v2.1` & `ATXQ v2` 13-Tier Table (`V100 sm_70` & `RTX 3060 sm_86`, `0.0e+00` parity, `0` spills)
+
+| Tier | VXQ / ATXQ ID | Nominal `bpw` | Core | `L` / `kS_c` / `f` | `sc` / `Δ` | `center_u8` / `max_u8` | AVX2 `vpmaddubsw` Safe | `VXQ v2.1` Gaussian SQNR (V100, `R_128`) | `ATXQ v2` Gaussian SQNR (V100, `R_128`) | Internal Delta vs. `VXQ v1` (`VTQ 1.0`, V100) |
+|---|---:|---:|---|---|---|---:|:---:|---:|---:|---:|
+| **`T0.5`** | `80` / `96` | `0.5` | `Q2` | `16` / `2` / `0` | `1` / `0` | `15` / `30` | Yes | `2.23 dB` | `2.23 dB` | — |
+| **`T1.0`** | `81` / `97` | `1.0` | `Q2` | `32` / `4` / `0` | `1` / `0` | `15` / `30` | Yes | `5.03 dB` | `5.03 dB` | — |
+| **`T1.5`** | `82` / `98` | `1.5` | `Q2` | `24` / `6` / `0` | `1` / `0` | `15` / `30` | Yes | `8.07 dB` | `8.04 dB` | — |
+| **`T2.0`** | `83` / `99` | `2.0` | `Q2` | `32` / `8` / `0` | `1` / `0` | `15` / `30` | Yes | `10.94 dB` | `10.94 dB` | `+0.73 dB` (`10.21 dB`) |
+| **`T2.5`** | `84` / `100` | `2.5` | `Q2` | `24` / `6` / `1` | `1` / `6` | `18` / `36` | Yes | `13.83 dB` | `13.83 dB` | `+1.02 dB` (`12.81 dB`) |
+| **`T3.0`** | `85` / `101` | `3.0` | `Q4` | `32` / `8` / `1` | `1` / `8` | `34` / `68` | Yes | `16.65 dB` | `16.62 dB` | `+0.48 dB` (`16.17 dB`) |
+| **`T3.5`** | `86` / `102` | `3.5` | `Q2` | `24` / `6` / `2` | `1` / `4` | `21` / `42` | Yes | `19.86 dB` | `19.86 dB` | `+0.94 dB` (`18.92 dB`) |
+| **`T4.0`** | `87` / `103` | `4.0` | `Q4` | `32` / `8` / `2` | `1` / `4` | `36` / `72` | Yes | `22.67 dB` | `22.70 dB` | `+0.36 dB` (`22.31 dB`) |
+| **`T4.5`** | `88` / `104` | `4.5` | `Q4` | `24` / `6` / `3` | `1` / `4` | `44` / `88` | Yes | `25.64 dB` | `25.68 dB` | — |
+| **`T5.0`** | `89` / `105` | `5.0` | `Q4` | `32` / `8` / `3` | `1` / `4` | `44` / `88` | Yes | `28.79 dB` | `28.82 dB` | `+0.43 dB` (`28.36 dB`) |
+| **`T5.5`** | `90` / `106` | `5.5` | `Q2` | `24` / `6` / `4` | `3` / `4` | `75` / `150` | `i16` path* | `31.76 dB` | `31.78 dB` | — |
+| **`T6.0`** | `91` / `107` | `6.0` | `Q4` | `32` / `8` / `4` | `3` / `4` | `120` / `240` | `i16` path* | `34.77 dB` | `34.81 dB` | — |
+| **`T4.0-Fast`** | `92` / `108` | `4.0` | `Q2` | `32` / `8` / `2` | `1` / `4` | `21` / `42` | Yes | `22.93 dB` | `22.96 dB` | `+0.62 dB` (`22.31 dB`) |
+
+### 3.2 `TXQ v1` 6-Tier Table (`W=16` Full-Avalanche Ring, `V100` & `RTX 3060`, `ring/dp4a/imma = 0.0e+00`, `0` spills)
+
+| Tier | GGUF ID | Nominal `bpw` | `kS` / `S` | Tile Size (`[16×16]`) | `V100` Gaussian SQNR (`262K` wts) | `RTX 3060` `xq_enc_test` SQNR (`32K` wts) | Ring / `dp4a` / `IMMA` Parity |
+|---|---:|---:|---|---:|---:|---:|:---:|
+| **`TXQ_T1.5`** | `112` | `1.5` | `3` / `8,192` | `48 B` | `8.40 dB` | `8.41 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T2.0`** | `113` | `2.0` | `4` / `4,096` | `64 B` | `11.47 dB` | `11.32 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T2.5`** | `114` | `2.5` | `5` / `2,048` | `80 B` | `14.41 dB` | `14.28 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T3.0`** | `115` | `3.0` | `6` / `1,024` | `96 B` | `17.36 dB` | `17.24 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T3.5`** | `116` | `3.5` | `7` / `512` | `112 B` | `20.26 dB` | `20.13 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+| **`TXQ_T4.0`** | `117` | `4.0` | `8` / `256` | `128 B` | `23.01 dB` | `22.94 dB` | `0.0e+00` / `0.0e+00` / `0.0e+00` |
+
+> *\*`T5.5` and `T6.0` run at full native speed on all GPUs (`sm_70`–`sm_120a`), AVX-VNNI, and AVX-512 VNNI; legacy AVX2-only CPUs widen to `i16`. All 6 `TXQ` tiers have `max_u8 = 60 <= 128` (100% AVX2-safe).*
+
+### Real-Silicon Kernel Roofline & 7-Architecture SASS Audit
+
+- **Volta `sm_70` (`Tesla V100-SXM2-16GB`, raw `uint4` HBM2 ceiling = `889.4 GB/s`, `[12288×8192]` `RowF32`, `0 B` spills, `0 B` weight SMEM)**:
+  - `VXQ/ATXQ` `R=1` (`dp4a.s32`): `T2.0` **`741.0 GB/s`** (`83.3%`) · `T4.0-Fast` **`810.6 GB/s`** (`91.1%`) · `T6.0` **`827.8 GB/s`** (**`93.1%` HBM2**); `R=8/16` (`0x6000` HMMA): **`22.6–26.8 TFLOPS`**.
+  - `TXQ v1` `R=1` (`dp4a.s32`, `0` OutHad): `TXQ_T2.0` **`0.071 ms` (`353.4 GB/s`)** · `TXQ_T3.0` **`0.094 ms` (`401.7 GB/s`)**.
+- **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, raw `uint4` GDDR6 ceiling = `335.5 GB/s`, dense INT8 `IMMA` peak = `100.1 TOPS`, `0 B` spills, `0.0e+00` parity)**:
+  - `ATXQ v2` (`[12288×8192]`): `R=1` `T4.0-Fast` **`310.4 GB/s`** (`92.7%` GDDR6); `R=8` IMMA `T4.0-Fast` **`323.5 GB/s`** (`96.4%`) · `T5.0` **`328.1 GB/s`** (`97.8%`); `R=256` `T4.0-Fast` **`55.7 TOPS`** · `T2.0` **`64.0 TOPS`**.
+  - `TXQ v1` (`0` OutHad, `0` FP16 ALU, `0 B` weight SMEM):
+    - `[4096×4096]`: `TXQ_T2.0` `R=1` **`0.031 ms`**, `R=16` **`0.079 ms` (`6.8 TOPS`)**, `R=64` **`0.109 ms` (`19.7 TOPS`)**, `R=256` **`0.263 ms` (`32.6 TOPS`)**; `TXQ_T3.0` `R=1` **`0.042 ms`**, `R=64` **`0.104 ms` (`20.6 TOPS`)**, `R=256` **`0.317 ms` (`27.1 TOPS`)**.
+    - `[12288×8192]`: `TXQ_T2.0` `R=1` **`0.148 ms` (`170.3 GB/s`)**, `R=64` **`38.4 TOPS`**, `R=256` **`43.4 TOPS`**; `TXQ_T3.0` `R=1` **`0.194 ms` (`194.5 GB/s`)**, `R=64` **`32.1 TOPS`**, `R=256` **`34.8 TOPS`**.
+- **7-Architecture Cubin `0`-Spill & `nvdisasm` SASS Audit (`nvcc 12.9.86 -O3 -std=c++17`) + Windows MSVC `/W4 /WX`**:
+  - All **41 entry kernels** across `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_90a`, and `sm_120a` compile with **`0 B` spill stores / `0 B` spill loads**; Windows MSVC 2022 (`/std:c++17 /EHsc /O2 /W4 /WX`) + `nvcc 12.9 sm_86` passes with **`0` warnings** and **`0` spills**.
+  - Decode INT32 ALU footprint (`nvdisasm`): `ATXQ T2.0` **`1.41–1.50 op/wt`**; `ATXQ T4.0-Fast` **`2.09–2.19 op/wt`**; `TXQ v1` (`32` wts → `int8x4`) **`4.56–4.59 op/wt` (`0` FP16 ops)**.
+
+### Real 36-Layer `Qwen3-8B` End-to-End WikiText-2 PPL & KLD Verification
+
+#### A. `XQ v2.2` (`XQ-Forge v2` & `TXQ v1` 1D-0OutHad, `Q8_0` Raw WikiText-2 Ref **`PPL = 14.2940`**, `24,576` Disjoint Cal Tokens)
+
+Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quantized, `16 × 512 = 8,192` tokens from `wiki.test.raw`, calibrated strictly on disjoint `wiki.train.raw` with `24,576` tokens = `2×` full rank for `K = 12,288`):
+
+| Configuration | Effective `bpw` | Calibration Mode | WikiText-2 PPL | Mean Token KLD (vs. `Q8_0`) | Top-1 Agreement | Avg. Weight SQNR |
+|---|---:|---|---:|---:|---:|---:|
+| **`Q8_0` Reference** | `8.500` | Reference | `14.2940` | `0.00000` | `100.00%` | `∞` |
+| **`VXQ/ATXQ T4.0-Fast + XQ-Forge v2`** | `4.125` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.05`) | **`14.4914`** | **`0.02654`** | **`93.36%`** | `21.25 dB` |
+| **`VXQ/ATXQ T4.0-Fast + XQ-Forge v2`** | `4.125` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.01`) | `14.5444` | `0.02654` | `93.25%` | `20.54 dB` |
+| **`VXQ/ATXQ T3.5 + XQ-Forge v2`** | `3.625` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.05`, `6.2 min`) | **`14.5930`** | **`0.05046`** | **`90.78%`** | `18.20 dB` |
+| **`VXQ/ATXQ T3.0 + XQ-Forge v2`** | `3.125` | `Step-4 LDLQ` + `+0 B` Joint (`d=0.05`) | **`15.1619`** | **`0.10296`** | **`87.12%`** | `15.06 dB` |
+| **`TXQ v1 T3.0` (`1D-0OutHad`)** | `3.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.05`) | **`15.2315`** | **`0.09628`** | `87.05%` | `15.51 dB` |
+| **`TXQ v1 T3.0` (`1D-0OutHad`)** | `3.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.01`) | `15.3129` | `0.10244` | **`87.62%`** | `14.80 dB` |
+| **`TXQ v1 T2.5` (`1D-0OutHad`)** | `2.508` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.05`) | **`15.9900`** | **`0.18684`** | **`82.34%`** | `12.65 dB` |
+| **`TXQ v1 T2.0` (`1D-0OutHad`)** | `2.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.05`) | **`17.8965`** | **`0.38706`** | **`75.80%`** | `9.73 dB` |
+| **`TXQ v1 T2.0` (`1D-0OutHad`)** | `2.008` | `Block-16 LDLQ` + `+0 B` Row Heal (`d=0.01`) | `18.5366` | `0.40994` | `75.07%` | `9.04 dB` |
+
+#### B. `BXQ` Native Microscaling & `XQ-KV` Cache (`Q8_0` Ref **`PPL = 14.5128`**, `8K`–`16K` Cal Tokens)
+
+| Configuration | Effective `bpw` | Mode | WikiText-2 PPL | Mean Token KLD (vs. `Q8_0`) | Top-1 Agreement |
+|---|---:|---|---:|---:|---:|
+| **`Q8_0` Reference** | `8.500` | Reference | `14.5128` | `0.00000` | `100.00%` |
+| **`VXQ v2.1 T5.0` / `T6.0`** | `5.125` / `6.125` | Data-free (`Blk128F16`) | `14.4811` / `14.5805` | `0.01967` / `0.00529` | `93.46%` / `96.83%` |
+| **`BXQ-FP4` (`HMS5` / `+Real-H`)** | `4.500` | `+0 B` 5-divisor / `diag(H)` weighted | `14.8915` / `14.9827` | `0.06254` / `0.05133` | `88.81%` / `89.91%` |
+| **`BXQ-FP6-E2M3` (`+Real-H`)** | `6.250` | `diag(H)` weighted (`+0 B`) | **`14.5366`** | **`0.00747`** | **`96.14%`** |
+| **`XQ-KV` (`128-dim k4_rot`, `FP16 V` / `+V4`)** | `80 B K` | On `Q8_0` weights (`-68.8%` K VRAM, rec.) | **`14.5825`** / **`14.6170`** | **`0.02624`** / **`0.02828`** | **`93.27%`** / **`93.22%`** |
+| **`XQ-KV` (`128-dim nvfp4_qjl`, `FP16 V`)** | `92 B K` | On `Q8_0` weights (`-64.1%` K VRAM) | `15.1675` | `0.08383` | `88.22%` |
+
+#### C. End-to-End CUDAXceed Dense Runtime Benchmarks (`Qwen3-8B`, 100% Full-VRAM, `sparkDash` `code_c1`/`code_c16`, `T=0.0`, `--drafter none`, Best-of-3)
+
+- **Ampere `sm_86` (`NVIDIA GeForce RTX 3060 12GB`, 28 SMs, 2.25 MiB L2, `321–329 GB/s` real GDDR6 D2D)**:
+
+| Configuration (`Qwen3-8B`) | Size | `N=1` Decode | `4K` Pure Prefill (`vx-prefill`) | `C=16` Pure Decode (`agg`) |
+|---|---:|---:|---:|---:|
+| `VTQ_T4` (`Q8_0` head, `22.31 dB`) | `4.57 GiB` | `41.44 tok/s` | `1,695.9 tok/s` (`2,415 ms`) | `261.03 tok/s` (`225.24`) |
+| **`ATXQ_T4F`** (`Q8_0` head, `22.91 dB`) | `4.57 GiB` | **`60.40 tok/s`** (`+45.8%`) | **`2,329.8 tok/s`** (`1,758 ms`, `+37.4%`) | **`292.14 tok/s`** (`257.46`) |
+| **`ATXQ_T4F` Full** (`ATXQ_T4F` head) | `3.94 GiB` | **`72.28 tok/s`** (`~95%` matmul BW) | `2,301.3 tok/s` (`1,780 ms`) | **`799.60 tok/s`** (`572.64`, `3.06×`) |
+| **`TXQ_T3` Full** (`TXQ_T3` head) | `3.27 GiB` | **`76.61 tok/s`** (`13.05 ms/tok`) | `2,294.6 tok/s` (`1,785 ms`) | **`757.02 tok/s`** (`549.64`) |
+| `TXQ_T3` / `TXQ_T2` (`Q8_0` head) | `3.67` / `2.86 GiB` | `62.62` / `64.64 tok/s` | `2,249.5` / `2,269.8 tok/s` | `276.45` / `285.47 tok/s` |
+
+- **Volta `sm_70` (`Tesla V100-SXM2-16GB`, 80 SMs, `815 GB/s` real HBM2 D2D)**:
+
+| Configuration (`Qwen3-8B`) | Size | `N=1` Decode | `C=16` Pure Decode (`agg`) | `4K` / `16K` / `32K` Pure Prefill |
+|---|---:|---:|---:|---:|
+| `Q8_0` Reference | `8.20 GiB` | `43.85 tok/s` | `194.91 tok/s` | `3,612.8 / 2,582.3 / 1,876.0 tok/s` |
+| `VTQ_T4` (`Q8_0` head, `22.31 dB`) | `4.57 GiB` | `94.86 tok/s` | `729.55 tok/s` | `3,839.2 / 2,675.5 / 1,924.1 tok/s` |
+| **`VXQ_T4F`** (`Q8_0` head, `22.91 dB`) | `4.57 GiB` | **`119.42 tok/s`** (`+25.9%`) | **`784.14 tok/s`** | **`3,857.7 / 2,676.9 / 1,928.1 tok/s`** |
+| **`VXQ_T4F` Full** (`VXQ_T4F` head) | `4.00 GiB` | **`141.92 tok/s`** (`3.24×` vs `Q8_0`, `>95%` HBM2) | **`1,024.80 tok/s`** (`759.28`, `5.26×`) | — |
+
+---
+
+## 4. Build & Quick Start
+
+### CMake (C++17 Headers, CUDA Encoder Shared Libraries, & Full 7-Suite CTest)
 
 ```bash
-python3 python/vtq_codec.py --self-test
-python3 -m unittest discover -s tests -p "test_*.py" -v
-
-cmake -S . -B build -DVTQ_ENABLE_CUDA=OFF -DVTQ_WERROR=ON
-cmake --build build --parallel
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+  -DXQ_ENABLE_CUDA=ON -DXQ_BUILD_TESTS=ON -DXQ_WERROR=ON \
+  -DXQ_CUDA_ARCHS="70;75;80;86;89;120"
+cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-### 2. Multi-Architecture CUDA Encoder Library (`sm_70;75;80;86;89;120` / `120a`)
-
-Exports `vtq128_encode_bf16`, `vtq128_encode_f16`, `vtq128_encode_f32`, `vtq128_encode_q8_0`, `vtq128_encode_mxfp4`, and `vtq128_encode_f32_ldlq` via `extern "C"`. Every kernel compiles warnings-free (`-DVTQ_WERROR=ON`) with `STACK:0` and `LOCAL:0` across all 6 architectures:
+Run real-GPU verification on your CUDA device (includes `VXQ`/`ATXQ` 13-tier, `TXQ v1` 6-tier ring+`dp4a`+`IMMA`, `XQ-Forge v2`, `BXQ-FP4`/`BXQ-FP6`, edge cases, and legacy `VTQ 1.0`):
 
 ```bash
-# Via CMake (default builds all 6 architectures: 70;75;80;86;89;120)
-cmake -S . -B build -DVTQ_CUDA_ARCHS="70;75;80;86;89;120" -DVTQ_WERROR=ON
-cmake --build build --parallel
+./build/xq_enc_test
 ./build/vtq_enc_test 0
-
-# Blackwell architecture-accelerated target (sm_120a)
-cmake -S . -B build-120a -DVTQ_CUDA_ARCHS="70;75;80;86;89;120a" -DVTQ_WERROR=ON
-cmake --build build-120a --parallel
-
-# Or via Make (defaults to VTQ_CUDA_ARCHS="70 75 80 86 89 120"; supports legacy CUDA_ARCH=sm_70)
-make all
-./vtq_enc_test 0
 ```
 
-### 3. Direct HuggingFace `safetensors` → `VTQ` GGUF v3 (Zero `llama.cpp`)
-
-`tools/convert_hf_to_vtq.py` converts single or sharded HuggingFace / native `safetensors` (`BF16`, `FP16`, `FP32`, `FP8 E4M3FN` + block scales, and OCP `MXFP4` E2M1 + UE8M0) directly into sharded VTQ GGUF v3 without `llama.cpp` or PyTorch. Pass `--lib ./libvtq_enc.so --gpus 0,1,...` for multi-GPU CUDA encoding, or omit `--lib` for the bit-exact CPU-only NumPy backend:
-
-| `--arch` | Model Family | Key Native Features Handled |
-| :--- | :--- | :--- |
-| `qwen4exp` | **Qwen4-35B-A3B** / Qwen3.8-Flash-Next | Hybrid GDN (`-exp(A_log)`) + QSA + Indexer + HyperConnections + 3D MoE + PLE |
-| `hy_v4_flash` | **Hy4.1-flash** | Hybrid Gated-MLA (DSA/SWA), `kv_b_proj` → `attn_k_b`/`attn_v_b` split, iHC, LatentMoE, Engram |
-| `mistral5` | **Mistral-5** (`Nano-95B` & `Flash-422B`) | `params.json`/`config.json`, `tekken.json`, GDP + DSA + WideRes, uniform & ragged dead-neuron-pruned `ffn_exp_ff` (128-aligned) + MXFP4 |
-| `deepseek_v41` | **DeepSeek-V4.1** (`ds41`) | CSA2 + mHC + FP8 32×32 dense projections + MXFP4/BF16 routed MoE (`w1/w3/w2`) + Engram |
-| `gemma4` | **Gemma-4** (`26B-A4B` MoE & Dense) | SWA + Global `K==V` (`v_proj` omission), proportional RoPE, direct RMSNorm, router/expert scales, `layer_scalar` |
+### Python CLI & `XQ-Forge v2`
 
 ```bash
-# Auto-detect architecture and convert directly from HF safetensors (GPU accelerated)
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/hf-checkpoint \
-  --out-dir /path/to/output-VTQ-5.1bpw \
-  --arch auto --tier 5.1bpw --dense-q8 \
-  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+# Run full codec + TXQ v1 + XQ-Forge v2 (joint scale healing, GPTAQ, allocator) self-test
+PYTHONPATH=python python3 -m xq --self-test
 
-# CPU-only bit-exact conversion (omit --lib)
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/hf-checkpoint \
-  --out-dir /path/to/output-VTQ-4.1bpw \
-  --arch auto --tier 4.1bpw
+# Inspect 40-GPU Real-Silicon Atlas dispatch policies
+PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
+PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier workstation
+PYTHONPATH=python python3 -m xq inspect --arch sm_103a
+PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
 ```
 
-### 4. Sensitivity-Aware Mixed-Precision Auto-Allocator (`--auto-mixed-bpw`)
+### Legacy VTQ 1.1 Direct HF Converter & Auto-Mixed BPW
 
-Synthesizes per-layer / per-tensor mixed VTQ recipes (`VTQ_T2..VTQ_T5`, e.g., `422B VTQ-mixed-160g`; optional per-expert `expert_scores` / `expert_popularity` profiles are aggregated onto each 3D MoE tensor) automatically from a `--target-bpw` or `--target-gb` budget while strictly protecting norms, biases, routers, embeddings, `lm_head`, hyper-connection/wide-residual control weights, and non-128-aligned tensors, and keeping paired `ffn_gate_exps`/`ffn_up_exps` tensors tier-matched:
-
-```bash
-# Synthesize a 160 GB mixed-precision VTQ checkpoint directly from HF safetensors
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/Mistral5-Flash-422B \
-  --out-dir /path/to/Mistral5-Flash-422B-VTQ-160G \
-  --auto-mixed-bpw --target-gb 160.0 \
-  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
-
-# Or target an exact effective BPW with an optional activation/Hessian sensitivity JSON profile
-python3 tools/convert_hf_to_vtq.py \
-  --hf-dir /path/to/hf-checkpoint \
-  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
-  --auto-mixed-bpw --target-bpw 3.4 \
-  --sensitivity-json /path/to/sensitivity.json \
-  --lib ./build/libvtq_enc.so --gpus 0,1
-```
-
-### 5. Convert an Existing `BF16` / `FP16` / `Q8_0` GGUF Master to Versioned `VTQ`
-
-Passing shard 1 (`*-00001-of-0000N.gguf`) auto-discovers sibling shards and streams conversion with bounded host RAM (supports both legacy manual `--tier` flags and `--auto-mixed-bpw --target-bpw/--target-gb`):
-
-```bash
-python3 tools/convert_qwen4_vtq.py \
-  --src /path/to/model-BF16-00001-of-00004.gguf \
-  --lib ./build/libvtq_enc.so \
-  --out-dir /path/to/output-VTQ-5.1bpw \
-  --tier 5.1bpw --gpus 0,1,2,3
-
-# Launch serving engine under a shared `.reader.lock` lease (protects active version from `--keep-versions` pruning)
-python3 tools/convert_qwen4_vtq.py \
-  --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
-
-# Or resolve the active version-unique shard-1 path (in Python, use `with hold_serving_version(out_dir):`)
-python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
-```
-
-> [!NOTE]
-> **Migrating legacy flat checkpoints**
->
-> Legacy directories whose `.gguf` shards live directly at the root of `--out-dir` (without `.vtq_versions/`) cannot be overwritten in-place.
->
-> Publish into a fresh versioned `--out-dir` and switch to `--exec-serving` or `--resolve-serving-path`.
+`tools/convert_hf_to_vtq.py`, `tools/convert_qwen4_vtq.py`, and `python/vtq_mixed_alloc.py` remain 100% supported for converting HuggingFace `safetensors` or GGUF checkpoints into `VTQ 1.0/1.1` (`VXQ v1`, GGUF `64..69`) with `--auto-mixed-bpw`.
 
 ---
 
-## Why VTQ?
-
-Ampere-era lattice/trellis formats assume `sm_80+` hardware (`INT8 IMMA`, `cp.async`, `redux.sync`) and emit non-integer-centered `uint8` codes.
-
-On Volta, that forces extra FP16 staging or `xsum` residual planes — whereas **VTQ 1.0/1.1** targets Volta's native hardware directly while encoding cleanly across `sm_70` through `sm_120`:
-
-- **`125 TFLOPS` FP16 `mma.sync.aligned.m8n8k4` HMMA Tensor Cores** (direct Quadpair fragment layout).
-- **Concurrent `INT32` + `FP16x2` + `HMMA` issue pipes** (`PRMT` `__byte_perm` + `__hsub2`).
-- **`0 B` SMEM staging & `0` `__syncwarp`** tailored to Volta's `6 MiB` L2 and `96 KiB` SMEM (no `cp.async`).
-- **8-wide x86 AVX2 (`__m256`)** broadcast FMA symmetry for hybrid CPU+GPU 3-tier execution.
-
-### Five Core Architectural Innovations
-
-1. **Two-Layer All-Topology Layout (`128-Elem GGUF Block` $\leftrightarrow$ `[8×128]` Quadpair Super-Tile)**
-   - **Disk (`Layer 1`)**: Row-independent 128-elem blocks (`34..82 B`) stay 100% byte-sliceable across offload, `PP`, and `TP+EP` without re-encoding.
-   - **Memory (`Layer 2`)**: $O(1)$ load-time `memcpy` swizzle (`pack_vtq_matrix_qp`) maps 8 rows to `mma.m8n8k4` lanes with `0 B` overhead (`16 B` FP16 Scale + `64 B`-aligned Payloads).
-2. **Half-Warp `R_64` Orthonormal Walsh-Hadamard Basis**
-   - Splits 128 elements into two 64-elem signed WHT blocks (`1/8 = 2^-3` exact scaling), rotating across one warp in **4 `__shfl_xor_sync` steps** (`mask = 1, 2, 4, 8`).
-3. **`0-IMUL` 4-State Coupled Companded-$E_8$ (`CCE8`) Codebooks**
-   - Combines 8D Gosset lattice ($E_8 = D_8 \cup (D_8 + \frac{1}{2})$), Gaussian Lloyd-Max quantiles, and intra-lane 4-state shell coupling.
-   - Requires zero cross-lane shuffles and zero 32-bit `IMUL` instructions.
-4. **`0x6000` Half-ULP Direct-HMMA Reconstruction (`0 B` `xsum`)**
-   - Encodes half-integers $v \in [-63.0, +63.5]$ as $m = 2(v + 64) \in [2..254]$, exploiting binary16 `1 ULP = 0.5` in `[512, 1024)` (`0x6000`).
-   - `__byte_perm` + `__hsub2(..., 0x60806080u)` produces exact zero-centered `half2` fragments directly in registers.
-5. **Zero-Stack Closed-Form Conway-Sloane $O(8)$ Viterbi + Cholesky LDLQ Encoder**
-   - Multi-architecture CUDA solver (`src/vtq_encoder_sm70.cu`, `STACK:0`/`LOCAL:0` across `sm_70..sm_120`/`120a`) with 6-point multi-scale search and 2-pass monotonic FP16 scale refit.
-   - Supports direct `BF16`, `FP16`, `FP32`, `Q8_0`, OCP `MXFP4`, and optional causal `LDLQ` Hessian feedback (`vtq128_encode_f32_ldlq`).
-
----
-
-## Format Ladder (`GGUF Band 64..69`)
-
-| GGUF ID | Format | Disk Block (`128` elems) | Super-Tile (`8×128`) | Effective BPW | Gaussian SQNR | Lane Payload (`32` weights = `4 × E8`) |
-| :---: | :--- | :---: | :---: | :---: | :---: | :--- |
-| `64` | `VTQ_T2` | `34 B` | `272 B` (`16B d + 256B`) | `2.125` | `~10.2 dB` | `64 bits` (`1× LDG.64`: `4 × 16b` `CCE8-B2`) |
-| `65` | `VTQ_T2P5` | `42 B` | `336 B` (`16B d + 320B`) | `2.625` | `~12.8 dB` | `80 bits` (`LDG.64 + u16`: `4 × 20b` `CCE8-B3/B2`) |
-| `66` | `VTQ_T3` | `50 B` | `400 B` (`16B d + 384B`) | `3.125` | `~16.2 dB` | `96 bits` (`LDG.64 + LDG.32`: `4 × 24b` `CCE8-B3`) |
-| `67` | `VTQ_T3P5` | `58 B` | `464 B` (`16B d + 448B`) | `3.625` | `~18.9 dB` | `112 bits` (`LDG.64 + LDG.32 + u16`: `4 × 28b`) |
-| `68` | `VTQ_T4` | `66 B` | `528 B` (`16B d + 512B`) | `4.125` | `~22.3 dB` | `128 bits` (`1× LDG.128`: `4 × 32b` `CCE8-B4`) |
-| `69` | `VTQ_T5` | `82 B` | `656 B` (`16B d + 640B`) | `5.125` | `~28.4 dB` | `160 bits` (`LDG.128 + LDG.32`: `4 × 40b` `CCE8-B5`) |
-
----
-
-## Quality & Size Advantage vs Standard GGUF
-
-**VTQ delivers `1 to 1.5` higher GGUF quality tiers at a smaller footprint**:
-
-- **Minimal Scale Overhead (`0.125 bpw`)**: `94–98%` of every byte holds weights (vs `0.44–1.56 bpw` overhead in `Q*_0`/`Q*_K`).
-- **`R_64` Outlier Equalization**: Spreads heavy-tailed LLM outliers (`kurtosis > 90`) into near-Gaussian coordinates.
-- **`CCE8` Lattice + Optional `LDLQ`**: Adds **`+2.0 to +3.4 dB`** layer-output `WX SQNR` with Hessian calibration.
-
-| VTQ Tier | BPW | Plain `WX SQNR` | `+LDLQ` `WX SQNR` | Equivalent GGUF Grade | Size Savings & Notes |
-| :--- | :---: | :---: | :---: | :--- | :--- |
-| **`VTQ_T5`** | **`5.125`** | **`28.47 dB`** | **`31.81 dB`** | `> Q5_K_M` plain / **`> Q6_K`** w/ LDLQ | **`-21.9%`** vs `Q6_K`, **`-39.7%`** vs `Q8_0`; saturates `DFlash2` ($\mathbb{E}[\tau]=9.00\text{–}9.22$) |
-| **`VTQ_T4`** | **`4.125`** | **`22.41 dB`** | **`25.65 dB`** | `> Q5_0` plain / **`Q5_K_M`** w/ LDLQ | **`-8.3%`** vs `Q4_K_M` (already beats `Q5_0`), **`-25.0%`** vs `Q5_K_M` |
-| **`VTQ_T3P5`** | **`3.625`** | **`19.25 dB`** | **`22.51 dB`** | Near-`Q4_K_M` / **`> Q5_0`** w/ LDLQ | `+3.7 dB` over `Q4_0` plain; **`-34.1%`** smaller than `Q5_0` w/ LDLQ |
-| **`VTQ_T3`** | **`3.125`** | **`16.56 dB`** | **`19.87 dB`** | `> Q3_K_M & Q4_0` / **`Q4_K_M`** w/ LDLQ | **`-9.1%`** vs `Q3_K_M`; **`-30.6%`** smaller than `Q4_K_M` w/ LDLQ |
-| **`VTQ_T2P5`** | **`2.625`** | **`13.15 dB`** | **`16.55 dB`** | `Q3_K_M`–`Q4_0` at `Q2_K` size | Same `2.625 bpw` as `Q2_K` with **`+5.8 to +9.2 dB`** higher SQNR |
-| **`VTQ_T2`** | **`2.125`** | **`10.53 dB`** | **`14.13 dB`** | Above `Q2_K` *(near `Q3_K_M` w/ LDLQ)* | **`-19.0%`** smaller than `Q2_K` |
-
-> **Reference `WX SQNR`** on heavy-tailed LLM MoE weights (`kurtosis = 92.8`):
->
-> - `Q2_K`: `7.39 dB` (`2.625`) · `Q3_K_M`: `15.25` (`3.438`) · `Q4_0`: `15.56` (`4.50`) · `Q4_K_M`: `20.08` (`4.50`)
->
-> - `Q5_0`: `21.97` (`5.50`) · `Q5_K_M`: `25.99` (`5.50`) · `Q6_K`: `30.53` (`6.563`) · `Q8_0`: `40.19 dB` (`8.50 bpw`)
-
----
-
-## Empirical Volta `sm_70` Benchmark: `VTQ-5.1` vs `FITQ-5.1`
-
-Apples-to-apples benchmark on **`2× Tesla V100-SXM2-16GB`** running **`Qwen4-35B-A3B-KO` (`5.1bpw`)** in `TP-2` (`100%` VRAM):
-
-- **Hardware & Run Setup**: `GPU A: 1053 MHz`, `GPU B: 1080 MHz`, `350 W` cap, `30–53°C`, `ECC DBE = 0`; **`DFlash2-B16`** (`rows=16`, Best-of-3, `256` tokens, `ctx=4096`).
-- **Key Takeaway**: Direct `[8×128]` Quadpair → `m8n8k4` reaches **`663.5 tok/s` lossless** (`+10% ~ +31.7%` faster than `FITQ`) at **`20–25 W` lower GPU power**.
-- **Raw Decode (`R=1`)**: `160.36` vs `164.69 tok/s` (NVLink); `139.68` vs `143.59 tok/s` (PCIe).
-- **Pure Prefill (`4K / 16K / 32K`)**:
-  - **NVLink**: **`6,176.7 / 5,824.4 / 5,762.0 tok/s`** (`~97%` of `FITQ`'s `6,375.4 / 5,997.8 / 5,925.0`).
-  - **PCIe**: **`3,473.7 / 3,355.1 / 3,334.8 tok/s`** (vs `FITQ` `4,295.7 / 4,117.2 / 4,081.2`).
-
-### 1. `DFlash2-B16` Exact Lossless (`--no-relax`, `invariance_mismatches = 0`, `C=1`)
-
-| Workload (`T=0.0` / `T=0.7`) | NVLink `FITQ-5.1` | NVLink `VTQ-5.1` | NVL Gain | PCIe `FITQ-5.1` | PCIe `VTQ-5.1` | PCIe Gain |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **EN Struct (`T=0.0`)** | `595.86` ($\tau=8.79$) | **`663.50`** ($\tau=9.00$) | **`+11.4%`** | `522.11` ($\tau=8.90$) | **`559.47`** ($\tau=8.90$) | **`+7.2%`** |
-| **KO Struct (`T=0.0`)** | `601.74` ($\tau=9.11$) | **`662.93`** ($\tau=9.11$) | **`+10.2%`** | `517.68` ($\tau=9.11$) | **`574.30`** ($\tau=9.00$) | **`+10.9%`** |
-| **EN Code (`T=0.0`)** | `571.87` ($\tau=9.11$) | **`625.79`** ($\tau=9.22$) | **`+9.4%`** | `497.02` ($\tau=8.90$) | **`542.57`** ($\tau=7.89$) | **`+9.2%`** |
-| **KO Code (`T=0.0`)** | `615.99` ($\tau=8.60$) | **`646.49`** ($\tau=7.65$) | **`+5.0%`** | `460.54` ($\tau=6.95$) | **`559.60`** ($\tau=8.32$) | **`+21.5%`** |
-| **EN JSON Free (`T=0.0`)** | `363.19` ($\tau=4.18$) | **`445.62`** ($\tau=4.84$) | **`+22.7%`** | `341.66` ($\tau=4.40$) | **`374.05`** ($\tau=4.64$) | **`+9.5%`** |
-| **KO JSON Free (`T=0.0`)** | `445.92` ($\tau=5.93$) | **`492.62`** ($\tau=5.50$) | **`+10.5%`** | `389.04` ($\tau=5.84$) | `369.22` ($\tau=4.72$) | `-5.1%` |
-| **EN JSON Guided (`T=0.0`)** | `301.00` ($\tau=4.25$) | **`312.42`** ($\tau=4.45$) | **`+3.8%`** | `260.06` ($\tau=4.18$) | **`293.58`** ($\tau=4.64$) | **`+12.9%`** |
-| **KO JSON Guided (`T=0.0`)** | `310.67` ($\tau=4.64$) | **`328.57`** ($\tau=4.66$) | **`+5.8%`** | `288.18` ($\tau=4.81$) | **`326.61`** ($\tau=5.88$) | **`+13.3%`** |
-| **EN Struct (`T=0.7`)** | `547.47` ($\tau=8.50$) | **`599.63`** ($\tau=8.69$) | **`+9.5%`** | `471.78` ($\tau=8.90$) | **`506.80`** ($\tau=8.79$) | **`+7.4%`** |
-| **KO Struct (`T=0.7`)** | `556.95` ($\tau=9.11$) | **`614.76`** ($\tau=9.11$) | **`+10.4%`** | `472.14` ($\tau=8.90$) | **`498.37`** ($\tau=8.90$) | **`+5.6%`** |
-| **KO Code (`T=0.7`)** | `526.17` ($\tau=8.23$) | **`586.11`** ($\tau=8.60$) | **`+11.4%`** | `398.53` ($\tau=6.89$) | **`506.24`** ($\tau=8.90$) | **`+27.0%`** |
-| **KO JSON Free (`T=0.7`)** | `410.45` ($\tau=5.93$) | **`491.21`** ($\tau=6.59$) | **`+19.7%`** | `346.14` ($\tau=5.93$) | **`410.47`** ($\tau=6.32$) | **`+18.6%`** |
-| **Peak Card Power** | `327.0 / 348.9 W` | **`304.2 / 324.4 W`** | **`-24.5 W`** | `286.7 / 314.9 W` | **`262.1 / 296.0 W`** | **`-24.6 W`** |
-
-### 2. `DFlash2-B16` Full-Acceleration (`--relax 0.30`, `pf_hi`, `T=0.0`, `C=1`)
-
-| Workload | NVLink `FITQ-5.1` | NVLink `VTQ-5.1` | NVL Gain | PCIe `FITQ-5.1` | PCIe `VTQ-5.1` | PCIe Gain |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **EN Structured** | `592.45 tok/s` | **`653.04 tok/s`** | **`+10.2%`** | `524.41 tok/s` | **`559.65 tok/s`** | **`+6.7%`** |
-| **EN Code** | `584.74 tok/s` | **`643.34 tok/s`** | **`+10.0%`** | `494.70 tok/s` | **`568.32 tok/s`** | **`+14.9%`** |
-| **EN JSON** | `396.02 tok/s` | **`451.74 tok/s`** | **`+14.1%`** | `341.85 tok/s` | **`384.44 tok/s`** | **`+12.5%`** |
-| **EN Prose** | `352.22 tok/s` | **`355.45 tok/s`** | **`+0.9%`** | `295.55 tok/s` | **`315.97 tok/s`** | **`+6.9%`** |
-| **KO Structured** | `598.54 tok/s` | **`656.77 tok/s`** | **`+9.7%`** | `510.12 tok/s` | **`558.28 tok/s`** | **`+9.4%`** |
-| **KO Code** | `611.86 tok/s` | **`660.45 tok/s`** | **`+7.9%`** | `510.04 tok/s` | **`557.95 tok/s`** | **`+9.4%`** |
-| **KO JSON** | `431.35 tok/s` | **`568.08 tok/s`** | **`+31.7%`** | `373.84 tok/s` | **`452.85 tok/s`** | **`+21.1%`** |
-| **KO Prose** | `282.24 tok/s` | `280.02 tok/s` | `-0.8%` | `245.63 tok/s` | **`277.44 tok/s`** | **`+13.0%`** |
-| **Peak Card Power** | `322.6 / 341.7 W` | **`299.0 / 318.7 W`** | **`-23.0 W`** | `280.3 / 307.3 W` | **`260.4 / 297.7 W`** | **`-19.9 W`** |
-
----
-
-## Repository Layout
+## 5. Repository Layout
 
 ```text
-vtq/
-├── include/vtq/vtq.h          # Header-only C++17 host & CUDA VTQ 1.0/1.1 codec + Quadpair swizzler
-├── src/vtq_encoder_sm70.cu    # Zero-stack multi-arch CUDA encoder (sm_70..120/120a: BF16/FP16/FP32/Q8_0/MXFP4 + LDLQ)
-├── python/vtq_codec.py        # Clean-room NumPy reference encoder/decoder (Layer-1/Layer-2 + LDLQ)
-├── python/vtq_mixed_alloc.py  # Sensitivity-aware mixed-precision rate-distortion bit-budget allocator (--auto-mixed-bpw)
-├── tools/vtq_hf_common.py     # Zero-llama.cpp pure-Python safetensors/GGUF v3/tokenizer/Q8_0/MXFP4/FP8 engine
-├── tools/convert_hf_to_vtq.py # Direct HF safetensors -> VTQ GGUF v3 converter (qwen4exp/hy_v4_flash/mistral5/deepseek_v41/gemma4)
-├── tools/convert_qwen4_vtq.py # Low-RAM streaming GGUF -> versioned sharded VTQ GGUF v3 converter
-├── tests/vtq_host_test.cpp    # C++17 host verification + Python<->C++ canonical bit-exact parity test
-├── tests/test_vtq_v11.py      # End-to-end verification for all 6 VTQ tiers, 5 HF model families, and --auto-mixed-bpw
-├── FORMAT.md / FORMAT.ko.md   # Normative binary specification (English / Korean)
-├── CMakeLists.txt / Makefile  # Multi-arch CMake & Make build definitions (VTQ_CUDA_ARCHS + VTQ_WERROR + host-only mode)
-├── NOTICE                     # Clean-room provenance & algorithmic acknowledgments
-└── LICENSE                    # Apache-2.0 License
+xq/
+├── include/
+│   ├── xq/
+│   │   ├── xq.h             # Master v2.2 umbrella header & 40-GPU Silicon Atlas dispatch
+│   │   ├── xq_common.h      # 0-rotr Q2/Q4, 13-tier table, 0x6000/0x4C00, Warp-Chained, FWHT R_64/128/256
+│   │   ├── vxq.h            # VXQ v2.1 (Volta sm_70 Quadpair, IDs 80..92)
+│   │   ├── vxq_kernels.cuh  # Production Volta sm_70 R=1 dp4a & R=8/16 0x6000 HMMA CUDA kernels
+│   │   ├── vxq_v1.h         # VXQ v1 / Legacy VTQ 1.0 (IDs 64..69)
+│   │   ├── atxq.h           # ATXQ v2 (AdaPair-S8 dual u8/s8, IDs 96..108)
+│   │   ├── atxq_kernels.cuh # Production sm_80..sm_120a R=1 aligned & R=8..256 Direct-IMMA kernels
+│   │   ├── txq.h            # TXQ v1 (Ultra-low-bit W=16 pure-INT8 IH4, IDs 112..117, 0 OutHad)
+│   │   ├── txq_kernels.cuh  # Production sm_70..sm_120a TXQ R=1 dp4a & K64-pipelined Direct-IMMA kernels
+│   │   ├── axq.h            # AXQ v1 (Ada sm_89) & HXQ v2 (Hopper sm_90a H100/H200 policy)
+│   │   ├── bxq.h            # BXQ v1.2 (Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8)
+│   │   └── xq_kv.h          # XQ-KV (128-dim k4_rot 80 B & 128/256-dim NVFP4 + 1-bit QJL KV cache)
+│   └── vtq/vtq.h            # 100% backward-compatible forwarding shim to xq/vxq_v1.h
+├── src/
+│   ├── xq_encoder_cuda.cu   # Multi-arch CUDA encoder (VXQ/ATXQ/TXQ/ForgeV2/BXQ) & `xq_enc_test`
+│   └── vtq_encoder_sm70.cu  # Legacy VTQ 1.0 CUDA encoder (`libvtq_enc.so`, `vtq_enc_test`)
+├── python/
+│   ├── xq/
+│   │   ├── codecs.py        # Bit-exact Python/NumPy reference codecs (VXQ/ATXQ/TXQ/BXQ/XQ-KV)
+│   │   ├── manifest.py      # Portable `xq_manifest.json` schema & I/O
+│   │   ├── cli.py           # `python -m xq` CLI with 40-GPU Silicon Atlas `--tier` inspection
+│   │   └── forge/           # Curvature, GPTAQ, allocator, +0 B joint-Hessian / MSE / KL healing
+│   ├── vtq_codec.py         # Legacy VTQ 1.0/1.1 Python reference codec
+│   └── vtq_mixed_alloc.py   # VTQ 1.1 sensitivity-aware mixed-precision auto-allocator (`--auto-mixed-bpw`)
+├── tools/
+│   ├── vtq_hf_common.py     # Pure-Python safetensors / GGUF v3 / MXFP4 / FP8 conversion utilities
+│   ├── convert_hf_to_vtq.py # Direct HF safetensors -> VTQ GGUF v3 converter (5 model families)
+│   └── convert_qwen4_vtq.py # Low-RAM streaming GGUF -> versioned sharded VTQ GGUF v3 converter
+├── tests/
+│   ├── xq_host_test.cpp     # C++17 host & cross-language bit-exact verifier (incl. TXQ v1 & Atlas)
+│   ├── vtq_host_test.cpp    # Legacy VTQ 1.0/1.1 C++17 host verifier
+│   └── test_vtq_v11.py      # VTQ 1.1 direct HF converter & --auto-mixed-bpw verification suite
+├── FORMAT{,.ko,.zh-CN,.ja}.md
+├── README{,.ko,.zh-CN,.ja}.md
+└── NOTICE / LICENSE
 ```
 
 ---
 
-## Clean-Room Provenance & License
+## License
 
-**VTQ 1.0 / 1.1** is an original specification and clean-room implementation built solely on public-domain mathematics and public NVIDIA PTX ISA semantics.
-
-Its design draws on Sylvester Walsh-Hadamard transforms, 8D Gosset $E_8$ lattice (Conway-Sloane 1982 decoding), Lloyd-Max quantization, Cholesky LDL error feedback, and Lagrangian rate-distortion bit allocation (with sensitivity-guided mixed-precision workflow conceptually inspired by `Morrowmake/fitq`, Apache-2.0; see [`NOTICE`](NOTICE)).
-
-Released under the **[Apache License, Version 2.0](LICENSE)**.
+Apache License 2.0 — see [`LICENSE`](LICENSE).
