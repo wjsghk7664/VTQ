@@ -185,9 +185,43 @@ PYTHONPATH=python python3 -m xq inspect --arch sm_103a
 PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
 ```
 
-### 历史 VTQ 1.1 直接 HF 转换器与自动混合 BPW
+### 历史 VTQ 1.1 直接 HF 转换器、`--auto-mixed-bpw` 与流式 GGUF 转换器
 
-`tools/convert_hf_to_vtq.py`、`tools/convert_qwen4_vtq.py` 和 `python/vtq_mixed_alloc.py` 保持 100% 向后兼容，继续支持将 HuggingFace `safetensors` 或 GGUF 权重转换为带 `--auto-mixed-bpw` 的 `VTQ 1.0/1.1`（`VXQ v1`，GGUF `64..69`）。
+`tools/convert_hf_to_vtq.py`（独立纯 Python 转换器；支持 `qwen4exp`、`hy_v4_flash`、`mistral5`、`deepseek_v41`、`gemma4`）、`tools/convert_qwen4_vtq.py` 和 `python/vtq_mixed_alloc.py` 保持 100% 向后兼容，继续用于生成 `VTQ 1.0/1.1`（`VXQ v1`，GGUF `64..69`）检查点。启用 `--auto-mixed-bpw` 时，必须且仅能指定 `--target-gb` 或 `--target-bpw` 之一：
+
+```bash
+# 1. 直接将 HuggingFace safetensors 转换为 VTQ GGUF v3（多 GPU CUDA；省略 --lib 则使用纯 CPU NumPy）
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 2. 敏感度感知混合精度预算（--auto-mixed-bpw 必须配合 --target-gb 或 --target-bpw）
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+
+# 3. 流式将 BF16/FP16/Q8_0 GGUF 转换为版本化分片 VTQ GGUF v3（同样支持 --auto-mixed-bpw）
+python3 tools/convert_qwen4_vtq.py \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
+  --lib ./build/libvtq_enc.so \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --tier 5.1bpw --gpus 0,1,2,3
+
+# 解析当前活跃版本的唯一分片-1 路径，或在共享 `.reader.lock` 租约下启动服务
+python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
+python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
+```
 
 ---
 
@@ -201,7 +235,7 @@ xq/
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4、13 档位表、0x6000/0x4C00、Warp-Chained、FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1（Volta sm_70 Quadpair，ID 80..92）
 │   │   ├── vxq_kernels.cuh  # 生产级 Volta sm_70 R=1 dp4a 与 R=8/16 0x6000 HMMA CUDA 内核
-│   │   ├── vxq_v1.h         # VXQ v1 / 历史 VTQ 1.0（ID 64..69）
+│   │   ├── vxq_v1.h         # 转发至独立 `include/vtq/vtq.h` 的别名头文件（ID 64..69）
 │   │   ├── atxq.h           # ATXQ v2（AdaPair-S8 双模式 u8/s8，ID 96..108）
 │   │   ├── atxq_kernels.cuh # 生产级 sm_80..sm_120a R=1 对齐与 R=8..256 直连 IMMA 内核
 │   │   ├── txq.h            # TXQ v1（超低比特 W=16 纯 INT8 IH4，ID 112..117，0 OutHad）
@@ -209,7 +243,7 @@ xq/
 │   │   ├── axq.h            # AXQ v1（Ada sm_89）与 HXQ v2（Hopper sm_90a H100/H200 策略）
 │   │   ├── bxq.h            # BXQ v1.2（Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8）
 │   │   └── xq_kv.h          # XQ-KV（128 维 k4_rot 80 B 与 128/256 维 NVFP4 + 1-bit QJL KV 缓存）
-│   └── vtq/vtq.h            # 100% 向后兼容的转发垫片（指向 xq/vxq_v1.h）
+│   └── vtq/vtq.h            # 独立单头文件 VTQ 1.0/1.1（`VXQ v1`，GGUF 64..69）编解码器
 ├── src/
 │   ├── xq_encoder_cuda.cu   # 多架构 CUDA 编码器（VXQ/ATXQ/TXQ/ForgeV2/BXQ）与 `xq_enc_test`
 │   └── vtq_encoder_sm70.cu  # 历史 VTQ 1.0 CUDA 编码器（`libvtq_enc.so`、`vtq_enc_test`）

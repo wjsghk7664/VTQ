@@ -191,18 +191,21 @@ inline void encode_block_nvfp4_hmultiscale(const float* src64, const float* curv
     const float* p = src64 + sb * 16;
     const float* d = curv64 ? (curv64 + sb * 16) : nullptr;
     float amax = 0.0f;
+    bool ok = true;
     for (int i = 0; i < 16; ++i) {
+      if (!std::isfinite(p[i])) ok = false;
       const float av = std::fabs(p[i]);
       if (av > amax) amax = av;
     }
-    if (amax == 0.0f) {
+    if (!ok || !(amax > 0.0f)) {
       dst36[sb] = 0u;
       std::memset(dst36 + 4 + sb * 8, 0, 8);
       continue;
     }
-    uint8_t best_u8 = f32_to_ue4m3((amax / 6.0f) * inv_s2);
+    uint8_t best_u8 = 0u;
     float best_err = 1e38f;
     uint8_t best_q[16] = {};
+    bool found = false;
 
     for (int ci = 0; ci < 5; ++ci) {
       const uint8_t cand_u8 = f32_to_ue4m3((amax / kDivs[ci]) * inv_s2);
@@ -218,11 +221,17 @@ inline void encode_block_nvfp4_hmultiscale(const float* src64, const float* curv
         const float w = d ? d[i] : 1.0f;
         herr += w * diff * diff;
       }
-      if (herr < best_err) {
+      if (std::isfinite(herr) && (!found || herr < best_err)) {
+        found = true;
         best_err = herr;
         best_u8 = cand_u8;
         std::memcpy(best_q, qtmp, 16);
       }
+    }
+    if (!found) {
+      dst36[sb] = 0u;
+      std::memset(dst36 + 4 + sb * 8, 0, 8);
+      continue;
     }
     dst36[sb] = best_u8;
     uint8_t* qdst = dst36 + 4 + sb * 8;
@@ -304,18 +313,21 @@ inline void unpack_bxq_nvfp4_row_sp(const uint8_t* mat, int M, int nb64, int r, 
 
 inline void encode_block_mxfp6_e2m3(const float* src32, const float* curv32, uint8_t* dst25) {
   float amax = 0.0f;
+  bool ok = true;
   for (int i = 0; i < 32; ++i) {
+    if (!std::isfinite(src32[i])) ok = false;
     const float av = std::fabs(src32[i]);
     if (av > amax) amax = av;
   }
-  if (amax == 0.0f) {
+  if (!ok || !(amax > 0.0f)) {
     std::memset(dst25, 0, kMxfp6BlockBytes);
     return;
   }
   const uint8_t e_nom = f32_to_ue8m0(amax / 7.5f);
-  uint8_t best_e = e_nom;
+  uint8_t best_e = 0u;
   float best_err = 1e38f;
   uint8_t best_c[32] = {};
+  bool found = false;
 
   for (int de = 0; de >= -1; --de) {
     const int e_i = static_cast<int>(e_nom) + de;
@@ -332,11 +344,16 @@ inline void encode_block_mxfp6_e2m3(const float* src32, const float* curv32, uin
       const float w = curv32 ? curv32[i] : 1.0f;
       herr += w * diff * diff;
     }
-    if (herr < best_err) {
+    if (std::isfinite(herr) && (!found || herr < best_err)) {
+      found = true;
       best_err = herr;
       best_e = ce;
       std::memcpy(best_c, ctmp, 32);
     }
+  }
+  if (!found) {
+    std::memset(dst25, 0, kMxfp6BlockBytes);
+    return;
   }
   dst25[0] = best_e;
   uint8_t* p = dst25 + 1;

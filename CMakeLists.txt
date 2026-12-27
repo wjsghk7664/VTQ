@@ -1,26 +1,30 @@
 cmake_minimum_required(VERSION 3.18)
 project(xq VERSION 2.2.0 LANGUAGES CXX)
 
-option(XQ_ENABLE_CUDA "Build multi-architecture CUDA encoder shared libraries and GPU self-tests" ON)
-option(XQ_BUILD_TESTS "Build XQ v2.2 and legacy VTQ 1.0/1.1 verification tests" ON)
-option(XQ_WERROR "Treat compiler warnings as errors" OFF)
-
-set(XQ_CUDA_ARCHS "" CACHE STRING
-    "Semicolon-separated CUDA SM architectures to compile (empty = auto-detect supported subset of 70;75;80;86;89;120; e.g. 70;75;80;86;89;120a)")
-
-# Legacy VTQ 1.0/1.1 option aliases for backward compatibility:
+# Legacy VTQ 1.0/1.1 option defaults (only apply when explicit XQ_* option is unset):
+set(_xq_default_enable_cuda ON)
 if(DEFINED VTQ_ENABLE_CUDA)
-  set(XQ_ENABLE_CUDA ${VTQ_ENABLE_CUDA})
+  set(_xq_default_enable_cuda "${VTQ_ENABLE_CUDA}")
 endif()
+set(_xq_default_build_tests ON)
 if(DEFINED VTQ_BUILD_TESTS)
-  set(XQ_BUILD_TESTS ${VTQ_BUILD_TESTS})
+  set(_xq_default_build_tests "${VTQ_BUILD_TESTS}")
 endif()
+set(_xq_default_werror OFF)
 if(DEFINED VTQ_WERROR)
-  set(XQ_WERROR ${VTQ_WERROR})
+  set(_xq_default_werror "${VTQ_WERROR}")
 endif()
-if(DEFINED VTQ_CUDA_ARCHS AND NOT "${VTQ_CUDA_ARCHS}" STREQUAL "" AND "${XQ_CUDA_ARCHS}" STREQUAL "")
-  set(XQ_CUDA_ARCHS "${VTQ_CUDA_ARCHS}")
+set(_xq_default_cuda_archs "")
+if(DEFINED VTQ_CUDA_ARCHS AND NOT "${VTQ_CUDA_ARCHS}" STREQUAL "")
+  set(_xq_default_cuda_archs "${VTQ_CUDA_ARCHS}")
 endif()
+
+option(XQ_ENABLE_CUDA "Build multi-architecture CUDA encoder shared libraries and GPU self-tests" ${_xq_default_enable_cuda})
+option(XQ_BUILD_TESTS "Build XQ v2.2 and legacy VTQ 1.0/1.1 verification tests" ${_xq_default_build_tests})
+option(XQ_WERROR "Treat compiler warnings as errors" ${_xq_default_werror})
+
+set(XQ_CUDA_ARCHS "${_xq_default_cuda_archs}" CACHE STRING
+    "Semicolon-separated CUDA SM architectures to compile (empty = auto-detect supported subset of 70;75;80;86;89;120; e.g. 70;75;80;86;89;120a)")
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -191,6 +195,14 @@ if(XQ_BUILD_TESTS)
         -DVEC=${CMAKE_CURRENT_BINARY_DIR}/vtq_test_vectors.bin
         -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cross_lang_check.cmake
     )
+    if(TARGET xq_enc)
+      add_test(
+        NAME xq_shared_lib_symbols
+        COMMAND ${Python3_EXECUTABLE} -c
+          "import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); syms = ['xq_encode_trellis_cuda','xq_encode_trellis_cuda_device','xq_encode_bxq_nvfp4_cuda','xq_encode_bxq_mxfp6_cuda','xq_forge_v2_block128_cuda_device','xq_forge_v2_block128_cuda','xq_encode_txq_w16_cuda_device','xq_encode_txq_w16_cuda','xq_txq_release_workspace']; [getattr(lib, s) for s in syms]; print('[PASS] Exported', len(syms), 'XQ C ABI symbols')"
+          $<TARGET_FILE:xq_enc>
+      )
+    endif()
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_vtq_v11.py")
       add_test(
         NAME vtq_v11_suite

@@ -185,9 +185,43 @@ PYTHONPATH=python python3 -m xq inspect --arch sm_103a
 PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
 ```
 
-### 레거시 VTQ 1.1 직접 HF 변환기 및 자동 혼합 BPW
+### 레거시 VTQ 1.1 직접 HF 변환기, `--auto-mixed-bpw` 및 스트리밍 GGUF 변환기
 
-`tools/convert_hf_to_vtq.py`, `tools/convert_qwen4_vtq.py`, `python/vtq_mixed_alloc.py`는 HuggingFace `safetensors` 또는 GGUF 체크포인트를 `--auto-mixed-bpw` 지원 `VTQ 1.0/1.1` (`VXQ v1`, GGUF `64..69`)로 변환하는 용도로 100% 하위 호환 유지됩니다.
+`tools/convert_hf_to_vtq.py`(독립 순수 Python 변환기; `qwen4exp`, `hy_v4_flash`, `mistral5`, `deepseek_v41`, `gemma4` 지원), `tools/convert_qwen4_vtq.py`, `python/vtq_mixed_alloc.py`는 `VTQ 1.0/1.1`(`VXQ v1`, GGUF `64..69`) 체크포인트 생성용으로 100% 하위 호환 유지됩니다. `--auto-mixed-bpw` 지정 시 `--target-gb` 또는 `--target-bpw` 중 **정확히 하나**를 함께 전달해야 합니다:
+
+```bash
+# 1. HuggingFace safetensors -> VTQ GGUF v3 직접 변환 (멀티 GPU CUDA; --lib 생략 시 CPU 전용 NumPy)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 2. 민감도 기반 혼합 정밀도 예산 할당 (--auto-mixed-bpw는 --target-gb 또는 --target-bpw 필수)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+
+# 3. 스트리밍 BF16/FP16/Q8_0 GGUF -> 버전 관리 분할 VTQ GGUF v3 (--auto-mixed-bpw 동일 지원)
+python3 tools/convert_qwen4_vtq.py \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
+  --lib ./build/libvtq_enc.so \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --tier 5.1bpw --gpus 0,1,2,3
+
+# 활성 버전 고유 샤드-1 경로 조회 또는 공유 `.reader.lock` 리스 하에 서빙 실행
+python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
+python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
+```
 
 ---
 
@@ -201,7 +235,7 @@ xq/
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4, 13-티어 표, 0x6000/0x4C00, 워프-체인, FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1 (Volta sm_70 Quadpair, ID 80..92)
 │   │   ├── vxq_kernels.cuh  # 프로덕션 Volta sm_70 R=1 dp4a 및 R=8/16 0x6000 HMMA CUDA 커널
-│   │   ├── vxq_v1.h         # VXQ v1 / 레거시 VTQ 1.0 (ID 64..69)
+│   │   ├── vxq_v1.h         # 독립 헤더 `include/vtq/vtq.h`로 연결되는 별칭 헤더 (ID 64..69)
 │   │   ├── atxq.h           # ATXQ v2 (AdaPair-S8 이중 u8/s8, ID 96..108)
 │   │   ├── atxq_kernels.cuh # 프로덕션 sm_80..sm_120a R=1 정렬 및 R=8..256 직결 IMMA 커널
 │   │   ├── txq.h            # TXQ v1 (초저비트 W=16 순수-INT8 IH4, ID 112..117, 0 OutHad)
@@ -209,7 +243,7 @@ xq/
 │   │   ├── axq.h            # AXQ v1 (Ada sm_89) 및 HXQ v2 (Hopper sm_90a H100/H200 정책)
 │   │   ├── bxq.h            # BXQ v1.2 (Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8)
 │   │   └── xq_kv.h          # XQ-KV (128-dim k4_rot 80 B 및 128/256-dim NVFP4 + 1-bit QJL KV 캐시)
-│   └── vtq/vtq.h            # xq/vxq_v1.h로 연결되는 100% 하위 호환 포워딩 심
+│   └── vtq/vtq.h            # 단독 단일 헤더 VTQ 1.0/1.1 (`VXQ v1`, GGUF 64..69) 코덱
 ├── src/
 │   ├── xq_encoder_cuda.cu   # 멀티-아키텍처 CUDA 인코더 (VXQ/ATXQ/TXQ/ForgeV2/BXQ) 및 `xq_enc_test`
 │   └── vtq_encoder_sm70.cu  # 레거시 VTQ 1.0 CUDA 인코더 (`libvtq_enc.so`, `vtq_enc_test`)

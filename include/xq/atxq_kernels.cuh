@@ -40,6 +40,7 @@ __device__ __forceinline__ void mma_m16n8k32_u8s8(
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -55,6 +56,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8s8(
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -153,7 +155,9 @@ void k_atxq_imma_2d(const uint8_t* __restrict__ W_pay,
   const int mt0 = mt16 * 2;
   const int n_cta_base = static_cast<int>(blockIdx.y) * N_CTA;
   const int n_warp_off = wn * N_WARP;
-  const bool valid_m = (mt0 + 1 < (M >> 3));
+  const int m_tiles = M >> 3;
+  const bool has0 = (mt0 < m_tiles);
+  const bool has1 = (mt0 + 1 < m_tiles);
 
   const int g_id = lane >> 2;
   const int t_id = lane & 3;
@@ -193,20 +197,25 @@ void k_atxq_imma_2d(const uint8_t* __restrict__ W_pay,
     const int nxt = cur ^ 1;
 
     uint32_t qw0[8], qw1[8];
-    if (valid_m) {
+    if (has0) {
       decode_tile32_lane_soa_u8<TIER_IDX, true>(p0_base + static_cast<size_t>(b) * PB, lane, prev_chain_lane(lane), t_id == 0, qw0);
-      decode_tile32_lane_soa_u8<TIER_IDX, true>(p1_base + static_cast<size_t>(b) * PB, lane, prev_chain_lane(lane), t_id == 0, qw1);
+      if (has1) {
+        decode_tile32_lane_soa_u8<TIER_IDX, true>(p1_base + static_cast<size_t>(b) * PB, lane, prev_chain_lane(lane), t_id == 0, qw1);
+      } else {
+#pragma unroll
+        for (int st = 0; st < 8; ++st) qw1[st] = 0u;
+      }
       if constexpr (!USE_U8) {
 #pragma unroll
         for (int st = 0; st < 8; ++st) {
           qw0[st] = u8x4_to_s8x4(TIER_IDX, qw0[st]);
-          qw1[st] = u8x4_to_s8x4(TIER_IDX, qw1[st]);
+          if (has1) qw1[st] = u8x4_to_s8x4(TIER_IDX, qw1[st]);
         }
       }
     }
     if (b + 1 < nb) load_x_stage(nxt, b + 1);
 
-    if (valid_m) {
+    if (has0) {
 #pragma unroll
       for (int ks = 0; ks < 4; ++ks) {
         const uint32_t a0 = qw0[2 * ks], a1 = qw1[2 * ks], a2 = qw0[2 * ks + 1], a3 = qw1[2 * ks + 1];
@@ -228,9 +237,9 @@ void k_atxq_imma_2d(const uint8_t* __restrict__ W_pay,
     __syncthreads();
   }
 
-  if (valid_m) {
+  if (has0) {
     const float rsc0 = __ldg(row_scales + row0);
-    const float rsc1 = __ldg(row_scales + row1);
+    const float rsc1 = has1 ? __ldg(row_scales + row1) : 0.0f;
 #pragma unroll
     for (int nt = 0; nt < NT_W; ++nt) {
       const int tok_c0 = n_cta_base + n_warp_off + nt * 8 + 2 * t_id;
@@ -243,7 +252,7 @@ void k_atxq_imma_2d(const uint8_t* __restrict__ W_pay,
         }
         const float s0 = __ldg(X_tok_sc + tok_c0);
         Y[static_cast<size_t>(tok_c0) * M + row0] = static_cast<float>(d0) * (rsc0 * s0);
-        Y[static_cast<size_t>(tok_c0) * M + row1] = static_cast<float>(d2) * (rsc1 * s0);
+        if (has1) Y[static_cast<size_t>(tok_c0) * M + row1] = static_cast<float>(d2) * (rsc1 * s0);
       }
       if (tok_c1 < R) {
         if constexpr (USE_U8) {
@@ -252,7 +261,7 @@ void k_atxq_imma_2d(const uint8_t* __restrict__ W_pay,
         }
         const float s1 = __ldg(X_tok_sc + tok_c1);
         Y[static_cast<size_t>(tok_c1) * M + row0] = static_cast<float>(d1) * (rsc0 * s1);
-        Y[static_cast<size_t>(tok_c1) * M + row1] = static_cast<float>(d3) * (rsc1 * s1);
+        if (has1) Y[static_cast<size_t>(tok_c1) * M + row1] = static_cast<float>(d3) * (rsc1 * s1);
       }
     }
   }
@@ -288,7 +297,11 @@ void k_atxq_imma_2xM(const uint8_t* __restrict__ W_pay,
   const int mt0 = mt32 * 4;
   const int n_cta_base = static_cast<int>(blockIdx.y) * N_CTA;
   const int n_warp_off = wn * N_WARP;
-  const bool valid_m = (mt0 + 3 < (M >> 3));
+  const int m_tiles = M >> 3;
+  const bool has0 = (mt0 + 0 < m_tiles);
+  const bool has1 = (mt0 + 1 < m_tiles);
+  const bool has2 = (mt0 + 2 < m_tiles);
+  const bool has3 = (mt0 + 3 < m_tiles);
 
   const int g_id = lane >> 2;
   const int t_id = lane & 3;
@@ -325,17 +338,31 @@ void k_atxq_imma_2xM(const uint8_t* __restrict__ W_pay,
     const int nxt = cur ^ 1;
     if (b + 1 < nb) load_x_stage(nxt, b + 1);
 
-    if (valid_m) {
+    if (has0) {
       uint32_t qa0[8], qa1[8], qb0[8], qb1[8];
       decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 0) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qa0);
-      decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 1) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qa1);
-      decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 2) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qb0);
-      decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 3) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qb1);
+      if (has1) {
+        decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 1) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qa1);
+      } else {
+#pragma unroll
+        for (int st = 0; st < 8; ++st) qa1[st] = 0u;
+      }
+      if (has2) {
+        decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 2) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qb0);
+        if (has3) {
+          decode_tile32_lane_soa_u8<TIER_IDX, true>(W_pay + (static_cast<size_t>(mt0 + 3) * nb + b) * PB, lane, prev_chain_lane(lane), t_id == 0, qb1);
+        } else {
+#pragma unroll
+          for (int st = 0; st < 8; ++st) qb1[st] = 0u;
+        }
+      }
       if constexpr (!USE_U8) {
 #pragma unroll
         for (int st = 0; st < 8; ++st) {
-          qa0[st] = u8x4_to_s8x4(TIER_IDX, qa0[st]); qa1[st] = u8x4_to_s8x4(TIER_IDX, qa1[st]);
-          qb0[st] = u8x4_to_s8x4(TIER_IDX, qb0[st]); qb1[st] = u8x4_to_s8x4(TIER_IDX, qb1[st]);
+          qa0[st] = u8x4_to_s8x4(TIER_IDX, qa0[st]);
+          if (has1) qa1[st] = u8x4_to_s8x4(TIER_IDX, qa1[st]);
+          if (has2) qb0[st] = u8x4_to_s8x4(TIER_IDX, qb0[st]);
+          if (has3) qb1[st] = u8x4_to_s8x4(TIER_IDX, qb1[st]);
         }
       }
 #pragma unroll
@@ -349,10 +376,10 @@ void k_atxq_imma_2xM(const uint8_t* __restrict__ W_pay,
           const uint32_t b1 = sm_X[cur][lt][swz_u32(lt, c_hi)];
           if constexpr (USE_U8) {
             mma_m16n8k32_u8s8(c0[nt][0], c0[nt][1], c0[nt][2], c0[nt][3], qa0[2 * ks], qa1[2 * ks], qa0[2 * ks + 1], qa1[2 * ks + 1], b0, b1);
-            mma_m16n8k32_u8s8(c1[nt][0], c1[nt][1], c1[nt][2], c1[nt][3], qb0[2 * ks], qb1[2 * ks], qb0[2 * ks + 1], qb1[2 * ks + 1], b0, b1);
+            if (has2) mma_m16n8k32_u8s8(c1[nt][0], c1[nt][1], c1[nt][2], c1[nt][3], qb0[2 * ks], qb1[2 * ks], qb0[2 * ks + 1], qb1[2 * ks + 1], b0, b1);
           } else {
             mma_m16n8k32_s8s8(c0[nt][0], c0[nt][1], c0[nt][2], c0[nt][3], qa0[2 * ks], qa1[2 * ks], qa0[2 * ks + 1], qa1[2 * ks + 1], b0, b1);
-            mma_m16n8k32_s8s8(c1[nt][0], c1[nt][1], c1[nt][2], c1[nt][3], qb0[2 * ks], qb1[2 * ks], qb0[2 * ks + 1], qb1[2 * ks + 1], b0, b1);
+            if (has2) mma_m16n8k32_s8s8(c1[nt][0], c1[nt][1], c1[nt][2], c1[nt][3], qb0[2 * ks], qb1[2 * ks], qb0[2 * ks + 1], qb1[2 * ks + 1], b0, b1);
           }
         }
       }
@@ -360,11 +387,11 @@ void k_atxq_imma_2xM(const uint8_t* __restrict__ W_pay,
     __syncthreads();
   }
 
-  if (valid_m) {
+  if (has0) {
     const float r0 = __ldg(row_scales + row0 +  0);
-    const float r1 = __ldg(row_scales + row0 +  8);
-    const float r2 = __ldg(row_scales + row0 + 16);
-    const float r3 = __ldg(row_scales + row0 + 24);
+    const float r1 = has1 ? __ldg(row_scales + row0 +  8) : 0.0f;
+    const float r2 = has2 ? __ldg(row_scales + row0 + 16) : 0.0f;
+    const float r3 = has3 ? __ldg(row_scales + row0 + 24) : 0.0f;
 #pragma unroll
     for (int nt = 0; nt < NT_W; ++nt) {
       const int tc0 = n_cta_base + n_warp_off + nt * 8 + 2 * t_id;
@@ -373,17 +400,17 @@ void k_atxq_imma_2xM(const uint8_t* __restrict__ W_pay,
         const int32_t xs0 = USE_U8 ? (CTR * __ldg(X_tok_sum + tc0)) : 0;
         const float s0 = __ldg(X_tok_sc + tc0);
         Y[static_cast<size_t>(tc0) * M + row0 +  0] = static_cast<float>(c0[nt][0] - xs0) * (r0 * s0);
-        Y[static_cast<size_t>(tc0) * M + row0 +  8] = static_cast<float>(c0[nt][2] - xs0) * (r1 * s0);
-        Y[static_cast<size_t>(tc0) * M + row0 + 16] = static_cast<float>(c1[nt][0] - xs0) * (r2 * s0);
-        Y[static_cast<size_t>(tc0) * M + row0 + 24] = static_cast<float>(c1[nt][2] - xs0) * (r3 * s0);
+        if (has1) Y[static_cast<size_t>(tc0) * M + row0 +  8] = static_cast<float>(c0[nt][2] - xs0) * (r1 * s0);
+        if (has2) Y[static_cast<size_t>(tc0) * M + row0 + 16] = static_cast<float>(c1[nt][0] - xs0) * (r2 * s0);
+        if (has3) Y[static_cast<size_t>(tc0) * M + row0 + 24] = static_cast<float>(c1[nt][2] - xs0) * (r3 * s0);
       }
       if (tc1 < R) {
         const int32_t xs1 = USE_U8 ? (CTR * __ldg(X_tok_sum + tc1)) : 0;
         const float s1 = __ldg(X_tok_sc + tc1);
         Y[static_cast<size_t>(tc1) * M + row0 +  0] = static_cast<float>(c0[nt][1] - xs1) * (r0 * s1);
-        Y[static_cast<size_t>(tc1) * M + row0 +  8] = static_cast<float>(c0[nt][3] - xs1) * (r1 * s1);
-        Y[static_cast<size_t>(tc1) * M + row0 + 16] = static_cast<float>(c1[nt][1] - xs1) * (r2 * s1);
-        Y[static_cast<size_t>(tc1) * M + row0 + 24] = static_cast<float>(c1[nt][3] - xs1) * (r3 * s1);
+        if (has1) Y[static_cast<size_t>(tc1) * M + row0 +  8] = static_cast<float>(c0[nt][3] - xs1) * (r1 * s1);
+        if (has2) Y[static_cast<size_t>(tc1) * M + row0 + 16] = static_cast<float>(c1[nt][1] - xs1) * (r2 * s1);
+        if (has3) Y[static_cast<size_t>(tc1) * M + row0 + 24] = static_cast<float>(c1[nt][3] - xs1) * (r3 * s1);
       }
     }
   }

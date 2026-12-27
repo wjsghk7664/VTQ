@@ -106,7 +106,11 @@ int verify_cross_lang_vectors(const char* bin_path) {
   }
   std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch parity: ALL 13 VXQ + ALL 13 ATXQ Layer-1 & Layer-2 SOA!\n");
 
-  // 2. Verify BXQ-FP4 bit-exact decode parity!
+  // 2. Verify BXQ-FP4 bit-exact encode AND decode parity (including boundary [0.2, 0.175] @ scale2=0.1f)!
+  std::vector<float> raw_W(static_cast<size_t>(M) * K);
+  std::vector<float> raw_curv(static_cast<size_t>(M) * K);
+  in.read(reinterpret_cast<char*>(raw_W.data()), static_cast<std::streamsize>(raw_W.size() * sizeof(float)));
+  in.read(reinterpret_cast<char*>(raw_curv.data()), static_cast<std::streamsize>(raw_curv.size() * sizeof(float)));
   float scale2 = 0.0f;
   int32_t fp4_len = 0;
   in.read(reinterpret_cast<char*>(&scale2), 4);
@@ -120,23 +124,41 @@ int verify_cross_lang_vectors(const char* bin_path) {
   std::vector<float> fp4_py(static_cast<size_t>(M) * K);
   in.read(reinterpret_cast<char*>(fp4_blob.data()), fp4_len);
   in.read(reinterpret_cast<char*>(fp4_py.data()), static_cast<std::streamsize>(fp4_py.size() * sizeof(float)));
-  size_t fp4_mis = 0;
+  size_t fp4_mis = 0, fp4_enc_mis = 0;
   for (int r = 0; r < M; ++r) {
     for (int b = 0; b < nb64; ++b) {
+      const float* wp = raw_W.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 64;
+      const float* cp = raw_curv.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 64;
+      const uint8_t* py_blk = fp4_blob.data() + static_cast<size_t>(r * nb64 + b) * 36;
+      uint8_t cpp_blk[36];
+      bxq::encode_block_nvfp4_hmultiscale(wp, cp, scale2, cpp_blk);
+      if (std::memcmp(cpp_blk, py_blk, 36) != 0) ++fp4_enc_mis;
       float dec[64];
-      bxq::decode_block_nvfp4(fp4_blob.data() + static_cast<size_t>(r * nb64 + b) * 36, scale2, dec);
+      bxq::decode_block_nvfp4(py_blk, scale2, dec);
       const float* ref = fp4_py.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 64;
       for (int i = 0; i < 64; ++i)
         if (!check_f32_bits(dec[i], ref[i])) ++fp4_mis;
     }
   }
-  if (fp4_mis != 0) {
-    std::fprintf(stderr, "FAIL: BXQ-FP4 Python<->C++ mismatch=%zu\n", fp4_mis);
+  float b4_edge_s2 = 0.0f;
+  float b4_edge_in[64];
+  uint8_t b4_edge_py[36], b4_edge_cpp[36];
+  in.read(reinterpret_cast<char*>(&b4_edge_s2), 4);
+  in.read(reinterpret_cast<char*>(b4_edge_in), sizeof(b4_edge_in));
+  in.read(reinterpret_cast<char*>(b4_edge_py), sizeof(b4_edge_py));
+  if (!in) {
+    std::fprintf(stderr, "FAIL: EOF reading BXQ-FP4 edge vector\n");
     return 1;
   }
-  std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch parity: BXQ-FP4 (NVFP4 H-MultiScale)!\n");
+  bxq::encode_block_nvfp4_hmultiscale(b4_edge_in, nullptr, b4_edge_s2, b4_edge_cpp);
+  if (std::memcmp(b4_edge_cpp, b4_edge_py, 36) != 0) ++fp4_enc_mis;
+  if (fp4_mis != 0 || fp4_enc_mis != 0) {
+    std::fprintf(stderr, "FAIL: BXQ-FP4 Python<->C++ dec_mismatch=%zu enc_mismatch=%zu\n", fp4_mis, fp4_enc_mis);
+    return 1;
+  }
+  std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch encode & decode parity: BXQ-FP4 (NVFP4 H-MultiScale)!\n");
 
-  // 3. Verify BXQ-FP6-E2M3 bit-exact decode parity!
+  // 3. Verify BXQ-FP6-E2M3 bit-exact encode AND decode parity!
   int32_t fp6_len = 0;
   in.read(reinterpret_cast<char*>(&fp6_len), 4);
   const int nb32 = K / 32;
@@ -148,21 +170,27 @@ int verify_cross_lang_vectors(const char* bin_path) {
   std::vector<float> fp6_py(static_cast<size_t>(M) * K);
   in.read(reinterpret_cast<char*>(fp6_blob.data()), fp6_len);
   in.read(reinterpret_cast<char*>(fp6_py.data()), static_cast<std::streamsize>(fp6_py.size() * sizeof(float)));
-  size_t fp6_mis = 0;
+  size_t fp6_mis = 0, fp6_enc_mis = 0;
   for (int r = 0; r < M; ++r) {
     for (int b = 0; b < nb32; ++b) {
+      const float* wp = raw_W.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 32;
+      const float* cp = raw_curv.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 32;
+      const uint8_t* py_blk = fp6_blob.data() + static_cast<size_t>(r * nb32 + b) * 25;
+      uint8_t cpp_blk[25];
+      bxq::encode_block_mxfp6_e2m3(wp, cp, cpp_blk);
+      if (std::memcmp(cpp_blk, py_blk, 25) != 0) ++fp6_enc_mis;
       float dec[32];
-      bxq::decode_block_mxfp6_e2m3(fp6_blob.data() + static_cast<size_t>(r * nb32 + b) * 25, dec);
+      bxq::decode_block_mxfp6_e2m3(py_blk, dec);
       const float* ref = fp6_py.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 32;
       for (int i = 0; i < 32; ++i)
         if (!check_f32_bits(dec[i], ref[i])) ++fp6_mis;
     }
   }
-  if (fp6_mis != 0) {
-    std::fprintf(stderr, "FAIL: BXQ-FP6-E2M3 Python<->C++ mismatch=%zu\n", fp6_mis);
+  if (fp6_mis != 0 || fp6_enc_mis != 0) {
+    std::fprintf(stderr, "FAIL: BXQ-FP6-E2M3 Python<->C++ dec_mismatch=%zu enc_mismatch=%zu\n", fp6_mis, fp6_enc_mis);
     return 1;
   }
-  std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch parity: BXQ-FP6-E2M3!\n");
+  std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch encode & decode parity: BXQ-FP6-E2M3!\n");
 
   // 4. Verify XQ-KV (H_256 + NVFP4 + 1-bit QJL) exact parity!
   float k_vec[256], q_vec[256];
@@ -241,6 +269,32 @@ int verify_cross_lang_vectors(const char* bin_path) {
   }
   std::printf("  [PASS] Cross-lang Python<->C++ bit-exact parity: XQ-KV 128d (QJL=%.5f, K4=%.5f)!\n",
               cpp_dot128_qjl, cpp_dot128_k4);
+
+  // 5b. Verify 40-vector XQ-KV 128d K4-Rot seed-42 encode byte-exact parity!
+  int32_t k4_cnt = 0;
+  in.read(reinterpret_cast<char*>(&k4_cnt), 4);
+  if (!in || k4_cnt <= 0) {
+    std::fprintf(stderr, "FAIL: malformed XQ-KV K4 batch count\n");
+    return 1;
+  }
+  for (int i = 0; i < k4_cnt; ++i) {
+    float kv_i[128];
+    uint8_t py_c[64], cpp_c[64];
+    uint16_t py_m[8], cpp_m[8];
+    in.read(reinterpret_cast<char*>(kv_i), sizeof(kv_i));
+    in.read(reinterpret_cast<char*>(py_c), sizeof(py_c));
+    in.read(reinterpret_cast<char*>(py_m), sizeof(py_m));
+    if (!in) {
+      std::fprintf(stderr, "FAIL: EOF reading XQ-KV K4 batch %d\n", i);
+      return 1;
+    }
+    kv::encode_key_head128_k4_rot(kv_i, cpp_c, cpp_m);
+    if (std::memcmp(cpp_c, py_c, 64) != 0 || std::memcmp(cpp_m, py_m, 16) != 0) {
+      std::fprintf(stderr, "FAIL: XQ-KV 128d K4-Rot batch encode mismatch at idx=%d!\n", i);
+      return 1;
+    }
+  }
+  std::printf("  [PASS] Cross-lang Python<->C++ 0-byte encode parity: XQ-KV 128d K4-Rot (%d vectors)!\n", k4_cnt);
 
   // 6. Verify TXQ v1 (IDs 112..117, kS=3..8) Python<->C++ bit-exact circular ring pack & int8 decode!
   for (int kS = 3; kS <= 8; ++kS) {

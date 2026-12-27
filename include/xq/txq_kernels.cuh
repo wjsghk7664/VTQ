@@ -144,6 +144,7 @@ __device__ __forceinline__ void mma_m16n8k32_s8s8(
 #else
   (void)d0; (void)d1; (void)d2; (void)d3;
   (void)a0; (void)a1; (void)a2; (void)a3; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -166,7 +167,8 @@ __global__ void __launch_bounds__(128) k_txq_imma_k64(
   const int lane = threadIdx.x & 31;
   const int strip_base = (blockIdx.x * 4 + warp) * WM;
   const int n0 = blockIdx.y * BN;
-  if (strip_base * 16 >= M || n0 >= N) return;
+  if (n0 >= N) return;
+  const int n_strips = M >> 4;
 
   const int g = lane >> 2;
   const int t = lane & 3;
@@ -210,6 +212,7 @@ __global__ void __launch_bounds__(128) k_txq_imma_k64(
       const int koff = sub * 8;
 #pragma unroll
       for (int m = 0; m < WM; ++m) {
+        if (strip_base + m >= n_strips) continue;
         const uint32_t* sp = W_tiles + static_cast<size_t>(strip_base + m) * n_kt * N_WORDS + static_cast<size_t>(k32 * 2) * N_WORDS;
         uint32_t v0 = 0u;
         [[maybe_unused]] uint32_t v1 = 0u;
@@ -233,6 +236,7 @@ __global__ void __launch_bounds__(128) k_txq_imma_k64(
 
 #pragma unroll
   for (int m = 0; m < WM; ++m) {
+    if (strip_base + m >= n_strips) continue;
     const int row0 = (strip_base + m) * 16 + g;
     const int row1 = row0 + 8;
     const float rs0 = row_scales[row0];

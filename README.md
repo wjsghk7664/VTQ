@@ -185,9 +185,43 @@ PYTHONPATH=python python3 -m xq inspect --arch sm_103a
 PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
 ```
 
-### Legacy VTQ 1.1 Direct HF Converter & Auto-Mixed BPW
+### Legacy VTQ 1.1 Direct HF Converter, `--auto-mixed-bpw`, & Streaming GGUF Converter
 
-`tools/convert_hf_to_vtq.py`, `tools/convert_qwen4_vtq.py`, and `python/vtq_mixed_alloc.py` remain 100% supported for converting HuggingFace `safetensors` or GGUF checkpoints into `VTQ 1.0/1.1` (`VXQ v1`, GGUF `64..69`) with `--auto-mixed-bpw`.
+`tools/convert_hf_to_vtq.py` (standalone pure-Python converter; supports `qwen4exp`, `hy_v4_flash`, `mistral5`, `deepseek_v41`, `gemma4`), `tools/convert_qwen4_vtq.py`, and `python/vtq_mixed_alloc.py` remain 100% supported for producing `VTQ 1.0/1.1` (`VXQ v1`, GGUF `64..69`) checkpoints. When passing `--auto-mixed-bpw`, specify **exactly one** of `--target-gb` or `--target-bpw`:
+
+```bash
+# 1. Direct HuggingFace safetensors -> VTQ GGUF v3 (multi-GPU CUDA; omit --lib for CPU-only NumPy)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 2. Sensitivity-aware mixed-precision budget (--auto-mixed-bpw requires --target-gb OR --target-bpw)
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+
+# 3. Streaming BF16/FP16/Q8_0 GGUF -> versioned sharded VTQ GGUF v3 (also supports --auto-mixed-bpw)
+python3 tools/convert_qwen4_vtq.py \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
+  --lib ./build/libvtq_enc.so \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --tier 5.1bpw --gpus 0,1,2,3
+
+# Resolve active version-unique shard-1 path or run serving under a shared `.reader.lock` lease
+python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
+python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
+```
 
 ---
 
@@ -201,7 +235,7 @@ xq/
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4, 13-tier table, 0x6000/0x4C00, Warp-Chained, FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1 (Volta sm_70 Quadpair, IDs 80..92)
 │   │   ├── vxq_kernels.cuh  # Production Volta sm_70 R=1 dp4a & R=8/16 0x6000 HMMA CUDA kernels
-│   │   ├── vxq_v1.h         # VXQ v1 / Legacy VTQ 1.0 (IDs 64..69)
+│   │   ├── vxq_v1.h         # Alias header forwarding to standalone `include/vtq/vtq.h` (IDs 64..69)
 │   │   ├── atxq.h           # ATXQ v2 (AdaPair-S8 dual u8/s8, IDs 96..108)
 │   │   ├── atxq_kernels.cuh # Production sm_80..sm_120a R=1 aligned & R=8..256 Direct-IMMA kernels
 │   │   ├── txq.h            # TXQ v1 (Ultra-low-bit W=16 pure-INT8 IH4, IDs 112..117, 0 OutHad)
@@ -209,7 +243,7 @@ xq/
 │   │   ├── axq.h            # AXQ v1 (Ada sm_89) & HXQ v2 (Hopper sm_90a H100/H200 policy)
 │   │   ├── bxq.h            # BXQ v1.2 (Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8)
 │   │   └── xq_kv.h          # XQ-KV (128-dim k4_rot 80 B & 128/256-dim NVFP4 + 1-bit QJL KV cache)
-│   └── vtq/vtq.h            # 100% backward-compatible forwarding shim to xq/vxq_v1.h
+│   └── vtq/vtq.h            # Standalone single-header VTQ 1.0/1.1 (`VXQ v1`, GGUF 64..69) codec
 ├── src/
 │   ├── xq_encoder_cuda.cu   # Multi-arch CUDA encoder (VXQ/ATXQ/TXQ/ForgeV2/BXQ) & `xq_enc_test`
 │   └── vtq_encoder_sm70.cu  # Legacy VTQ 1.0 CUDA encoder (`libvtq_enc.so`, `vtq_enc_test`)

@@ -70,13 +70,14 @@ def gptaq_layer_solve(
         blk_q = np.asarray(quant_block_fn(blk_w, blk_curv), dtype=np.float64)
         W_q[:, c0:c1] = blk_q
 
-        # Exact Schur-complement block error diffusion: delta_w2 = -err_blk @ (H_inv_bb^{-1} @ H_inv_br)
+        # Exact Schur-complement block error diffusion & trailing inverse Hessian update:
         if c1 < K:
             err_blk = blk_w.astype(np.float64) - blk_q  # [M, bs]
             H_bb = H_inv[c0:c1, c0:c1]
             H_br = H_inv[c0:c1, c1:]
             delta_rem = np.linalg.solve(H_bb, H_br)
             W_star[:, c1:] -= err_blk @ delta_rem
+            H_inv[c1:, c1:] -= H_inv[c1:, c0:c1] @ delta_rem
 
     Y_t = Xt @ W64.T
     Y_s = Xs @ W_q.T

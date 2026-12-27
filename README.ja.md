@@ -185,9 +185,43 @@ PYTHONPATH=python python3 -m xq inspect --arch sm_103a
 PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
 ```
 
-### レガシー VTQ 1.1 直接 HF コンバータおよび自動混合 BPW
+### レガシー VTQ 1.1 直接 HF コンバータ、`--auto-mixed-bpw`、およびストリーミング GGUF コンバータ
 
-`tools/convert_hf_to_vtq.py`、`tools/convert_qwen4_vtq.py`、`python/vtq_mixed_alloc.py` は 100% 後方互換を維持しており、HuggingFace `safetensors` または GGUF チェックポイントを `--auto-mixed-bpw` 対応の `VTQ 1.0/1.1`（`VXQ v1`、GGUF `64..69`）へ変換できます。
+`tools/convert_hf_to_vtq.py`（独立 Pure-Python コンバータ；`qwen4exp`、`hy_v4_flash`、`mistral5`、`deepseek_v41`、`gemma4` 対応）、`tools/convert_qwen4_vtq.py`、`python/vtq_mixed_alloc.py` は `VTQ 1.0/1.1`（`VXQ v1`、GGUF `64..69`）チェックポイント生成向けとして 100% 後方互換を維持します。`--auto-mixed-bpw` を指定する場合は `--target-gb` または `--target-bpw` の**どちらか 1 つ**を必ず指定してください：
+
+```bash
+# 1. HuggingFace safetensors -> VTQ GGUF v3 直接変換（マルチ GPU CUDA；--lib 省略で CPU 専用 NumPy）
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --arch auto --tier 5.1bpw --dense-q8 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+# 2. 感度認識型混合精度バジェット（--auto-mixed-bpw には --target-gb または --target-bpw が必須）
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-160G \
+  --auto-mixed-bpw --target-gb 160.0 \
+  --lib ./build/libvtq_enc.so --gpus 0,1,2,3
+
+python3 tools/convert_hf_to_vtq.py \
+  --hf-dir /path/to/hf-checkpoint \
+  --out-dir /path/to/output-VTQ-mixed-3.4bpw \
+  --auto-mixed-bpw --target-bpw 3.4 \
+  --sensitivity-json /path/to/sensitivity.json \
+  --lib ./build/libvtq_enc.so --gpus 0,1
+
+# 3. ストリーミング BF16/FP16/Q8_0 GGUF -> バージョン管理分割 VTQ GGUF v3（--auto-mixed-bpw 同等対応）
+python3 tools/convert_qwen4_vtq.py \
+  --src /path/to/model-BF16-00001-of-00004.gguf \
+  --lib ./build/libvtq_enc.so \
+  --out-dir /path/to/output-VTQ-5.1bpw \
+  --tier 5.1bpw --gpus 0,1,2,3
+
+# アクティブ版の固有シャード-1 パスを解決、または共有 `.reader.lock` リース下でサービング起動
+python3 tools/convert_qwen4_vtq.py --resolve-serving-path /path/to/output-VTQ-5.1bpw
+python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- ./vx serve {} --stages auto
+```
 
 ---
 
@@ -201,7 +235,7 @@ xq/
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4、13 ティア表、0x6000/0x4C00、Warp-Chained、FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1（Volta sm_70 Quadpair、ID 80..92）
 │   │   ├── vxq_kernels.cuh  # 本番 Volta sm_70 R=1 dp4a および R=8/16 0x6000 HMMA CUDA カーネル
-│   │   ├── vxq_v1.h         # VXQ v1 / レガシー VTQ 1.0（ID 64..69）
+│   │   ├── vxq_v1.h         # 独立 `include/vtq/vtq.h` へのエイリアス転送ヘッダ（ID 64..69）
 │   │   ├── atxq.h           # ATXQ v2（AdaPair-S8 デュアル u8/s8、ID 96..108）
 │   │   ├── atxq_kernels.cuh # 本番 sm_80..sm_120a R=1 整列および R=8..256 直結 IMMA カーネル
 │   │   ├── txq.h            # TXQ v1（超低ビット W=16 純 INT8 IH4、ID 112..117、0 OutHad）
@@ -209,7 +243,7 @@ xq/
 │   │   ├── axq.h            # AXQ v1（Ada sm_89）および HXQ v2（Hopper sm_90a H100/H200 方針）
 │   │   ├── bxq.h            # BXQ v1.2（Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8）
 │   │   └── xq_kv.h          # XQ-KV（128 次元 k4_rot 80 B および 128/256 次元 NVFP4 + 1-bit QJL KV キャッシュ）
-│   └── vtq/vtq.h            # xq/vxq_v1.h への 100% 後方互換転送シム
+│   └── vtq/vtq.h            # 独立シングルヘッダ VTQ 1.0/1.1（`VXQ v1`、GGUF 64..69）コーデック
 ├── src/
 │   ├── xq_encoder_cuda.cu   # マルチアーキテクチャ CUDA エンコーダ（VXQ/ATXQ/TXQ/ForgeV2/BXQ）＆ `xq_enc_test`
 │   └── vtq_encoder_sm70.cu  # レガシー VTQ 1.0 CUDA エンコーダ（`libvtq_enc.so`、`vtq_enc_test`）

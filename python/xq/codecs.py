@@ -365,7 +365,14 @@ def decode_trellis_block128(
     rot_in: int = 128,
 ) -> np.ndarray:
     """Bit-exact canonical 128-element VXQ v2.1 / ATXQ v2 decoder matching C++/CUDA headers 1:1."""
+    if not (0 <= tier_idx < len(TRELLIS_TIERS)):
+        raise ValueError(f"Invalid tier_idx={tier_idx}")
+    if scale_mode not in (SCALE_ROW_F32, SCALE_BLK128_F16):
+        raise ValueError(f"Invalid scale_mode={scale_mode}")
     sp = TRELLIS_TIERS[tier_idx]
+    expected_len = sp.block_bytes_128(scale_mode)
+    if len(blk) != expected_len:
+        raise ValueError(f"Block length {len(blk)} != expected {expected_len}")
     if scale_mode == SCALE_BLK128_F16:
         d = f16_bits_to_f32(struct.unpack_from("<H", blk, 0)[0])
         pay = blk[2:]
@@ -516,8 +523,15 @@ def encode_trellis_block128(
     h128: Optional[np.ndarray] = None,
 ) -> Tuple[bytes, float]:
     """Encode one 128-element vector into a canonical VXQ v2.1 / ATXQ v2 Warp-Chained block."""
+    if not (0 <= tier_idx < len(TRELLIS_TIERS)):
+        raise ValueError(f"Invalid tier_idx={tier_idx}")
+    if scale_mode not in (SCALE_ROW_F32, SCALE_BLK128_F16):
+        raise ValueError(f"Invalid scale_mode={scale_mode}")
     sp = TRELLIS_TIERS[tier_idx]
-    w = np.asarray(w128, dtype=np.float32).reshape(128)
+    w_arr = np.asarray(w128, dtype=np.float32)
+    if w_arr.size != 128:
+        raise ValueError(f"Expected 128 elements, got {w_arr.size}")
+    w = w_arr.reshape(128)
     if rot_in == 64:
         wr = rot128_2x64_fwd(w)
     elif rot_in == 128:
@@ -530,12 +544,14 @@ def encode_trellis_block128(
     h_perm = None if (h128 is None or rot_in != 1) else np.asarray(h128, dtype=np.float32).reshape(128)[perm]
 
     rms = float(np.sqrt(np.mean(wr * wr)))
-    if rms < 1e-12:
+    has_pos_row_scale = (scale_mode == SCALE_ROW_F32 and row_scale is not None and row_scale > 0.0)
+    # Only take zero-byte shortcut when effective decoder scale is zero (never under positive RowF32 scale!).
+    if rms < 1e-12 and not has_pos_row_scale:
         zeros = bytes(sp.block_bytes_128(scale_mode))
         return zeros, 0.0
 
-    base_u = rms / (_tier_base_std(tier_idx) * 1.05)
-    if scale_mode == SCALE_ROW_F32 and row_scale is not None and row_scale > 0.0:
+    base_u = rms / (_tier_base_std(tier_idx) * 1.05) if rms >= 1e-12 else 1.0
+    if has_pos_row_scale:
         unit_cands = [float(row_scale)]
     elif sp.f_bits >= 3:
         unit_cands = [base_u * 0.95, base_u * 1.15, base_u * 1.35]
@@ -552,7 +568,7 @@ def encode_trellis_block128(
         # Recompute optimal post-scale `d` directly from integer offsets `(rec / u)`:
         q_int = rec / u
         hw = np.ones_like(targets) if h_perm is None else h_perm
-        if scale_mode == SCALE_ROW_F32 and row_scale is not None and row_scale > 0.0:
+        if has_pos_row_scale:
             d_opt = float(row_scale)
         else:
             d_opt = float(np.sum(hw * targets * q_int) / (np.sum(hw * q_int * q_int) + 1e-30))
@@ -579,9 +595,16 @@ def encode_trellis_matrix(
     rot_in: int = 128,
     beam: int = 128,
 ) -> Tuple[bytes, np.ndarray]:
+    if not (0 <= tier_idx < len(TRELLIS_TIERS)):
+        raise ValueError(f"Invalid tier_idx={tier_idx}")
+    if scale_mode not in (SCALE_ROW_F32, SCALE_BLK128_F16):
+        raise ValueError(f"Invalid scale_mode={scale_mode}")
     W = np.asarray(W, dtype=np.float32)
+    if W.ndim != 2:
+        raise ValueError(f"Expected 2D matrix W, got shape={W.shape}")
     M, K = W.shape
-    assert K % 128 == 0, f"K={K} must be a multiple of 128"
+    if M <= 0 or K <= 0 or (K % 128) != 0:
+        raise ValueError(f"Expected M > 0 and K > 0 multiple of 128, got shape=({M}, {K})")
     nb = K // 128
     row_scales = np.zeros(M, dtype=np.float32)
     out = bytearray()
@@ -616,9 +639,20 @@ def decode_trellis_matrix(
     row_scales: Optional[np.ndarray] = None,
     rot_in: int = 128,
 ) -> np.ndarray:
+    if not (0 <= tier_idx < len(TRELLIS_TIERS)):
+        raise ValueError(f"Invalid tier_idx={tier_idx}")
+    if scale_mode not in (SCALE_ROW_F32, SCALE_BLK128_F16):
+        raise ValueError(f"Invalid scale_mode={scale_mode}")
+    if M <= 0 or K <= 0 or (K % 128) != 0:
+        raise ValueError(f"Expected M > 0 and K > 0 multiple of 128, got M={M}, K={K}")
     sp = TRELLIS_TIERS[tier_idx]
     bb = sp.block_bytes_128(scale_mode)
     nb = K // 128
+    expected_bytes = M * nb * bb
+    if len(blob) != expected_bytes:
+        raise ValueError(f"Blob length {len(blob)} != expected {expected_bytes} for ({M}, {K})")
+    if row_scales is not None and len(row_scales) != M:
+        raise ValueError(f"row_scales length {len(row_scales)} != M={M}")
     out = np.empty((M, K), dtype=np.float32)
     for r in range(M):
         rs = float(row_scales[r]) if row_scales is not None else 1.0
@@ -901,10 +935,11 @@ def e2m1_to_f32(nib: int) -> float:
 
 
 def f32_to_e2m1(x: float) -> int:
-    if math.isnan(x):
+    xf = float(np.float32(x))
+    if math.isnan(xf):
         return 0
-    s = 8 if x < 0.0 else 0
-    a = -x if x < 0.0 else x
+    s = 8 if xf < 0.0 else 0
+    a = -xf if xf < 0.0 else xf
     if a <= 0.25: c = 0
     elif a < 0.75: c = 1
     elif a <= 1.25: c = 2
@@ -925,36 +960,37 @@ def e2m3_to_f32(code6: int) -> float:
 
 
 def f32_to_e2m3(x: float) -> int:
-    if math.isnan(x):
+    xf = np.float32(x)
+    if math.isnan(float(xf)):
         return 0
-    s = 32 if x < 0.0 else 0
-    a = -x if x < 0.0 else x
-    if a >= 7.5:
+    s = 32 if float(xf) < 0.0 else 0
+    a = np.float32(-xf) if float(xf) < 0.0 else xf
+    if float(a) >= 7.5:
         return s | 31
-    if a < 1.0:
-        sc = a * 8.0
+    if float(a) < 1.0:
+        sc = np.float32(a * np.float32(8.0))
         m = int(sc)
-        fr = sc - m
+        fr = float(np.float32(sc - np.float32(m)))
         if fr > 0.5 or (fr == 0.5 and (m & 1)):
             m += 1
         return s | m
-    if a < 2.0:
-        sc = (a - 1.0) * 8.0
+    if float(a) < 2.0:
+        sc = np.float32(np.float32(a - np.float32(1.0)) * np.float32(8.0))
         m = int(sc)
-        fr = sc - m
+        fr = float(np.float32(sc - np.float32(m)))
         if fr > 0.5 or (fr == 0.5 and (m & 1)):
             m += 1
         return s | (8 + m)
-    if a < 4.0:
-        sc = (a - 2.0) * 4.0
+    if float(a) < 4.0:
+        sc = np.float32(np.float32(a - np.float32(2.0)) * np.float32(4.0))
         m = int(sc)
-        fr = sc - m
+        fr = float(np.float32(sc - np.float32(m)))
         if fr > 0.5 or (fr == 0.5 and (m & 1)):
             m += 1
         return s | (16 + m)
-    sc = (a - 4.0) * 2.0
+    sc = np.float32(np.float32(a - np.float32(4.0)) * np.float32(2.0))
     m = int(sc)
-    fr = sc - m
+    fr = float(np.float32(sc - np.float32(m)))
     if fr > 0.5 or (fr == 0.5 and (m & 1)):
         m += 1
     if m > 7:
@@ -982,20 +1018,21 @@ def ue4m3_to_f32(b: int) -> float:
 
 
 def f32_to_ue4m3(x: float) -> int:
-    if not (x > 0.0):
+    xf = np.float32(x)
+    if not (float(xf) > 0.0):
         return 0
-    if x >= 448.0:
+    if float(xf) >= 448.0:
         return 0x7E
-    if x < (1.0 / 512.0):
-        return 1 if x > (1.0 / 1024.0) else 0
-    if x < (1.0 / 64.0):
-        sc = x * 512.0
+    if float(xf) < (1.0 / 512.0):
+        return 1 if float(xf) > (1.0 / 1024.0) else 0
+    if float(xf) < (1.0 / 64.0):
+        sc = np.float32(xf * np.float32(512.0))
         m = int(sc)
-        fr = sc - m
+        fr = float(np.float32(sc - np.float32(m)))
         if fr > 0.5 or (fr == 0.5 and (m & 1)):
             m += 1
         return 0x08 if m >= 8 else m
-    bits = struct.unpack("<I", struct.pack("<f", float(x)))[0]
+    bits = struct.unpack("<I", struct.pack("<f", float(xf)))[0]
     exp = ((bits >> 23) & 0xFF) - 120
     mant23 = bits & 0x7FFFFF
     r = mant23 + 0x7FFFF + ((mant23 >> 20) & 1)
@@ -1035,39 +1072,50 @@ def encode_bxq_nvfp4_block(
     scale2: float = 1.0,
     curv64: Optional[np.ndarray] = None,
 ) -> bytes:
-    """Bit-exact match with bxq.h::encode_block_nvfp4_hmultiscale (4/6/5/3/2.5, +0 B!)."""
-    w = np.asarray(src64, dtype=np.float32).reshape(64)
+    """Bit-exact match with bxq.h::encode_block_nvfp4_hmultiscale (4/6/5/3/2.5, +0 B!, pure FP32 ops)."""
+    w_arr = np.asarray(src64, dtype=np.float32)
+    if w_arr.size != 64:
+        raise ValueError(f"Expected 64 elements for BXQ-NVFP4 block, got {w_arr.size}")
+    w = w_arr.reshape(64)
     c = None if curv64 is None else np.asarray(curv64, dtype=np.float32).reshape(64)
-    inv_s2 = (1.0 / scale2) if scale2 > 1e-30 else 1.0
+    s2 = np.float32(scale2)
+    eps30 = np.float32(1e-30)
+    inv_s2 = np.float32(np.float32(1.0) / s2) if float(s2) > float(eps30) else np.float32(1.0)
     dst = bytearray(36)
-    divs = (6.0, 4.0, 5.0, 3.0, 2.5)
+    divs = (np.float32(6.0), np.float32(4.0), np.float32(5.0), np.float32(3.0), np.float32(2.5))
     for sb in range(4):
         p = w[sb * 16 : (sb + 1) * 16]
         d = None if c is None else c[sb * 16 : (sb + 1) * 16]
-        amax = float(np.max(np.abs(p)))
-        if amax == 0.0:
+        if not bool(np.all(np.isfinite(p))):
             continue
-        best_u8 = f32_to_ue4m3((amax / 6.0) * inv_s2)
-        best_err = 1e38
+        amax = np.float32(np.max(np.abs(p)))
+        if not (float(amax) > 0.0):
+            continue
+        best_u8 = 0
+        best_err = np.float32(1e38)
         best_q = [0] * 16
+        found = False
         for dv in divs:
-            cand_u8 = f32_to_ue4m3((amax / dv) * inv_s2)
-            eff_d = ue4m3_to_f32(cand_u8) * scale2
-            if not (eff_d > 1e-30):
+            cand_u8 = f32_to_ue4m3(np.float32(np.float32(amax / dv) * inv_s2))
+            eff_d = np.float32(np.float32(ue4m3_to_f32(cand_u8)) * s2)
+            if not (float(eff_d) > float(eps30)):
                 continue
-            inv_d = 1.0 / eff_d
-            herr = 0.0
+            inv_d = np.float32(np.float32(1.0) / eff_d)
+            herr = np.float32(0.0)
             qtmp = [0] * 16
             for i in range(16):
-                q = f32_to_e2m1(float(p[i]) * inv_d)
+                q = f32_to_e2m1(np.float32(p[i] * inv_d))
                 qtmp[i] = q
-                diff = float(p[i]) - e2m1_to_f32(q) * eff_d
-                wt = float(d[i]) if d is not None else 1.0
-                herr += wt * diff * diff
-            if herr < best_err:
+                diff = np.float32(p[i] - np.float32(np.float32(e2m1_to_f32(q)) * eff_d))
+                wt = d[i] if d is not None else np.float32(1.0)
+                herr = np.float32(herr + np.float32(np.float32(wt * diff) * diff))
+            if math.isfinite(float(herr)) and (not found or float(herr) < float(best_err)):
+                found = True
                 best_err = herr
                 best_u8 = cand_u8
                 best_q = qtmp
+        if not found:
+            continue
         dst[sb] = best_u8
         for i in range(8):
             dst[4 + sb * 8 + i] = (best_q[2 * i] & 0xF) | ((best_q[2 * i + 1] & 0xF) << 4)
@@ -1075,6 +1123,8 @@ def encode_bxq_nvfp4_block(
 
 
 def decode_bxq_nvfp4_block(src36: bytes, scale2: float = 1.0) -> np.ndarray:
+    if len(src36) != 36:
+        raise ValueError(f"Expected 36 bytes for BXQ-NVFP4 block, got {len(src36)}")
     out = np.empty(64, dtype=np.float32)
     s2 = np.float32(scale2)
     for sb in range(4):
@@ -1129,31 +1179,40 @@ def unpack_bxq_nvfp4_row_sp(mat: bytes, M: int, nb64: int, r: int) -> bytes:
 
 
 def encode_bxq_mxfp6_block(src32: np.ndarray, curv32: Optional[np.ndarray] = None) -> bytes:
-    w = np.asarray(src32, dtype=np.float32).reshape(32)
+    w_arr = np.asarray(src32, dtype=np.float32)
+    if w_arr.size != 32:
+        raise ValueError(f"Expected 32 elements for BXQ-MXFP6 block, got {w_arr.size}")
+    w = w_arr.reshape(32)
     c = None if curv32 is None else np.asarray(curv32, dtype=np.float32).reshape(32)
-    amax = float(np.max(np.abs(w)))
-    if amax == 0.0:
+    if not bool(np.all(np.isfinite(w))):
         return bytes(25)
-    e_nom = f32_to_ue8m0(amax / 7.5)
-    best_e = e_nom
-    best_err = 1e38
+    amax = np.float32(np.max(np.abs(w)))
+    if not (float(amax) > 0.0):
+        return bytes(25)
+    e_nom = f32_to_ue8m0(np.float32(amax / np.float32(7.5)))
+    best_e = 0
+    best_err = np.float32(1e38)
     best_c = [0] * 32
+    found = False
     for de in (0, -1):
         e_i = e_nom + de
         if e_i < 1 or e_i > 254:
             continue
-        sc = ue8m0_to_f32(e_i)
-        inv_sc = 1.0 / sc
-        herr = 0.0
+        sc = np.float32(ue8m0_to_f32(e_i))
+        inv_sc = np.float32(np.float32(1.0) / sc)
+        herr = np.float32(0.0)
         ctmp = [0] * 32
         for i in range(32):
-            q = f32_to_e2m3(float(w[i]) * inv_sc)
+            q = f32_to_e2m3(np.float32(w[i] * inv_sc))
             ctmp[i] = q
-            diff = float(w[i]) - e2m3_to_f32(q) * sc
-            wt = float(c[i]) if c is not None else 1.0
-            herr += wt * diff * diff
-        if herr < best_err:
+            diff = np.float32(w[i] - np.float32(np.float32(e2m3_to_f32(q)) * sc))
+            wt = c[i] if c is not None else np.float32(1.0)
+            herr = np.float32(herr + np.float32(np.float32(wt * diff) * diff))
+        if math.isfinite(float(herr)) and (not found or float(herr) < float(best_err)):
+            found = True
             best_err, best_e, best_c = herr, e_i, ctmp
+    if not found:
+        return bytes(25)
     dst = bytearray(25)
     dst[0] = best_e
     for g in range(8):
@@ -1165,6 +1224,8 @@ def encode_bxq_mxfp6_block(src32: np.ndarray, curv32: Optional[np.ndarray] = Non
 
 
 def decode_bxq_mxfp6_block(src25: bytes) -> np.ndarray:
+    if len(src25) != 25:
+        raise ValueError(f"Expected 25 bytes for BXQ-MXFP6 block, got {len(src25)}")
     sc = np.float32(ue8m0_to_f32(src25[0]))
     out = np.empty(32, dtype=np.float32)
     for g in range(8):
@@ -1225,25 +1286,25 @@ _QJL_RAD128 = _QJL_RAD256[:128]
 
 
 def encode_xq_kv_key128_k4_rot(k_in: np.ndarray) -> Tuple[bytes, np.ndarray]:
-    """Bit-exact match with xq_kv.h::encode_key_head128_k4_rot (80 B / 128-dim head)."""
+    """Bit-exact match with xq_kv.h::encode_key_head128_k4_rot (80 B / 128-dim head, pure FP32 ops)."""
     k_rot = rot128_fwd(np.asarray(k_in, dtype=np.float32).reshape(128))
     codes = bytearray(64)
     meta8 = np.zeros(8, dtype=np.uint16)
     for g in range(4):
         p = k_rot[g * 32 : (g + 1) * 32]
-        vmin = float(np.min(p))
-        vmax = float(np.max(p))
-        scale = ((vmax - vmin) / 15.0) if vmax > vmin else 0.0
+        vmin = np.float32(np.min(p))
+        vmax = np.float32(np.max(p))
+        scale = np.float32(np.float32(vmax - vmin) / np.float32(15.0)) if float(vmax) > float(vmin) else np.float32(0.0)
         h_sc = f32_to_f16_bits(scale)
         h_mn = f32_to_f16_bits(vmin)
         meta8[2 * g + 0] = np.uint16(h_sc)
         meta8[2 * g + 1] = np.uint16(h_mn)
-        sc = float(f16_bits_to_f32(h_sc))
-        mn = float(f16_bits_to_f32(h_mn))
-        inv = (1.0 / sc) if sc > 0.0 else 0.0
+        sc = f16_bits_to_f32(h_sc)
+        mn = f16_bits_to_f32(h_mn)
+        inv = np.float32(np.float32(1.0) / sc) if float(sc) > 0.0 else np.float32(0.0)
         for j in range(16):
-            q0 = max(0, min(15, int(np.rint(np.float32((float(p[2 * j]) - mn) * inv)))))
-            q1 = max(0, min(15, int(np.rint(np.float32((float(p[2 * j + 1]) - mn) * inv)))))
+            q0 = max(0, min(15, int(np.rint(np.float32(np.float32(p[2 * j] - mn) * inv)))))
+            q1 = max(0, min(15, int(np.rint(np.float32(np.float32(p[2 * j + 1] - mn) * inv)))))
             codes[g * 16 + j] = (q0 & 0xF) | ((q1 & 0xF) << 4)
     return bytes(codes), meta8
 
@@ -1401,8 +1462,9 @@ def dump_cross_lang_vectors(out_path: str) -> None:
             buf.extend(rec.astype("<f4").tobytes())
 
     # BXQ-FP4 (64-elem blocks, H-MultiScale with non-trivial curvature!)
+    # Dump raw W & curv so C++ independently re-encodes and verifies 0-byte-mismatch encode parity!
     curv = (10.0 ** rng.uniform(-1.0, 1.0, size=(M, K))).astype(np.float32)
-    scale2 = 0.25
+    scale2 = np.float32(0.25)
     fp4_blob = bytearray()
     fp4_rec = np.empty((M, K), dtype=np.float32)
     for r in range(M):
@@ -1410,9 +1472,21 @@ def dump_cross_lang_vectors(out_path: str) -> None:
             blk = encode_bxq_nvfp4_block(W[r, 64 * b : 64 * (b + 1)], scale2=scale2, curv64=curv[r, 64 * b : 64 * (b + 1)])
             fp4_blob.extend(blk)
             fp4_rec[r, 64 * b : 64 * (b + 1)] = decode_bxq_nvfp4_block(blk, scale2=scale2)
+    buf.extend(W.astype("<f4").tobytes())
+    buf.extend(curv.astype("<f4").tobytes())
     buf.extend(struct.pack("<fi", float(scale2), len(fp4_blob)))
     buf.extend(fp4_blob)
     buf.extend(fp4_rec.astype("<f4").tobytes())
+
+    # Regression boundary vector for BXQ-NVFP4 FP32 encode parity ([0.2, 0.175, 0...] @ scale2=0.1f)
+    b4_edge_in = np.zeros(64, dtype=np.float32)
+    b4_edge_in[0] = np.float32(0.2)
+    b4_edge_in[1] = np.float32(0.175)
+    b4_edge_s2 = np.float32(0.1)
+    b4_edge_enc = encode_bxq_nvfp4_block(b4_edge_in, scale2=b4_edge_s2)
+    buf.extend(struct.pack("<f", float(b4_edge_s2)))
+    buf.extend(b4_edge_in.astype("<f4").tobytes())
+    buf.extend(b4_edge_enc)
 
     # BXQ-FP6 (32-elem blocks, E2M3)
     fp6_blob = bytearray()
@@ -1455,6 +1529,16 @@ def dump_cross_lang_vectors(out_path: str) -> None:
     buf.extend(k4m128.astype("<u2").tobytes())
     buf.extend(struct.pack("<f", float(dot128_k4)))
 
+    # Extra 40-vector XQ-KV 128d K4-Rot stress batch (seed 42) verifying 0-byte encode mismatch with C++!
+    rng42 = np.random.default_rng(42)
+    k4_batch = rng42.standard_normal((40, 128)).astype(np.float32)
+    buf.extend(struct.pack("<i", 40))
+    for i in range(40):
+        c_i, m_i = encode_xq_kv_key128_k4_rot(k4_batch[i])
+        buf.extend(k4_batch[i].astype("<f4").tobytes())
+        buf.extend(c_i)
+        buf.extend(m_i.astype("<u2").tobytes())
+
     # TXQ v1 (IDs 112..117, kS=3..8, 16x16 circular LSB-first ring bitstream -> exact int8 [-30..+30])
     for kS in range(3, 9):
         syms = rng.integers(0, 1 << kS, size=128, dtype=np.uint8)
@@ -1493,6 +1577,12 @@ def txq_decode_pair_s8(cw16: int) -> Tuple[int, int]:
 
 
 def pack_txq_tile_symbols(syms128: np.ndarray, kS: int) -> np.ndarray:
+    if not (3 <= kS <= 8):
+        raise ValueError(f"TXQ kS={kS} must be in [3..8]")
+    s_arr = np.asarray(syms128)
+    if s_arr.size != 128:
+        raise ValueError(f"Expected 128 symbols, got {s_arr.size}")
+    s_flat = s_arr.reshape(128)
     n_words = 4 * kS
     words = np.zeros(n_words, dtype=np.uint32)
     smask = (1 << kS) - 1
@@ -1500,7 +1590,7 @@ def pack_txq_tile_symbols(syms128: np.ndarray, kS: int) -> np.ndarray:
         bp = (127 - j) * kS
         w = bp >> 5
         sh = bp & 31
-        v = int(syms128[j]) & smask
+        v = int(s_flat[j]) & smask
         words[w] = np.uint32(int(words[w]) | ((v << sh) & 0xFFFFFFFF))
         if sh + kS > 32:
             words[w + 1] = np.uint32(int(words[w + 1]) | (v >> (32 - sh)))
@@ -1522,11 +1612,17 @@ def txq_ring_extract_u32(tile_u32: np.ndarray, kS: int, bit_start: int) -> int:
 
 
 def decode_txq_tile_s8(tile_u32: np.ndarray, kS: int) -> np.ndarray:
+    if not (3 <= kS <= 8):
+        raise ValueError(f"TXQ kS={kS} must be in [3..8]")
+    t_arr = np.asarray(tile_u32, dtype=np.uint32)
+    if t_arr.size != 4 * kS:
+        raise ValueError(f"Expected {4 * kS} u32 words for TXQ kS={kS}, got {t_arr.size}")
+    t_flat = t_arr.reshape(4 * kS)
     out = np.empty(256, dtype=np.int8)
     for r in range(16):
         for p2 in range(4):
             pair_idx = r * 8 + p2 * 2
-            bits = txq_ring_extract_u32(tile_u32, kS, (126 - pair_idx) * kS)
+            bits = txq_ring_extract_u32(t_flat, kS, (126 - pair_idx) * kS)
             w0, w1 = txq_decode_pair_s8((bits >> kS) & 0xFFFF)
             w2, w3 = txq_decode_pair_s8(bits & 0xFFFF)
             base = r * 16 + p2 * 4
@@ -1538,10 +1634,20 @@ def decode_txq_tile_s8(tile_u32: np.ndarray, kS: int) -> np.ndarray:
 
 
 def decode_txq_matrix_f32(W_tiles: np.ndarray, row_scales: np.ndarray, M: int, K: int, kS: int) -> np.ndarray:
+    if not (3 <= kS <= 8):
+        raise ValueError(f"TXQ kS={kS} must be in [3..8]")
+    if M <= 0 or K <= 0 or (M % 16) != 0 or (K % 128) != 0:
+        raise ValueError(f"TXQ requires M > 0 multiple of 16 and K > 0 multiple of 128, got M={M}, K={K}")
     n_kt = K // 16
     n_words = 4 * kS
-    tiles = np.asarray(W_tiles, dtype=np.uint32).reshape(M // 16, n_kt, n_words)
+    expected_words = (M // 16) * n_kt * n_words
+    t_arr = np.asarray(W_tiles, dtype=np.uint32)
+    if t_arr.size != expected_words:
+        raise ValueError(f"W_tiles size {t_arr.size} != expected {expected_words} for M={M}, K={K}, kS={kS}")
     rs = np.asarray(row_scales, dtype=np.float32)
+    if rs.ndim != 1 or rs.shape[0] != M:
+        raise ValueError(f"row_scales shape {rs.shape} != expected ({M},)")
+    tiles = t_arr.reshape(M // 16, n_kt, n_words)
     out = np.empty((M, K), dtype=np.float32)
     for strip in range(M // 16):
         for kt in range(n_kt):
@@ -1643,3 +1749,22 @@ def run_self_test() -> None:
         dec = decode_txq_tile_s8(words, kS)
         assert dec.shape == (256,) and int(dec.min()) >= -30 and int(dec.max()) <= 30
     print("[PASS] TXQ v1 (IDs 112..117, kS=3..8) circular LSB-first ring pack/decode verified!")
+
+    # 6. Regression: RowF32 zero block inside non-zero row must NOT decode to -21*scale, and unaligned shapes raise ValueError
+    W_zrow = np.concatenate([np.zeros((1, 128), dtype=np.float32), np.ones((1, 128), dtype=np.float32)], axis=1)
+    for fam in ("VXQ", "ATXQ"):
+        zb, zrs = encode_trellis_matrix(W_zrow, 12, family=fam, scale_mode=SCALE_ROW_F32, rot_in=128, beam=32)
+        zrec = decode_trellis_matrix(zb, 1, 256, 12, family=fam, scale_mode=SCALE_ROW_F32, row_scales=zrs, rot_in=128)
+        max_z = float(np.max(np.abs(zrec[0, :128])))
+        if not (max_z < 0.25):
+            raise AssertionError(f"{fam} RowF32 zero-block decoded max abs={max_z} (expected < 0.25)")
+    for bad_call in (
+        lambda: decode_trellis_matrix(bytes(66), 1, 192, 12),
+        lambda: decode_txq_matrix_f32(np.zeros(128, dtype=np.uint32), np.ones(17, dtype=np.float32), 17, 128, 4),
+    ):
+        try:
+            bad_call()
+            raise AssertionError("Expected ValueError on unaligned/truncated matrix decoder input")
+        except ValueError:
+            pass
+    print("[PASS] RowF32 zero-block regression & explicit ValueError shape/size guards verified!")

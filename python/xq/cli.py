@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import tempfile
 
 import numpy as np
 
 from .codecs import TRELLIS_TIERS, TXQ_TIERS, dump_cross_lang_vectors, run_self_test
+from .manifest import XQManifest, XQTensorEntry
 from .forge import (
     LayerCandidate,
     allocate_mixed_precision_budget,
@@ -73,7 +76,30 @@ def _run_forge_self_test() -> None:
     Xt_short = Xt[:64]
     Wq_rd, sq_rd = gptaq_layer_solve(W, Xt_short, Xs_short, simple_q3, block_size=64)
     assert np.all(np.isfinite(Wq_rd)) and np.isfinite(sq_rd), "Rank-deficient GPTAQ produced non-finite values"
-    print(f"[PASS] XQ-Forge verified (GPTAQ {sq_plain:.2f}->{sq_gptaq:.2f} dB, rank-def={sq_rd:.2f} dB, MSE heal {sq_b:.2f}->{sq_a:.2f} dB, KL {kl0:.4f}->{kl1:.4f})!")
+
+    # Regression: 3-block sequential Schur-complement H_inv update must produce exact [0, 0, 1]
+    X_3b = np.tile(np.vstack([np.ones(3), np.eye(3)]), (2, 1))
+    W_3b = np.array([[0.0, 0.4, 0.35]], dtype=np.float32)
+    Wq_3b, _ = gptaq_layer_solve(W_3b, X_3b, X_3b, lambda w, _h: np.rint(w), block_size=1)
+    assert np.allclose(Wq_3b, np.array([[0.0, 0.0, 1.0]], dtype=np.float32)), f"GPTAQ 3-block Schur mismatch: {Wq_3b}"
+
+    # Regression: atomic XQManifest.save preserves existing manifest on serialization error
+    with tempfile.TemporaryDirectory() as td:
+        mp = os.path.join(td, "xq_manifest.json")
+        m_ok = XQManifest(model_id="test", tensors=[XQTensorEntry("w", "ATXQ", "T4.0-Fast", [8, 128], "Blk128F16", 128, 4.125, 528)])
+        m_ok.save(mp)
+        with open(mp, "r", encoding="utf-8") as f:
+            orig_text = f.read()
+        m_ok.metadata["bad_float32"] = np.float32(0.02)
+        try:
+            m_ok.save(mp)
+            raise AssertionError("Expected TypeError when saving non-JSON-serializable metadata")
+        except TypeError:
+            pass
+        with open(mp, "r", encoding="utf-8") as f:
+            assert f.read() == orig_text, "Existing manifest was corrupted after failed save!"
+
+    print(f"[PASS] XQ-Forge verified (GPTAQ {sq_plain:.2f}->{sq_gptaq:.2f} dB, rank-def={sq_rd:.2f} dB, 3-blk Schur OK, atomic manifest OK, MSE heal {sq_b:.2f}->{sq_a:.2f} dB, KL {kl0:.4f}->{kl1:.4f})!")
 
 
 def _inspect_arch(arch: str, hbm_bw_gbps: int, tier: str = "datacenter") -> int:
@@ -83,11 +109,17 @@ def _inspect_arch(arch: str, hbm_bw_gbps: int, tier: str = "datacenter") -> int:
     if a == "sm_70":
         fam, tile, rec4, rec2 = "VXQ v2.1 + TXQ v1", "[8x128] Quadpair (0x6000 HMMA) / [16x16] TXQ-IH4", "VXQ_T4_FAST (id=92)", "TXQ_T2.0/T3.0 (id=113/115)"
         note = "Volta HBM2 (889 GB/s, 96 KiB SMEM, 6 MiB L2), 0 B weight SMEM"
-    elif a in ("sm_75", "sm_80", "sm_86"):
+    elif a == "sm_75":
+        fam = "ATXQ v2 + TXQ v1 (Turing dp4a Path)"
+        tile = "[8x128] AdaPair-S8 / [16x16] TXQ-IH4 -> dp4a.s32 (R=1); batched mma.m16n8k32 s8.s8 requires sm_80+"
+        rec4, rec2 = "ATXQ_T4_FAST (id=108)", "TXQ_T2.0/T3.0 (id=113/115, 0 OutHad)"
+        fuse = "Consumer 0.50x accF32 fuse; use R=1 dp4a (batched IMMA requires sm_80+)" if is_cons else "use R=1 dp4a (batched IMMA requires sm_80+)"
+        note = f"64 KiB SMEM; {fuse}"
+    elif a in ("sm_80", "sm_86"):
         fam = "ATXQ v2 + TXQ v1"
         tile = "[8x128] AdaPair-S8 / [16x16] TXQ-IH4 -> Direct mma.m16n8k32 s8.s8"
         rec4, rec2 = "ATXQ_T4_FAST (id=108)", "TXQ_T2.0/T3.0 (id=113/115, 0 OutHad)"
-        smem = "64 KiB" if a == "sm_75" else ("163 KiB" if a == "sm_80" else "99 KiB")
+        smem = "163 KiB" if a == "sm_80" else "99 KiB"
         fuse = "Consumer 0.50x accF32 fuse -> unthrottled 1.00x INT8 IMMA (4x over FP16 accF32!)" if is_cons else f"Full 1.00x accF32 & INT8 IMMA ({smem} SMEM)"
         note = f"{smem} SMEM; {fuse}"
     elif a == "sm_89":

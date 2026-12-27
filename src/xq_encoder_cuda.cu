@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <vector>
 
@@ -384,19 +385,34 @@ __global__ void __launch_bounds__(128, 6) k_encode_trellis_blocks128_t(
   const float rms = sqrtf(lsq * (1.0f / 128.0f));
 
   uint8_t* dst = out_blocks + static_cast<size_t>(blk_id) * bb;
-  if (!(rms > 1e-12f && isfinite(rms) && isfinite(amax))) {
-    for (int i = lane; i < bb; i += 32) dst[i] = 0u;
-    return;
+  const bool finite_ok = isfinite(rms) && isfinite(amax);
+  const bool is_row_sc = (sm_mode == ScaleMode::RowF32);
+  const float rs_val = is_row_sc ? (row_scales != nullptr ? __ldg(row_scales + (blk_id / nb_per_row)) : 1.0f) : 0.0f;
+
+  // Only take the zero-byte shortcut when the effective decoder scale is zero (never under positive RowF32 scale!).
+  if (!is_row_sc) {
+    if (!finite_ok || !(rms > 1e-12f)) {
+      for (int i = lane; i < bb; i += 32) dst[i] = 0u;
+      return;
+    }
+  } else {
+    if (!isfinite(rs_val) || !(rs_val > 0.0f)) {
+      for (int i = lane; i < bb; i += 32) dst[i] = 0u;
+      return;
+    }
+    if (!finite_ok) {
+      v0 = 0.0f; v1 = 0.0f; v2 = 0.0f; v3 = 0.0f;
+    }
   }
 
-  // Compute block-adaptive optimal unit in 1 pass (zero tail clipping!)
-  const bool fixed_row_sc = (sm_mode == ScaleMode::RowF32 && row_scales != nullptr);
+  // Compute block-adaptive optimal unit in 1 pass (or fixed positive RowF32 scale)
   constexpr float kAmaxDiv = tier_amax_div_ce<TIER_IDX>();
-  float unit = rms / tier_rms_div_ce<TIER_IDX>();
-  if constexpr (kAmaxDiv > 0.0f) unit = fmaxf(unit, amax / kAmaxDiv);
-  if (fixed_row_sc) {
-    const float rs = __ldg(row_scales + (blk_id / nb_per_row));
-    if (rs > 0.0f) unit = rs;
+  float unit = 1.0f;
+  if (is_row_sc) {
+    unit = rs_val;
+  } else {
+    unit = rms / tier_rms_div_ce<TIER_IDX>();
+    if constexpr (kAmaxDiv > 0.0f) unit = fmaxf(unit, amax / kAmaxDiv);
   }
   const float inv_unit = 1.0f / unit;
 
@@ -538,7 +554,7 @@ __global__ void __launch_bounds__(128, 6) k_encode_trellis_blocks128_t(
     num += __shfl_xor_sync(0xFFFFFFFFu, num, off);
     den += __shfl_xor_sync(0xFFFFFFFFu, den, off);
   }
-  float best_d = fixed_row_sc ? unit : (num / (den + 1e-30f));
+  float best_d = is_row_sc ? unit : (num / (den + 1e-30f));
   if (!isfinite(best_d)) best_d = 0.0f;
   best_d = fminf(fmaxf(best_d, -65504.0f), 65504.0f);
   __syncwarp();
@@ -791,6 +807,7 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq(
   const int ns = (n_scales < 1) ? 1 : (n_scales > 5 ? 5 : n_scales);
   float best_total_loss = 1e30f;
   float best_d = 0.0f;
+  bool found = false;
 
   const int parent_id = lane >> 1;
   const int sub_id = lane & 1;
@@ -917,7 +934,8 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq(
     }
 
     trial_loss = __shfl_sync(0xFFFFFFFFu, trial_loss, 0);
-    if (trial_loss < best_total_loss) {
+    if (isfinite(trial_loss) && (!found || trial_loss < best_total_loss)) {
+      found = true;
       best_total_loss = trial_loss;
       best_d = d;
 #pragma unroll
@@ -930,6 +948,21 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq(
       for (int k = 0; k < 4; ++k) sm_f_best[w_loc][lane][k] = sm_f_trial[w_loc][lane][k];
       __syncwarp();
     }
+  }
+
+  if (!found) {
+    if (d_out && lane == 0) d_out[warp] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int j = lane + i * 32;
+      if (Q_int_out) Q_int_out[static_cast<size_t>(warp) * 128 + j] = 0.0f;
+      if (Q_out) Q_out[static_cast<size_t>(warp) * 128 + j] = 0.0f;
+    }
+    if (out_blocks) {
+      uint8_t* dst = out_blocks + static_cast<size_t>(warp) * bb;
+      for (int i = lane; i < bb; i += 32) dst[i] = 0u;
+    }
+    return;
   }
 
   if (d_out && lane == 0) d_out[warp] = best_d;
@@ -1020,13 +1053,11 @@ __global__ void __launch_bounds__(256) k_encode_txq_w16_smem(
 
   __shared__ float sm_W[256];
   __shared__ float sm_H[256];
-  __shared__ int sm_bad;
-  if (tid == 0) sm_bad = (!(d > 1e-12f) || !isfinite(d)) ? 1 : 0;
-  __syncthreads();
-  if (!isfinite(wv_raw) || !isfinite(hv_raw)) atomicOr(&sm_bad, 1);
-  __syncthreads();
 
-  if (sm_bad != 0) {
+  // Zero/invalid scale: zero-word shortcut is consistent with zero output scale.
+  // Under positive scale, always run Viterbi (sanitizing any non-finite device input to 0) so
+  // dst_tiles decodes bit-identically to Q_int_out (never raw 0u -> -30!).
+  if (!(d > 1e-12f) || !isfinite(d)) {
     if (Q_int_out) Q_int_out[static_cast<size_t>(tile) * 256 + tid] = 0.0f;
     if (Q_out) Q_out[static_cast<size_t>(tile) * 256 + tid] = 0.0f;
     if (dst_tiles && tid < N_WORDS) dst_tiles[static_cast<size_t>(tile) * N_WORDS + tid] = 0u;
@@ -1034,8 +1065,10 @@ __global__ void __launch_bounds__(256) k_encode_txq_w16_smem(
   }
 
   const float inv_d = 1.0f / d;
-  sm_W[tid] = wv_raw * inv_d;
-  sm_H[tid] = fmaxf(hv_raw, 1e-12f);
+  const float wv_clean = isfinite(wv_raw) ? wv_raw : 0.0f;
+  const float hv_clean = isfinite(hv_raw) ? hv_raw : 1.0f;
+  sm_W[tid] = wv_clean * inv_d;
+  sm_H[tid] = fmaxf(hv_clean, 1e-12f);
   __syncthreads();
 
   extern __shared__ float sm_dyn[];
@@ -1165,29 +1198,29 @@ __global__ void __launch_bounds__(256) k_encode_txq_w16_smem(
 }
 
 struct TxqWorkspace {
-  int dev_id = -1;
   size_t bp_cap = 0;
   size_t cg_cap = 0;
   uint8_t* bp = nullptr;
   float* cg = nullptr;
   __half2* cb = nullptr;
 
+  bool has_allocs() const { return bp != nullptr || cg != nullptr || cb != nullptr; }
+
   void release() {
     if (bp) { cudaFree(bp); bp = nullptr; bp_cap = 0; }
     if (cg) { cudaFree(cg); cg = nullptr; cg_cap = 0; }
     if (cb) { cudaFree(cb); cb = nullptr; }
-    dev_id = -1;
   }
 
-  bool init_for_current_device() {
-    int cur = 0;
-    if (cudaGetDevice(&cur) != cudaSuccess) return false;
-    if (dev_id != cur) release();
-    dev_id = cur;
+  bool init_for_device() {
     if (!cb) {
       if (cudaMalloc(&cb, 65536 * sizeof(__half2)) != cudaSuccess) return false;
       k_build_txq_cb_h2<<<256, 256>>>(cb);
-      if (cudaGetLastError() != cudaSuccess) return false;
+      if (cudaGetLastError() != cudaSuccess) {
+        cudaFree(cb);
+        cb = nullptr;
+        return false;
+      }
     }
     return true;
   }
@@ -1210,18 +1243,29 @@ struct TxqWorkspace {
   }
 };
 
-static TxqWorkspace g_txq_ws;
+inline constexpr int kMaxTxqDevs = 32;
+struct TxqDeviceSlot {
+  std::mutex mtx;
+  TxqWorkspace ws;
+};
+static TxqDeviceSlot g_txq_slots[kMaxTxqDevs];
 
 template <int KS>
 static int launch_encode_txq_w16_t(
     const float* d_W, const float* d_sc, const float* d_h, int n_tiles,
     uint32_t* d_tiles, float* d_Qint, float* d_Q) {
-  if (!g_txq_ws.init_for_current_device()) return -2;
+  int dev = 0;
+  if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxTxqDevs) return -2;
+  std::lock_guard<std::mutex> lock(g_txq_slots[dev].mtx);
+  TxqWorkspace& ws = g_txq_slots[dev].ws;
+  if (!ws.init_for_device()) return -2;
   constexpr int S = 1 << (16 - KS);
   constexpr int N_WORDS = 4 * KS;
   constexpr size_t SMEM = static_cast<size_t>(2) * S * sizeof(float);
   int max_optin = 49152;
-  cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, g_txq_ws.dev_id);
+  if (cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+    max_optin = 49152;
+  }
   const bool use_smem = (static_cast<int>(SMEM) + 4608 <= max_optin);
   if (use_smem && SMEM >= 32768) {
     if (cudaFuncSetAttribute(k_encode_txq_w16_smem<KS, true>,
@@ -1232,8 +1276,8 @@ static int launch_encode_txq_w16_t(
   }
   const int B_MAX = (KS == 3) ? 256 : ((KS == 4) ? 512 : 2048);
   const int batch_cap = std::min(n_tiles, B_MAX);
-  if (!g_txq_ws.ensure_bp(static_cast<size_t>(batch_cap) * 128 * S)) return -2;
-  if (!use_smem && !g_txq_ws.ensure_cg(static_cast<size_t>(batch_cap) * 2 * S)) return -2;
+  if (!ws.ensure_bp(static_cast<size_t>(batch_cap) * 128 * S)) return -2;
+  if (!use_smem && !ws.ensure_cg(static_cast<size_t>(batch_cap) * 2 * S)) return -2;
 
   for (int t0 = 0; t0 < n_tiles; t0 += B_MAX) {
     const int bt = std::min(B_MAX, n_tiles - t0);
@@ -1242,16 +1286,36 @@ static int launch_encode_txq_w16_t(
     float* qo = d_Q ? (d_Q + static_cast<size_t>(t0) * 256) : nullptr;
     if (use_smem) {
       k_encode_txq_w16_smem<KS, true><<<bt, 256, SMEM>>>(
-          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, g_txq_ws.cb,
-          g_txq_ws.bp, nullptr, bt, dt, qi, qo);
+          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, ws.cb,
+          ws.bp, nullptr, bt, dt, qi, qo);
     } else {
       k_encode_txq_w16_smem<KS, false><<<bt, 256>>>(
-          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, g_txq_ws.cb,
-          g_txq_ws.bp, g_txq_ws.cg, bt, dt, qi, qo);
+          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, ws.cb,
+          ws.bp, ws.cg, bt, dt, qi, qo);
     }
+    if (cudaGetLastError() != cudaSuccess) return -3;
   }
-  return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
+  // Synchronize before unlocking so shared per-device workspace buffers cannot race with concurrent callers/release.
+  return (cudaStreamSynchronize(0) == cudaSuccess) ? 0 : -3;
 }
+
+template <typename T>
+struct DevBuf {
+  T* ptr = nullptr;
+  DevBuf() = default;
+  ~DevBuf() { if (ptr) cudaFree(ptr); }
+  DevBuf(const DevBuf&) = delete;
+  DevBuf& operator=(const DevBuf&) = delete;
+  bool alloc(size_t count) {
+    return cudaMalloc(reinterpret_cast<void**>(&ptr), count * sizeof(T)) == cudaSuccess;
+  }
+  bool upload(const T* src, size_t count) {
+    return cudaMemcpy(ptr, src, count * sizeof(T), cudaMemcpyHostToDevice) == cudaSuccess;
+  }
+  bool download(T* dst, size_t count) const {
+    return cudaMemcpy(dst, ptr, count * sizeof(T), cudaMemcpyDeviceToHost) == cudaSuccess;
+  }
+};
 
 // ============================================================================================================
 // GPU BXQ-FP4 (H-MultiScale 4/6/5/3/2.5) & BXQ-FP6-E2M3 High-Throughput Encoders
@@ -1281,9 +1345,10 @@ __global__ void k_encode_bxq_nvfp4(const float* __restrict__ W, const float* __r
       for (int i = 0; i < 8; ++i) dst[4 + sb * 8 + i] = 0u;
       continue;
     }
-    uint8_t best_u8 = bxq::f32_to_ue4m3((amax / 6.0f) * inv_s2);
+    uint8_t best_u8 = 0u;
     float best_err = 1e38f;
-    uint8_t best_q[16];
+    uint8_t best_q[16] = {};
+    bool found = false;
     for (int ci = 0; ci < 5; ++ci) {
       const uint8_t cu = bxq::f32_to_ue4m3((amax / kDivs[ci]) * inv_s2);
       const float eff_d = bxq::ue4m3_to_f32(cu) * scale2;
@@ -1297,11 +1362,17 @@ __global__ void k_encode_bxq_nvfp4(const float* __restrict__ W, const float* __r
         const float diff = p[i] - bxq::e2m1_to_f32(q) * eff_d;
         herr += (d ? d[i] : 1.0f) * diff * diff;
       }
-      if (herr < best_err) {
+      if (isfinite(herr) && (!found || herr < best_err)) {
+        found = true;
         best_err = herr;
         best_u8 = cu;
         for (int i = 0; i < 16; ++i) best_q[i] = qtmp[i];
       }
+    }
+    if (!found) {
+      dst[sb] = 0u;
+      for (int i = 0; i < 8; ++i) dst[4 + sb * 8 + i] = 0u;
+      continue;
     }
     dst[sb] = best_u8;
     for (int i = 0; i < 8; ++i)
@@ -1327,9 +1398,10 @@ __global__ void k_encode_bxq_mxfp6(const float* __restrict__ W, const float* __r
     return;
   }
   const uint8_t e_nom = bxq::f32_to_ue8m0(amax / 7.5f);
-  uint8_t best_e = e_nom;
+  uint8_t best_e = 0u;
   float best_err = 1e38f;
-  uint8_t best_c[32];
+  uint8_t best_c[32] = {};
+  bool found = false;
   for (int de = 0; de >= -1; --de) {
     const int e_i = static_cast<int>(e_nom) + de;
     if (e_i < 1 || e_i > 254) continue;
@@ -1344,11 +1416,16 @@ __global__ void k_encode_bxq_mxfp6(const float* __restrict__ W, const float* __r
       const float diff = src32[i] - bxq::e2m3_to_f32(c) * sc;
       herr += (d32 ? d32[i] : 1.0f) * diff * diff;
     }
-    if (herr < best_err) {
+    if (isfinite(herr) && (!found || herr < best_err)) {
+      found = true;
       best_err = herr;
       best_e = ce;
       for (int i = 0; i < 32; ++i) best_c[i] = ctmp[i];
     }
+  }
+  if (!found) {
+    for (int i = 0; i < 25; ++i) dst[i] = 0u;
+    return;
   }
   dst[0] = best_e;
   for (int g = 0; g < 8; ++g) {
@@ -1437,134 +1514,129 @@ __global__ void k_verify_atxq_adapair_decode(const uint8_t* __restrict__ mat_ap,
 // C ABI Exports (`libxq_enc.so` / `xq_enc.dll`)
 // ============================================================================================================
 
+#if defined(_WIN32)
+#  if defined(XQ_ENC_MAIN)
+#    define XQ_ENC_API
+#  else
+#    define XQ_ENC_API __declspec(dllexport)
+#  endif
+#else
+#  define XQ_ENC_API __attribute__((visibility("default")))
+#endif
+
 extern "C" {
 
-int xq_encode_trellis_cuda(const float* h_W, int M, int K, int tier_idx, int family_id,
-                           int scale_mode, const float* h_row_scales, int rot_in, uint8_t* h_out) {
-  if (!h_W || !h_out || M <= 0 || K <= 0 || (K % 128) != 0 || tier_idx < 0 || tier_idx >= xq::kNumTrellisTiers)
+XQ_ENC_API int xq_encode_trellis_cuda(const float* h_W, int M, int K, int tier_idx, int family_id,
+                                      int scale_mode, const float* h_row_scales, int rot_in, uint8_t* h_out) {
+  if (!h_W || !h_out || M <= 0 || K <= 0 || (K % 128) != 0 || tier_idx < 0 || tier_idx >= xq::kNumTrellisTiers ||
+      (family_id != 0 && family_id != 1) || (scale_mode != 0 && scale_mode != 1))
     return -1;
+  const xq::ScaleMode sm = static_cast<xq::ScaleMode>(scale_mode);
+  if (sm == xq::ScaleMode::RowF32 && !h_row_scales) return -1;
   const int nb = K / 128;
   const int n_blocks = M * nb;
-  const xq::ScaleMode sm = static_cast<xq::ScaleMode>(scale_mode);
   const int bb = (family_id == 0) ? xq::vxq::block_bytes_128(tier_idx, sm)
                                   : xq::atxq::block_bytes_128(tier_idx, sm);
-  float* d_W = nullptr;
-  float* d_rs = nullptr;
-  uint8_t* d_out = nullptr;
-  if (cudaMalloc(&d_W, static_cast<size_t>(M) * K * sizeof(float)) != cudaSuccess) return -2;
-  if (cudaMalloc(&d_out, static_cast<size_t>(n_blocks) * bb) != cudaSuccess) { cudaFree(d_W); return -2; }
-  cudaMemcpy(d_W, h_W, static_cast<size_t>(M) * K * sizeof(float), cudaMemcpyHostToDevice);
+  const size_t w_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
+  const size_t out_bytes = static_cast<size_t>(n_blocks) * static_cast<size_t>(bb);
+  xq::cuda_enc::DevBuf<float> d_W, d_rs;
+  xq::cuda_enc::DevBuf<uint8_t> d_out;
+  if (!d_W.alloc(w_elems) || !d_out.alloc(out_bytes)) return -2;
+  if (!d_W.upload(h_W, w_elems)) return -3;
   if (h_row_scales) {
-    if (cudaMalloc(&d_rs, static_cast<size_t>(M) * sizeof(float)) != cudaSuccess) { cudaFree(d_W); cudaFree(d_out); return -2; }
-    cudaMemcpy(d_rs, h_row_scales, static_cast<size_t>(M) * sizeof(float), cudaMemcpyHostToDevice);
+    if (!d_rs.alloc(static_cast<size_t>(M))) return -2;
+    if (!d_rs.upload(h_row_scales, static_cast<size_t>(M))) return -3;
   }
-  xq::cuda_enc::launch_encode_trellis_tier(tier_idx, d_W, n_blocks, family_id, scale_mode, d_rs, nb, rot_in, d_out);
-  const cudaError_t err = cudaDeviceSynchronize();
-  if (err == cudaSuccess) {
-    cudaMemcpy(h_out, d_out, static_cast<size_t>(n_blocks) * bb, cudaMemcpyDeviceToHost);
-  }
-  cudaFree(d_W);
-  if (d_rs) cudaFree(d_rs);
-  cudaFree(d_out);
-  return (err == cudaSuccess) ? 0 : -3;
+  xq::cuda_enc::launch_encode_trellis_tier(tier_idx, d_W.ptr, n_blocks, family_id, scale_mode, d_rs.ptr, nb, rot_in, d_out.ptr);
+  if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return -3;
+  return d_out.download(h_out, out_bytes) ? 0 : -3;
 }
 
-int xq_encode_trellis_cuda_device(const float* d_W, int M, int K, int tier_idx, int family_id,
-                                  int scale_mode, const float* d_row_scales, int rot_in, uint8_t* d_out) {
-  if (!d_W || !d_out || M <= 0 || K <= 0 || (K % 128) != 0 || tier_idx < 0 || tier_idx >= xq::kNumTrellisTiers)
+XQ_ENC_API int xq_encode_trellis_cuda_device(const float* d_W, int M, int K, int tier_idx, int family_id,
+                                             int scale_mode, const float* d_row_scales, int rot_in, uint8_t* d_out) {
+  if (!d_W || !d_out || M <= 0 || K <= 0 || (K % 128) != 0 || tier_idx < 0 || tier_idx >= xq::kNumTrellisTiers ||
+      (family_id != 0 && family_id != 1) || (scale_mode != 0 && scale_mode != 1))
     return -1;
+  if (static_cast<xq::ScaleMode>(scale_mode) == xq::ScaleMode::RowF32 && !d_row_scales) return -1;
   const int nb = K / 128;
   const int n_blocks = M * nb;
   xq::cuda_enc::launch_encode_trellis_tier(tier_idx, d_W, n_blocks, family_id, scale_mode, d_row_scales, nb, rot_in, d_out);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
-int xq_encode_bxq_nvfp4_cuda(const float* h_W, const float* h_curv, int M, int K, float scale2, uint8_t* h_out) {
+XQ_ENC_API int xq_encode_bxq_nvfp4_cuda(const float* h_W, const float* h_curv, int M, int K, float scale2, uint8_t* h_out) {
   if (!h_W || !h_out || M <= 0 || K <= 0 || (K % 64) != 0) return -1;
   const int n_blocks = M * (K / 64);
-  float *d_W = nullptr, *d_c = nullptr;
-  uint8_t* d_out = nullptr;
-  cudaMalloc(&d_W, static_cast<size_t>(M) * K * sizeof(float));
-  cudaMemcpy(d_W, h_W, static_cast<size_t>(M) * K * sizeof(float), cudaMemcpyHostToDevice);
+  const size_t w_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
+  const size_t out_bytes = static_cast<size_t>(n_blocks) * 36;
+  xq::cuda_enc::DevBuf<float> d_W, d_c;
+  xq::cuda_enc::DevBuf<uint8_t> d_out;
+  if (!d_W.alloc(w_elems) || !d_out.alloc(out_bytes)) return -2;
+  if (!d_W.upload(h_W, w_elems)) return -3;
   if (h_curv) {
-    cudaMalloc(&d_c, static_cast<size_t>(M) * K * sizeof(float));
-    cudaMemcpy(d_c, h_curv, static_cast<size_t>(M) * K * sizeof(float), cudaMemcpyHostToDevice);
+    if (!d_c.alloc(w_elems)) return -2;
+    if (!d_c.upload(h_curv, w_elems)) return -3;
   }
-  cudaMalloc(&d_out, static_cast<size_t>(n_blocks) * 36);
   const int bs = 256, gs = (n_blocks + bs - 1) / bs;
-  xq::cuda_enc::k_encode_bxq_nvfp4<<<gs, bs>>>(d_W, d_c, n_blocks, scale2, d_out);
-  const cudaError_t err = cudaDeviceSynchronize();
-  if (err == cudaSuccess) cudaMemcpy(h_out, d_out, static_cast<size_t>(n_blocks) * 36, cudaMemcpyDeviceToHost);
-  cudaFree(d_W); if (d_c) cudaFree(d_c); cudaFree(d_out);
-  return (err == cudaSuccess) ? 0 : -3;
+  xq::cuda_enc::k_encode_bxq_nvfp4<<<gs, bs>>>(d_W.ptr, d_c.ptr, n_blocks, scale2, d_out.ptr);
+  if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return -3;
+  return d_out.download(h_out, out_bytes) ? 0 : -3;
 }
 
-int xq_encode_bxq_mxfp6_cuda(const float* h_W, const float* h_curv, int M, int K, uint8_t* h_out) {
+XQ_ENC_API int xq_encode_bxq_mxfp6_cuda(const float* h_W, const float* h_curv, int M, int K, uint8_t* h_out) {
   if (!h_W || !h_out || M <= 0 || K <= 0 || (K % 32) != 0) return -1;
   const int n_blocks = M * (K / 32);
-  float *d_W = nullptr, *d_c = nullptr;
-  uint8_t* d_out = nullptr;
-  cudaMalloc(&d_W, static_cast<size_t>(M) * K * sizeof(float));
-  cudaMemcpy(d_W, h_W, static_cast<size_t>(M) * K * sizeof(float), cudaMemcpyHostToDevice);
+  const size_t w_elems = static_cast<size_t>(M) * static_cast<size_t>(K);
+  const size_t out_bytes = static_cast<size_t>(n_blocks) * 25;
+  xq::cuda_enc::DevBuf<float> d_W, d_c;
+  xq::cuda_enc::DevBuf<uint8_t> d_out;
+  if (!d_W.alloc(w_elems) || !d_out.alloc(out_bytes)) return -2;
+  if (!d_W.upload(h_W, w_elems)) return -3;
   if (h_curv) {
-    cudaMalloc(&d_c, static_cast<size_t>(M) * K * sizeof(float));
-    cudaMemcpy(d_c, h_curv, static_cast<size_t>(M) * K * sizeof(float), cudaMemcpyHostToDevice);
+    if (!d_c.alloc(w_elems)) return -2;
+    if (!d_c.upload(h_curv, w_elems)) return -3;
   }
-  cudaMalloc(&d_out, static_cast<size_t>(n_blocks) * 25);
   const int bs = 256, gs = (n_blocks + bs - 1) / bs;
-  xq::cuda_enc::k_encode_bxq_mxfp6<<<gs, bs>>>(d_W, d_c, n_blocks, d_out);
-  const cudaError_t err = cudaDeviceSynchronize();
-  if (err == cudaSuccess) cudaMemcpy(h_out, d_out, static_cast<size_t>(n_blocks) * 25, cudaMemcpyDeviceToHost);
-  cudaFree(d_W); if (d_c) cudaFree(d_c); cudaFree(d_out);
-  return (err == cudaSuccess) ? 0 : -3;
+  xq::cuda_enc::k_encode_bxq_mxfp6<<<gs, bs>>>(d_W.ptr, d_c.ptr, n_blocks, d_out.ptr);
+  if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return -3;
+  return d_out.download(h_out, out_bytes) ? 0 : -3;
 }
 
-int xq_forge_v2_block128_cuda_device(const float* d_W, const float* d_M4, const float* d_Gupd, const float* d_hdiag,
-                                     int M, int tier_idx, int n_scales,
-                                     float* d_Qint, float* d_sc, float* d_Q, uint8_t* d_out_blocks) {
+XQ_ENC_API int xq_forge_v2_block128_cuda_device(const float* d_W, const float* d_M4, const float* d_Gupd, const float* d_hdiag,
+                                                int M, int tier_idx, int n_scales,
+                                                float* d_Qint, float* d_sc, float* d_Q, uint8_t* d_out_blocks) {
   if (!d_W || !d_M4 || !d_Gupd || !d_hdiag || M <= 0 || tier_idx < 0 || tier_idx >= xq::kNumTrellisTiers) return -1;
   xq::cuda_enc::launch_forge_v2_block128(tier_idx, d_W, d_M4, d_Gupd, d_hdiag, M, n_scales, d_Qint, d_sc, d_Q, d_out_blocks);
   return (cudaGetLastError() == cudaSuccess) ? 0 : -3;
 }
 
-int xq_forge_v2_block128_cuda(const float* h_W, const float* h_M4, const float* h_Gupd, const float* h_hdiag,
-                              int M, int tier_idx, int n_scales,
-                              float* h_Qint, float* h_sc, float* h_Q, uint8_t* h_out_blocks) {
+XQ_ENC_API int xq_forge_v2_block128_cuda(const float* h_W, const float* h_M4, const float* h_Gupd, const float* h_hdiag,
+                                         int M, int tier_idx, int n_scales,
+                                         float* h_Qint, float* h_sc, float* h_Q, uint8_t* h_out_blocks) {
   if (!h_W || !h_M4 || !h_Gupd || !h_hdiag || M <= 0 || tier_idx < 0 || tier_idx >= xq::kNumTrellisTiers) return -1;
   const int bb = xq::vxq::block_bytes_128(tier_idx, xq::ScaleMode::Blk128F16);
-  float *d_W = nullptr, *d_M4 = nullptr, *d_G = nullptr, *d_h = nullptr;
-  float *d_Qi = nullptr, *d_sc = nullptr, *d_Q = nullptr;
-  uint8_t* d_blk = nullptr;
-  cudaMalloc(&d_W, static_cast<size_t>(M) * 128 * sizeof(float));
-  cudaMalloc(&d_M4, 32 * 10 * sizeof(float));
-  cudaMalloc(&d_G, 128 * 128 * sizeof(float));
-  cudaMalloc(&d_h, 128 * sizeof(float));
-  cudaMemcpy(d_W, h_W, static_cast<size_t>(M) * 128 * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_M4, h_M4, 32 * 10 * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_G, h_Gupd, 128 * 128 * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_h, h_hdiag, 128 * sizeof(float), cudaMemcpyHostToDevice);
-  if (h_Qint) cudaMalloc(&d_Qi, static_cast<size_t>(M) * 128 * sizeof(float));
-  if (h_sc) cudaMalloc(&d_sc, static_cast<size_t>(M) * sizeof(float));
-  if (h_Q) cudaMalloc(&d_Q, static_cast<size_t>(M) * 128 * sizeof(float));
-  if (h_out_blocks) cudaMalloc(&d_blk, static_cast<size_t>(M) * bb);
-  xq::cuda_enc::launch_forge_v2_block128(tier_idx, d_W, d_M4, d_G, d_h, M, n_scales, d_Qi, d_sc, d_Q, d_blk);
-  const cudaError_t err = cudaDeviceSynchronize();
-  if (err == cudaSuccess) {
-    if (h_Qint) cudaMemcpy(h_Qint, d_Qi, static_cast<size_t>(M) * 128 * sizeof(float), cudaMemcpyDeviceToHost);
-    if (h_sc) cudaMemcpy(h_sc, d_sc, static_cast<size_t>(M) * sizeof(float), cudaMemcpyDeviceToHost);
-    if (h_Q) cudaMemcpy(h_Q, d_Q, static_cast<size_t>(M) * 128 * sizeof(float), cudaMemcpyDeviceToHost);
-    if (h_out_blocks) cudaMemcpy(h_out_blocks, d_blk, static_cast<size_t>(M) * bb, cudaMemcpyDeviceToHost);
-  }
-  cudaFree(d_W); cudaFree(d_M4); cudaFree(d_G); cudaFree(d_h);
-  if (d_Qi) cudaFree(d_Qi);
-  if (d_sc) cudaFree(d_sc);
-  if (d_Q) cudaFree(d_Q);
-  if (d_blk) cudaFree(d_blk);
-  return (err == cudaSuccess) ? 0 : -3;
+  const size_t w_elems = static_cast<size_t>(M) * 128;
+  xq::cuda_enc::DevBuf<float> d_W, d_M4, d_G, d_h, d_Qi, d_sc, d_Q;
+  xq::cuda_enc::DevBuf<uint8_t> d_blk;
+  if (!d_W.alloc(w_elems) || !d_M4.alloc(32 * 10) || !d_G.alloc(128 * 128) || !d_h.alloc(128)) return -2;
+  if (!d_W.upload(h_W, w_elems) || !d_M4.upload(h_M4, 32 * 10) ||
+      !d_G.upload(h_Gupd, 128 * 128) || !d_h.upload(h_hdiag, 128)) return -3;
+  if (h_Qint && !d_Qi.alloc(w_elems)) return -2;
+  if (h_sc && !d_sc.alloc(static_cast<size_t>(M))) return -2;
+  if (h_Q && !d_Q.alloc(w_elems)) return -2;
+  if (h_out_blocks && !d_blk.alloc(static_cast<size_t>(M) * static_cast<size_t>(bb))) return -2;
+  xq::cuda_enc::launch_forge_v2_block128(tier_idx, d_W.ptr, d_M4.ptr, d_G.ptr, d_h.ptr, M, n_scales,
+                                         d_Qi.ptr, d_sc.ptr, d_Q.ptr, d_blk.ptr);
+  if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) return -3;
+  if (h_Qint && !d_Qi.download(h_Qint, w_elems)) return -3;
+  if (h_sc && !d_sc.download(h_sc, static_cast<size_t>(M))) return -3;
+  if (h_Q && !d_Q.download(h_Q, w_elems)) return -3;
+  if (h_out_blocks && !d_blk.download(h_out_blocks, static_cast<size_t>(M) * static_cast<size_t>(bb))) return -3;
+  return 0;
 }
 
-int xq_encode_txq_w16_cuda_device(const float* d_W, const float* d_sc, const float* d_h, int n_tiles, int kS,
-                                  uint32_t* d_tiles, float* d_Qint, float* d_Q) {
+XQ_ENC_API int xq_encode_txq_w16_cuda_device(const float* d_W, const float* d_sc, const float* d_h, int n_tiles, int kS,
+                                             uint32_t* d_tiles, float* d_Qint, float* d_Q) {
   if (!d_W || !d_sc || n_tiles <= 0 || kS < 3 || kS > 8) return -1;
   switch (kS) {
     case 3: return xq::cuda_enc::launch_encode_txq_w16_t<3>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
@@ -1577,40 +1649,56 @@ int xq_encode_txq_w16_cuda_device(const float* d_W, const float* d_sc, const flo
   }
 }
 
-int xq_encode_txq_w16_cuda(const float* h_W, const float* h_sc, const float* h_h, int n_tiles, int kS,
-                           uint32_t* h_tiles, float* h_Qint, float* h_Q) {
+XQ_ENC_API int xq_encode_txq_w16_cuda(const float* h_W, const float* h_sc, const float* h_h, int n_tiles, int kS,
+                                      uint32_t* h_tiles, float* h_Qint, float* h_Q) {
   if (!h_W || !h_sc || n_tiles <= 0 || kS < 3 || kS > 8) return -1;
-  const int n_words = xq::txq::txq_tile_words(kS);
-  float *d_W = nullptr, *d_sc = nullptr, *d_h = nullptr, *d_Qi = nullptr, *d_Q = nullptr;
-  uint32_t* d_t = nullptr;
-  cudaMalloc(&d_W, static_cast<size_t>(n_tiles) * 256 * sizeof(float));
-  cudaMalloc(&d_sc, static_cast<size_t>(n_tiles) * sizeof(float));
-  cudaMemcpy(d_W, h_W, static_cast<size_t>(n_tiles) * 256 * sizeof(float), cudaMemcpyHostToDevice);
-  cudaMemcpy(d_sc, h_sc, static_cast<size_t>(n_tiles) * sizeof(float), cudaMemcpyHostToDevice);
+  // Fail closed on non-finite host inputs so bitstreams never silently diverge from weights.
+  const size_t w_elems = static_cast<size_t>(n_tiles) * 256;
+  for (int t = 0; t < n_tiles; ++t) {
+    if (!std::isfinite(h_sc[t])) return -1;
+  }
+  for (size_t i = 0; i < w_elems; ++i) {
+    if (!std::isfinite(h_W[i])) return -1;
+  }
   if (h_h) {
-    cudaMalloc(&d_h, 256 * sizeof(float));
-    cudaMemcpy(d_h, h_h, 256 * sizeof(float), cudaMemcpyHostToDevice);
+    for (int i = 0; i < 256; ++i) {
+      if (!std::isfinite(h_h[i])) return -1;
+    }
   }
-  if (h_tiles) cudaMalloc(&d_t, static_cast<size_t>(n_tiles) * n_words * sizeof(uint32_t));
-  if (h_Qint) cudaMalloc(&d_Qi, static_cast<size_t>(n_tiles) * 256 * sizeof(float));
-  if (h_Q) cudaMalloc(&d_Q, static_cast<size_t>(n_tiles) * 256 * sizeof(float));
-  const int rc = xq_encode_txq_w16_cuda_device(d_W, d_sc, d_h, n_tiles, kS, d_t, d_Qi, d_Q);
-  const cudaError_t err = (rc == 0) ? cudaDeviceSynchronize() : cudaErrorUnknown;
-  if (rc == 0 && err == cudaSuccess) {
-    if (h_tiles) cudaMemcpy(h_tiles, d_t, static_cast<size_t>(n_tiles) * n_words * sizeof(uint32_t), cudaMemcpyDeviceToHost);
-    if (h_Qint) cudaMemcpy(h_Qint, d_Qi, static_cast<size_t>(n_tiles) * 256 * sizeof(float), cudaMemcpyDeviceToHost);
-    if (h_Q) cudaMemcpy(h_Q, d_Q, static_cast<size_t>(n_tiles) * 256 * sizeof(float), cudaMemcpyDeviceToHost);
+  const int n_words = xq::txq::txq_tile_words(kS);
+  const size_t t_words = static_cast<size_t>(n_tiles) * static_cast<size_t>(n_words);
+  xq::cuda_enc::DevBuf<float> d_W, d_sc, d_h, d_Qi, d_Q;
+  xq::cuda_enc::DevBuf<uint32_t> d_t;
+  if (!d_W.alloc(w_elems) || !d_sc.alloc(static_cast<size_t>(n_tiles))) return -2;
+  if (!d_W.upload(h_W, w_elems) || !d_sc.upload(h_sc, static_cast<size_t>(n_tiles))) return -3;
+  if (h_h) {
+    if (!d_h.alloc(256)) return -2;
+    if (!d_h.upload(h_h, 256)) return -3;
   }
-  cudaFree(d_W); cudaFree(d_sc);
-  if (d_h) cudaFree(d_h);
-  if (d_t) cudaFree(d_t);
-  if (d_Qi) cudaFree(d_Qi);
-  if (d_Q) cudaFree(d_Q);
-  return (rc == 0 && err == cudaSuccess) ? 0 : -3;
+  if (h_tiles && !d_t.alloc(t_words)) return -2;
+  if (h_Qint && !d_Qi.alloc(w_elems)) return -2;
+  if (h_Q && !d_Q.alloc(w_elems)) return -2;
+  const int rc = xq_encode_txq_w16_cuda_device(d_W.ptr, d_sc.ptr, d_h.ptr, n_tiles, kS, d_t.ptr, d_Qi.ptr, d_Q.ptr);
+  if (rc != 0) return rc;
+  if (h_tiles && !d_t.download(h_tiles, t_words)) return -3;
+  if (h_Qint && !d_Qi.download(h_Qint, w_elems)) return -3;
+  if (h_Q && !d_Q.download(h_Q, w_elems)) return -3;
+  return 0;
 }
 
-void xq_txq_release_workspace() {
-  xq::cuda_enc::g_txq_ws.release();
+XQ_ENC_API void xq_txq_release_workspace() {
+  int orig_dev = -1;
+  const bool had_dev = (cudaGetDevice(&orig_dev) == cudaSuccess);
+  for (int d = 0; d < xq::cuda_enc::kMaxTxqDevs; ++d) {
+    std::lock_guard<std::mutex> lock(xq::cuda_enc::g_txq_slots[d].mtx);
+    if (xq::cuda_enc::g_txq_slots[d].ws.has_allocs()) {
+      if (cudaSetDevice(d) == cudaSuccess) {
+        cudaStreamSynchronize(0);
+        xq::cuda_enc::g_txq_slots[d].ws.release();
+      }
+    }
+  }
+  if (had_dev && orig_dev >= 0) cudaSetDevice(orig_dev);
 }
 
 }  // extern "C"
@@ -1940,17 +2028,64 @@ int main() {
       float r6[32]; xq::bxq::decode_block_mxfp6_e2m3(out_6.data() + b * 25, r6);
       for (int i = 0; i < 32; ++i) if (!std::isfinite(r6[i])) edge_ok = false;
     }
-    std::vector<float> txq_edge(3 * 256, 0.0f), txq_sc = {0.0f, 1.0f, 1.0f};
-    txq_edge[256 + 0] = std::nanf("");
-    txq_edge[512 + 0] = std::numeric_limits<float>::infinity();
-    std::vector<uint32_t> txq_out(3 * xq::txq::txq_tile_words(4), 0xFFFFFFFFu);
-    std::vector<float> txq_q(3 * 256, 1.0f);
-    if (xq_encode_txq_w16_cuda(txq_edge.data(), txq_sc.data(), nullptr, 3, 4, txq_out.data(), nullptr, txq_q.data()) != 0)
-      edge_ok = false;
-    for (uint32_t w : txq_out) if (w != 0u) edge_ok = false;
-    for (float v : txq_q) if (v != 0.0f) edge_ok = false;
+    // Regression: RowF32 null row_scales must fail closed (-1), and zero block under positive row_scale must decode near 0 (never -21!)
+    {
+      std::vector<float> w_row(256, 0.0f);
+      for (int i = 128; i < 256; ++i) w_row[i] = 1.0f;
+      const int bb_r = xq::vxq::block_bytes_128(12, xq::ScaleMode::RowF32);
+      std::vector<uint8_t> out_r(2 * bb_r, 0u);
+      if (xq_encode_trellis_cuda(w_row.data(), 1, 256, 12, 0, 0, nullptr, 128, out_r.data()) != -1) edge_ok = false;
+      const float rs = 1.0f;
+      if (xq_encode_trellis_cuda(w_row.data(), 1, 256, 12, 0, 0, &rs, 128, out_r.data()) != 0) edge_ok = false;
+      float dec0[128];
+      xq::vxq::dequant_block128(12, out_r.data(), xq::ScaleMode::RowF32, rs, 128, dec0);
+      float max_z = 0.0f;
+      for (int i = 0; i < 128; ++i) max_z = std::max(max_z, std::fabs(dec0[i]));
+      if (!(max_z < 2.0f)) edge_ok = false;
+    }
+    // Regression: BXQ-NVFP4 all-underflow subblock (0.001f @ scale2=1.0) & Forge tiny 1e-7f must emit clean zeros (no UB)
+    {
+      std::vector<float> w_tiny64(64, 0.001f);
+      std::vector<uint8_t> g_t4(36, 0xAAu), c_t4(36, 0x55u);
+      if (xq_encode_bxq_nvfp4_cuda(w_tiny64.data(), nullptr, 1, 64, 1.0f, g_t4.data()) != 0) edge_ok = false;
+      xq::bxq::encode_block_nvfp4_hmultiscale(w_tiny64.data(), nullptr, 1.0f, c_t4.data());
+      if (g_t4 != c_t4) edge_ok = false;
+      for (uint8_t b : g_t4) if (b != 0u) edge_ok = false;
+
+      std::vector<float> w_tiny128(128, 1e-7f), m4_z(32 * 10, 0.0f), g_z(128 * 128, 0.0f), h_o(128, 1.0f);
+      for (int t = 0; t < 32; ++t) m4_z[t * 10 + 0] = m4_z[t * 10 + 1] = m4_z[t * 10 + 2] = m4_z[t * 10 + 3] = 1.0f;
+      float q_tiny[128], sc_tiny = 1.0f;
+      std::vector<uint8_t> b_tiny(xq::vxq::block_bytes_128(12, xq::ScaleMode::Blk128F16), 0xAAu);
+      if (xq_forge_v2_block128_cuda(w_tiny128.data(), m4_z.data(), g_z.data(), h_o.data(), 1, 12, 1,
+                                    nullptr, &sc_tiny, q_tiny, b_tiny.data()) != 0) edge_ok = false;
+      if (sc_tiny != 0.0f) edge_ok = false;
+      for (int i = 0; i < 128; ++i) if (q_tiny[i] != 0.0f) edge_ok = false;
+      for (uint8_t b : b_tiny) if (b != 0u) edge_ok = false;
+    }
+    // Regression: TXQ zero scale -> zeros, positive scale zero tile -> consistent ring near 0 (not -30!), NaN/Inf -> fail-closed (-1)
+    {
+      std::vector<float> txq_zero(2 * 256, 0.0f), txq_sc = {0.0f, 1.0f};
+      const int nw = xq::txq::txq_tile_words(4);
+      std::vector<uint32_t> txq_out(2 * nw, 0xFFFFFFFFu);
+      std::vector<float> txq_qi(2 * 256, 1.0f), txq_q(2 * 256, 1.0f);
+      if (xq_encode_txq_w16_cuda(txq_zero.data(), txq_sc.data(), nullptr, 2, 4, txq_out.data(), txq_qi.data(), txq_q.data()) != 0)
+        edge_ok = false;
+      for (int w = 0; w < nw; ++w) if (txq_out[w] != 0u) edge_ok = false;
+      for (int i = 0; i < 256; ++i) if (txq_q[i] != 0.0f) edge_ok = false;
+      int8_t dec_t1[256];
+      xq::txq::decode_txq_tile_s8(txq_out.data() + nw, 4, dec_t1);
+      for (int i = 0; i < 256; ++i) {
+        if (static_cast<float>(dec_t1[i]) != txq_qi[256 + i]) edge_ok = false;
+        if (std::fabs(txq_q[256 + i]) > 4.0f) edge_ok = false;
+      }
+      std::vector<float> txq_nan(256, 0.0f);
+      txq_nan[0] = std::nanf("");
+      const float sc1 = 1.0f;
+      if (xq_encode_txq_w16_cuda(txq_nan.data(), &sc1, nullptr, 1, 4, txq_out.data(), nullptr, nullptr) != -1)
+        edge_ok = false;
+    }
     xq_txq_release_workspace();
-    std::printf("  [%s] GPU fail-closed edge cases (all-zero, NaN, Inf, +-1e4, TXQ)\n", edge_ok ? "PASS" : "FAIL");
+    std::printf("  [%s] GPU fail-closed edge cases (all-zero, NaN, Inf, +-1e4, RowF32, underflow, TXQ)\n", edge_ok ? "PASS" : "FAIL");
     ok &= edge_ok;
   }
 

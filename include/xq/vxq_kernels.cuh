@@ -43,6 +43,7 @@ __device__ __forceinline__ void hmma_m8n8k4_f32(
 #else
   (void)c0; (void)c1; (void)c2; (void)c3; (void)c4; (void)c5; (void)c6; (void)c7;
   (void)a0; (void)a1; (void)b0; (void)b1;
+  __trap();
 #endif
 }
 
@@ -185,8 +186,8 @@ void k_vxq_hmma_batched(const uint8_t* __restrict__ W_tiles,
   const int r_lo = mt * 8 + 4 * hi + (sub4 & 1);
   const int r_hi = r_lo + 2;
   const int c_off = (sub4 & 2);
-  const float s_lo = (SM == ScaleMode::RowF32 && row_scales != nullptr) ? (2.0f * __ldg(row_scales + r_lo)) : 1.0f;
-  const float s_hi = (SM == ScaleMode::RowF32 && row_scales != nullptr) ? (2.0f * __ldg(row_scales + r_hi)) : 1.0f;
+  const float s_lo = (SM == ScaleMode::RowF32) ? (2.0f * (row_scales != nullptr ? __ldg(row_scales + r_lo) : 1.0f)) : 1.0f;
+  const float s_hi = (SM == ScaleMode::RowF32) ? (2.0f * (row_scales != nullptr ? __ldg(row_scales + r_hi) : 1.0f)) : 1.0f;
 
 #pragma unroll
   for (int nt = 0; nt < NTILES; ++nt) {
