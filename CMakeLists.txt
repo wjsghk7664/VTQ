@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(xq VERSION 2.2.0 LANGUAGES CXX)
+project(xq VERSION 3.0.0 LANGUAGES CXX)
 
 # Legacy VTQ 1.0/1.1 option defaults (only apply when explicit XQ_* option is unset):
 set(_xq_default_enable_cuda ON)
@@ -20,7 +20,7 @@ if(DEFINED VTQ_CUDA_ARCHS AND NOT "${VTQ_CUDA_ARCHS}" STREQUAL "")
 endif()
 
 option(XQ_ENABLE_CUDA "Build multi-architecture CUDA encoder shared libraries and GPU self-tests" ${_xq_default_enable_cuda})
-option(XQ_BUILD_TESTS "Build XQ v2.2 and legacy VTQ 1.0/1.1 verification tests" ${_xq_default_build_tests})
+option(XQ_BUILD_TESTS "Build XQ v3.0 and legacy VTQ 1.0/1.1 verification tests" ${_xq_default_build_tests})
 option(XQ_WERROR "Treat compiler warnings as errors" ${_xq_default_werror})
 
 set(XQ_CUDA_ARCHS "${_xq_default_cuda_archs}" CACHE STRING
@@ -106,7 +106,7 @@ if(XQ_ENABLE_CUDA)
     endif()
 
     if(MSVC)
-      list(APPEND _xq_cuda_flags -Xcompiler=/W4)
+      list(APPEND _xq_cuda_flags -Xcompiler=/W4 -Xcompiler=/utf-8)
       if(XQ_WERROR)
         list(APPEND _xq_cuda_flags -Xcompiler=/WX)
       endif()
@@ -117,7 +117,7 @@ if(XQ_ENABLE_CUDA)
       endif()
     endif()
 
-    # XQ v2.2 Multi-Architecture CUDA Encoder (`libxq_enc.so` / `xq_enc.dll`):
+    # XQ v3.0 Multi-Architecture CUDA Encoder (`libxq_enc.so` / `xq_enc.dll`):
     add_library(xq_enc SHARED src/xq_encoder_cuda.cu)
     target_link_libraries(xq_enc PUBLIC xq_headers)
     target_compile_options(xq_enc PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${_xq_cuda_flags}>)
@@ -151,7 +151,7 @@ if(XQ_BUILD_TESTS)
   add_executable(xq_host_test tests/xq_host_test.cpp)
   target_link_libraries(xq_host_test PRIVATE xq_headers)
   if(MSVC)
-    target_compile_options(xq_host_test PRIVATE /W4 $<$<BOOL:${XQ_WERROR}>:/WX>)
+    target_compile_options(xq_host_test PRIVATE /W4 /utf-8 $<$<BOOL:${XQ_WERROR}>:/WX>)
   else()
     target_compile_options(xq_host_test PRIVATE -O3 -Wall -Wextra -Wpedantic $<$<BOOL:${XQ_WERROR}>:-Werror>)
   endif()
@@ -160,7 +160,7 @@ if(XQ_BUILD_TESTS)
   add_executable(vtq_host_test tests/vtq_host_test.cpp)
   target_link_libraries(vtq_host_test PRIVATE xq_headers)
   if(MSVC)
-    target_compile_options(vtq_host_test PRIVATE /W4 $<$<BOOL:${XQ_WERROR}>:/WX>)
+    target_compile_options(vtq_host_test PRIVATE /W4 /utf-8 $<$<BOOL:${XQ_WERROR}>:/WX>)
   else()
     target_compile_options(vtq_host_test PRIVATE -O3 -Wall -Wextra -Wpedantic $<$<BOOL:${XQ_WERROR}>:-Werror>)
   endif()
@@ -199,7 +199,7 @@ if(XQ_BUILD_TESTS)
       add_test(
         NAME xq_shared_lib_symbols
         COMMAND ${Python3_EXECUTABLE} -c
-          "import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); syms = ['xq_encode_trellis_cuda','xq_encode_trellis_cuda_device','xq_encode_bxq_nvfp4_cuda','xq_encode_bxq_mxfp6_cuda','xq_forge_v2_block128_cuda_device','xq_forge_v2_block128_cuda','xq_encode_txq_w16_cuda_device','xq_encode_txq_w16_cuda','xq_txq_release_workspace']; [getattr(lib, s) for s in syms]; print('[PASS] Exported', len(syms), 'XQ C ABI symbols')"
+          "import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); syms = ['xq_encode_trellis_cuda','xq_encode_trellis_cuda_device','xq_encode_bxq_nvfp4_cuda','xq_encode_bxq_mxfp6_cuda','xq_forge_v2_block128_cuda_device','xq_forge_v2_block128_cuda','xq_encode_txq_w16_cuda_device','xq_encode_txq_w16_cuda','xq_encode_txq_w16_fisher_cuda_device','xq_encode_txq_w16_fisher_cuda','xq_txq_release_workspace']; [getattr(lib, s) for s in syms]; print('[PASS] Exported', len(syms), 'XQ C ABI symbols')"
           $<TARGET_FILE:xq_enc>
       )
     endif()

@@ -27,8 +27,9 @@ from typing import Callable, Iterable, List, Optional, Sequence, Tuple
 class E2EHealConfig:
     steps: int = 200
     grad_accum: int = 4
-    lr_scale: float = 2.0e-3
-    lr_norm: float = 1.0e-3
+    lr_scale: float = 1.5e-3
+    lr_norm: float = 2.0e-3
+    prox_lambda: float = 5.0e-3
     warmup_steps: int = 16
     min_gain: float = 0.50
     max_gain: float = 1.50
@@ -216,6 +217,36 @@ def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs, inclu
     return kl.mean()
 
 
+def compute_ear_and_top1(student_logits, teacher_indices, teacher_probs):
+    """
+    Compute exact Expected Acceptance Rate (`EAR = sum_v min(P_T(v), P_S(v))` including aggregated
+    non-Top-K tail mass) and Top-1 teacher-agreement rate in `[0, 1]`.
+
+    `EAR` measures exact speculative-decoding / sampling distribution overlap (`1.0` = identical).
+    """
+    torch = _require_torch()
+    with torch.no_grad():
+        p_t = teacher_probs.float()
+        if not torch.isfinite(p_t).all() or (p_t < 0.0).any():
+            raise ValueError("teacher_probs must be finite and non-negative")
+        p_sum = p_t.sum(dim=-1)
+        if (p_sum <= 0.0).any() or (p_sum > 1.0 + 1e-4).any():
+            raise ValueError("teacher_probs per-token sum must lie in (0, 1]")
+        p_t = p_t / p_sum.clamp_min(1.0).unsqueeze(-1)
+
+        logits_f = student_logits.float()
+        idx = teacher_indices.long()
+        log_z = torch.logsumexp(logits_f, dim=-1, keepdim=True)
+        ps_top = torch.exp(torch.gather(logits_f, -1, idx) - log_z)
+
+        pt_rest = (1.0 - p_t.sum(dim=-1)).clamp_min(0.0)
+        ps_rest = (1.0 - ps_top.sum(dim=-1).clamp_max(1.0)).clamp_min(0.0)
+        ear = (torch.minimum(p_t, ps_top).sum(dim=-1) + torch.minimum(pt_rest, ps_rest)).mean()
+        teacher_top1 = torch.gather(idx, -1, torch.argmax(p_t, dim=-1, keepdim=True)).squeeze(-1)
+        top1 = (torch.argmax(logits_f, dim=-1) == teacher_top1).float().mean()
+        return float(ear.item()), float(top1.item())
+
+
 def heal_e2e_forward_kl(
     scale_params: Iterable,
     norm_params: Iterable,
@@ -325,6 +356,14 @@ def heal_e2e_forward_kl(
             opt.zero_grad(set_to_none=True)
             scaler.update()
             continue
+
+        if cfg.prox_lambda > 0.0:
+            # Exact OOD-regularized Proximal L2 Anchor toward identity gain=1.0 (0 extra autograd memory!)
+            prox_coeff = 2.0 * float(cfg.prox_lambda) / float(max(1, len(all_params)))
+            with torch.no_grad():
+                for p in all_params:
+                    if p.grad is not None:
+                        p.grad.add_(p.data - 1.0, alpha=prox_coeff)
 
         torch.nn.utils.clip_grad_norm_(all_params, cfg.max_grad_norm)
         scaler.step(opt)

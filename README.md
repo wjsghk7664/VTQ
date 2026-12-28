@@ -1,16 +1,16 @@
-# XQ (Xceed Quantization) v2.2
+# XQ (Xceed Quantization) v3.0
 
 **English** | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
 **Architecture-Specialized Quantization Suite for NVIDIA GPUs (`sm_70` – `sm_120a` / `sm_103a`) & AVX2 / AVX-VNNI / AVX-512 CPUs.**
 
-Normative binary & mathematical specification: [`FORMAT.md`](FORMAT.md) ([한국어](FORMAT.ko.md) · [简体中文](FORMAT.zh-CN.md) · [日本語](FORMAT.ja.md))
+Normative binary & mathematical specification (100% wire-compatible with v2.2): [`FORMAT.md`](FORMAT.md) ([한국어](FORMAT.ko.md) · [简体中文](FORMAT.zh-CN.md) · [日本語](FORMAT.ja.md))
 
 ---
 
 ## 1. Design Philosophy
 
-Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR bandwidth, INT32 vs. FP32 ALU issue ratio, Tensor Core input formats (`FP16`, `INT8`, `FP8`, `NVFP4`, `MXFP4`, `MXFP6`, `MXFP8`), SMEM ceilings (`64–227 KiB`), and consumer `accF32` fuse limits. **XQ v2.2** separates quantization into **architecture-specialized wire & kernel families** backed by **0-LUT algebraic trellis cores**, **`XQ-Forge v2`**, a **40-GPU Real-Silicon Atlas dispatcher**, and a portable **`xq_manifest.json`** descriptor:
+Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR bandwidth, INT32 vs. FP32 ALU issue ratio, Tensor Core input formats (`FP16`, `INT8`, `FP8`, `NVFP4`, `MXFP4`, `MXFP6`, `MXFP8`), SMEM ceilings (`64–227 KiB`), and consumer `accF32` fuse limits. **XQ v3.0** (100% wire-compatible with v2.2) separates quantization into **architecture-specialized wire & kernel families** backed by **0-LUT algebraic trellis cores**, **`XQ-Forge v3.0`**, a **40-GPU Real-Silicon Atlas dispatcher**, and a portable **`xq_manifest.json`** descriptor:
 
 - **Ultra-Lean 0-`rotr` Algebraic Trellis Core (`VXQ v2.1` & `ATXQ v2`, `3.5–6.0 bpw` primary)**:
   - `Q2` (`1-IMAD`): `A = x * K0(phase); cv = A - 15 * ((A >> 4) & 0x0F0F0F0F)` → `[0..30]`, exact integer midpoint `15`, **`1.25 op/wt`** (`0.75 INT32 op/wt`).
@@ -31,8 +31,9 @@ Every GPU microarchitecture has a distinct hardware bottleneck across HBM/GDDR b
 - **Unbiased KV-Cache Quantization (`XQ-KV`)**:
   - `head_dim = 128`: Streaming rotated Group-32 INT4 Keys (`R_128`, **`80 B`** vs. `256 B` FP16 = **`-68.8%` KV VRAM**, recommended) and unbiased `H_128` + `NVFP4` + `1-bit` Rademacher QJL Keys (`92 B`).
   - `head_dim = 256`: Orthonormal `H_256` Hadamard rotation + `NVFP4` (`16`-elem `UE4M3`) + `1-bit` Rademacher QJL residual (`180 B`), always keeping exact `FP32`/`FP16` Queries.
-- **Shared Calibration & Healing (`XQ-Forge v2`)**:
-  - **Exact In-Block 128-Col Causal Step-4 Sliding-Window Lookahead-4 LDLQ-Viterbi** (`xq_forge_v2_block128_cuda`) under exact `4×4` quadratic Hessian blocks `M4` + multi-scale grid search (`n_scales=3`), plus **`+0 B` Joint All-Block-Scale Exact Hessian Re-Solve** (`heal_block_scales_joint_hessian`) with Marcenko-Pastur damping (`damp=0.05` for finite calibration rank) — zero wire-format change.
+- **Shared Calibration & Healing (`XQ-Forge v3.0`, `+0 B` wire overhead)**:
+  - **Fisher-Weighted `W=16` Viterbi CUDA Encoder** (`xq_encode_txq_w16_fisher_cuda`, `make_fisher_row_weights`): per-row Fisher-weighted tile DP (`+0 B` wire cost), exact reverse-Cholesky LDLQ (`reverse_cholesky_ldlq_factors`), and **72-Block Engine-Fused Mixed-Bit Allocator** (`allocate_fused_group_budget`, sharing one tier across `{Q,K,V,O}` and `{Gate,Up,Down}` to preserve full packed-QKV/GateUp CUDA Graph speed).
+  - **Exact In-Block 128-Col Causal Step-4 Sliding-Window Lookahead-4 LDLQ-Viterbi** (`xq_forge_v2_block128_cuda`) under exact `4×4` quadratic Hessian blocks `M4` + multi-scale grid search (`n_scales=3`), **`+0 B` Joint All-Block-Scale Exact Hessian Re-Solve** (`heal_block_scales_joint_hessian`), and **Proximal-Anchored E2E Forward-KL Healing** (`prox_lambda=5e-3`, `compute_ear_and_top1`) eliminating OOD drift across code/English/Korean domains (`-59.4%` to `-65.8%` OOD-AVG KL vs. v2.2).
 - **100% Legacy Compatibility (`VXQ v1` / `VTQ 1.0`)**:
   - `include/vtq/vtq.h`, `python/vtq_codec.py`, and `libvtq_enc.so` preserve full bit-exact compatibility with existing `VTQ 1.0` (`GGUF 64..69`) artifacts.
 
@@ -159,11 +160,37 @@ Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quanti
 | **`TXQ_T2.0`** (`PRMT` `W=8/SK=3`) | `2.86 GiB` | **`141.96`** / `141.76` (`1.77×`) | **`191.36 tok/s`** (`1.60×`) | `3,610.2 / 2,495.2 / 1,812.1 tok/s` | `535.92 tok/s` (`429.64`, `54.9 ms`, `2.56×`) |
 | **`VXQ_T4F` Full** (`VXQ_T4F` head) | `4.00 GiB` | **`141.92 tok/s`** (`>95%` HBM2) | — | — | **`1,024.80 tok/s`** (`759.28`) |
 
+#### D. `XQ v3.0` + `XQ-Forge v3.0`: 0%-Overlap 4-Split OOD Quality & Single-V100 Runtime Breakthrough (`Qwen3-8B`)
+
+Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) strictly on disjoint balanced multi-domain chunks (0% overlap with `wt_test`, `ood_code`, `ood_en`, and `ood_ko`; Teacher `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH body comparison):
+
+| Configuration (`Qwen3-8B`) | Eff. `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL (vs. v2.2)** | **OOD-AVG EAR** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wave 4 v2.2 `VXQ_T2.0` (baseline) | `2.125` | `10.481 / 0.1904` | — | — | — | `0.4716` | `0.7788` |
+| Wave 4 v2.2 `TXQ_T2.0` (baseline) | `2.008` | `10.635 / 0.1955` | — | — | — | `0.4690` | `0.7827` |
+| Wave 4 v2.2 `TXQ_T2.5` (baseline) | `2.508` | `10.071 / 0.1050` | — | — | — | `0.2469` | `0.8514` |
+| Wave 4 v2.2 `TXQ_T3.0` (baseline) | `3.008` | `9.835 / 0.0602` | — | — | — | `0.1382` | `0.8931` |
+| **`B8` `VXQ_T2.0` v3** (uniform) | `2.125` | `11.399 / 0.2775` | `3.717 / 0.2774 / 0.8619` | `8.899 / 0.2071 / 0.8625` | `6.342 / 0.0905 / 0.9095` | **`0.1917`** (`-59.4%`) | **`0.8780`** |
+| **`B1` `TXQ_2.0` v3** (uniform) | `2.008` | `11.223 / 0.2616` | `3.681 / 0.2633 / 0.8673` | `8.899 / 0.2002 / 0.8636` | `6.309 / 0.0883 / 0.9113` | **`0.1839`** (`-60.8%`) | **`0.8807`** |
+| **`B7` `TXQ_2.0` v3 Mixed** (`min_ks=3`) | `2.008` | `11.230 / 0.2570` | `3.669 / 0.2582 / 0.8701` | `8.898 / 0.1966 / 0.8669` | `6.352 / 0.0851 / 0.9131` | **`0.1800`** (`-61.6%`) | **`0.8834`** |
+| **`B10` 72-Block Fused Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`** (`-63.2%`) | **`0.8856`** |
+| **`B9` `TXQ_2.125` v3 Mixed** (`min_ks=4`) | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`** (`-65.8%`) | **`0.8904`** |
+
+**Live Single-V100 Runtime (`CUDAXceed`, `Tesla V100-SXM2-16GB`, 100% Full-VRAM, `sparkDash` `code_c1` & `code_c16`, Pure-AR `T=0.0`, `lossless=yes`, Best-of-3)**:
+
+| Configuration (`Qwen3-8B` + `VXQ_T4F` LMHead unless noted) | GGUF Size | `M=1` Decode | `C=16` Serve (`agg / pure_dec`, `TTFT`) | `4K / 16K / 32K` Pure Prefill |
+|---|---:|---:|---:|---:|
+| **`B8` `VXQ_T2.0` v3 + `VXQ_T4F` LMH** (uniform fused) | `2.640 GiB` | **`202.18 tok/s`** | **`1,012.76 / 1,161.38 tok/s`** (`20.7 ms`) | `3,594.2 / 2,509.2 / 1,823.4 tok/s` |
+| **`B10` 72-Block Fused Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | **`2.740 GiB`** | **`196.48 tok/s`** | **`964.12 / 1,130.07 tok/s`** (`20.0 ms`) | **`3,737.7 / 2,634.9 / 1,892.1 tok/s`** |
+| **`B10` 72-Block Fused Mixed-`VXQ` `2.25` + `Q8_0` LMH** | `3.057 GiB` | **`182.96 tok/s`** | **`842.44 / 964.48 tok/s`** (`20.3 ms`) | — |
+| **`B9` Mixed-`TXQ` `2.125` (5 tiers) + `VXQ_T4F` LMH** | `2.639 GiB` | **`145.49 tok/s`** | **`799.63 / 850.68 tok/s`** | `3,607.5 / 2,563.2 tok/s` (`4K / 16K`) |
+| **`B7` Mixed-`TXQ` `2.0` (6 tiers) + `VXQ_T4F` LMH** | `2.544 GiB` | **`141.54 tok/s`** | **`791.11 / 841.90 tok/s`** | `3,510.5 tok/s` (`4K`) |
+
 ---
 
 ## 4. Build & Quick Start
 
-### CMake (C++17 Headers, CUDA Encoder Shared Libraries, & Full 7-Suite CTest)
+### CMake (C++17 Headers, CUDA Encoder Shared Libraries, & Full 8-Suite CTest)
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -180,11 +207,12 @@ Run real-GPU verification on your CUDA device (includes `VXQ`/`ATXQ` 13-tier, `T
 ./build/vtq_enc_test 0
 ```
 
-### Python CLI & `XQ-Forge v2`
+### Python CLI & `XQ-Forge v3.0`
 
 ```bash
-# Run full codec + TXQ v1 + XQ-Forge v2 (joint scale healing, GPTAQ, allocator) self-test
+# Run full codec + TXQ v1 + XQ-Forge v3.0 (Fisher-Viterbi, 72-block fused allocator, LDLQ, Proximal KL) self-test
 PYTHONPATH=python python3 -m xq --self-test
+PYTHONPATH=python python3 tests/test_xq_v3.py -v
 
 # Inspect 40-GPU Real-Silicon Atlas dispatch policies
 PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
@@ -239,7 +267,7 @@ python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- 
 xq/
 ├── include/
 │   ├── xq/
-│   │   ├── xq.h             # Master v2.2 umbrella header & 40-GPU Silicon Atlas dispatch
+│   │   ├── xq.h             # Master v3.0 umbrella header & 40-GPU Silicon Atlas dispatch
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4, 13-tier table, 0x6000/0x4C00, Warp-Chained, FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1 (Volta sm_70 Quadpair, IDs 80..92)
 │   │   ├── vxq_kernels.cuh  # Production Volta sm_70 R=1 dp4a & R=8/16 0x6000 HMMA CUDA kernels
@@ -270,7 +298,8 @@ xq/
 ├── tests/
 │   ├── xq_host_test.cpp     # C++17 host & cross-language bit-exact verifier (incl. TXQ v1 & Atlas)
 │   ├── vtq_host_test.cpp    # Legacy VTQ 1.0/1.1 C++17 host verifier
-│   └── test_vtq_v11.py      # VTQ 1.1 direct HF converter & --auto-mixed-bpw verification suite
+│   ├── test_vtq_v11.py      # VTQ 1.1 direct HF converter & --auto-mixed-bpw verification suite
+│   └── test_xq_v3.py        # XQ-Forge v3.0 Fisher-Viterbi, fused allocator, LDLQ & EAR unit tests
 ├── FORMAT{,.ko,.zh-CN,.ja}.md
 ├── README{,.ko,.zh-CN,.ja}.md
 └── NOTICE / LICENSE
