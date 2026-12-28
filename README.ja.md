@@ -1,16 +1,16 @@
-# XQ (Xceed Quantization) v2.2
+# XQ (Xceed Quantization) v3.0
 
 [English](README.md) | [한국어](README.ko.md) | [简体中文](README.zh-CN.md) | **日本語**
 
 **NVIDIA GPU（`sm_70` – `sm_120a` / `sm_103a`）および AVX2 / AVX-VNNI / AVX-512 CPU 向けアーキテクチャ特化量子化スイート。**
 
-規範バイナリ・数理仕様書：[`FORMAT.ja.md`](FORMAT.ja.md)（[English](FORMAT.md) · [한국어](FORMAT.ko.md) · [简体中文](FORMAT.zh-CN.md)）
+規範バイナリ・数理仕様書（v2.2 と 100% ワイヤ互換）：[`FORMAT.ja.md`](FORMAT.ja.md)（[English](FORMAT.md) · [한국어](FORMAT.ko.md) · [简体中文](FORMAT.zh-CN.md)）
 
 ---
 
 ## 1. 設計思想
 
-各世代の GPU マイクロアーキテクチャは、HBM/GDDR 帯域幅、INT32 対 FP32 ALU 発行比率、Tensor Core 入力形式（`FP16`、`INT8`、`FP8`、`NVFP4`、`MXFP4`、`MXFP6`、`MXFP8`）、SMEM 上限（`64–227 KiB`）、コンシューマ `accF32` ヒューズ制限において異なる物理ボトルネックを持ちます。**XQ v2.2** は、**0-LUT 代数トレリスコア**、**`XQ-Forge v2`**、**40-GPU 実機シリコン・アトラス・ディスパッチャ**、可搬な **`xq_manifest.json`** 記述子の上に、**アーキテクチャ特化のワイヤ形式・カーネル群**を分離設計しています：
+各世代の GPU マイクロアーキテクチャは、HBM/GDDR 帯域幅、INT32 対 FP32 ALU 発行比率、Tensor Core 入力形式（`FP16`、`INT8`、`FP8`、`NVFP4`、`MXFP4`、`MXFP6`、`MXFP8`）、SMEM 上限（`64–227 KiB`）、コンシューマ `accF32` ヒューズ制限において異なる物理ボトルネックを持ちます。**XQ v3.0**（v2.2 と 100% ワイヤ互換）は、**0-LUT 代数トレリスコア**、**`XQ-Forge v3.0`**、**40-GPU 実機シリコン・アトラス・ディスパッチャ**、可搬な **`xq_manifest.json`** 記述子の上に、**アーキテクチャ特化のワイヤ形式・カーネル群**を分離設計しています：
 
 - **超軽量 0-`rotr` 代数トレリスコア（`VXQ v2.1` & `ATXQ v2`、`3.5–6.0 bpw` 主力）**：
   - `Q2`（`1-IMAD`）：`A = x * K0(phase); cv = A - 15 * ((A >> 4) & 0x0F0F0F0F)` → `[0..30]`、厳密整数中央値 `15`、**`1.25 op/wt`**（`0.75 INT32 op/wt`）。
@@ -31,8 +31,9 @@
 - **不偏 KV キャッシュ量子化（`XQ-KV`）**：
   - `head_dim = 128`：ストリーミング回転 Group-32 INT4 Key（`R_128`、**`80 B`** 対 `256 B` FP16 = **`-68.8%` KV VRAM**、推奨）および不偏 `H_128` + `NVFP4` + `1-bit` ラデマッハー QJL Key（`92 B`）。
   - `head_dim = 256`：直交 `H_256` アダマール回転 + `NVFP4`（`16` 要素 `UE4M3`）+ `1-bit` ラデマッハー QJL 残差（`180 B`）、Query は常に厳密な `FP32`/`FP16` を保持。
-- **共通キャリブレーション・ヒーリングエンジン（`XQ-Forge v2`）**：
-  - **ブロック内 128 列因果 Step-4 スライディングウィンドウ Lookahead-4 LDLQ-ビタビ**（`xq_forge_v2_block128_cuda`：厳密な `4×4` 二次ヘシアンブロック `M4` + マルチスケール探索 `n_scales=3`）および有限校正ランク向けマルチェンコ・パスツール減衰（`damp=0.05`）付き **`+0 B` 全ブロックスケール連立ヘシアン再求解**（`heal_block_scales_joint_hessian`）をワイヤ形式変更ゼロで適用します。
+- **共通キャリブレーション・ヒーリングエンジン（`XQ-Forge v3.0`、ワイヤ追加 `+0 B`）**：
+  - **Fisher 重み付き `W=16` ビタビ CUDA エンコーダ**（`xq_encode_txq_w16_fisher_cuda`、`make_fisher_row_weights`）：行別 Fisher 重み付きタイル DP（`+0 B` ワイヤ）、厳密逆コレスキー LDLQ（`reverse_cholesky_ldlq_factors`）、および **72 ブロック融合混合ビット割当器**（`allocate_fused_group_budget`、`{Q,K,V,O}`・`{Gate,Up,Down}` 群内で同一ティアを共有しパック QKV/GateUp CUDA Graph フル速度を維持）。
+  - **ブロック内 128 列因果 Step-4 スライディングウィンドウ Lookahead-4 LDLQ-ビタビ**（`xq_forge_v2_block128_cuda`：厳密な `4×4` 二次ヘシアンブロック `M4` + マルチスケール探索 `n_scales=3`）、**`+0 B` 全ブロックスケール連立ヘシアン再求解**（`heal_block_scales_joint_hessian`）、および **Proximal アンカー E2E Forward-KL ヒーリング**（`prox_lambda=5e-3`、`compute_ear_and_top1`）によりコード・英語・韓国語の OOD ドリフトを抑制します（v2.2 比 OOD-AVG KL `-59.4%`〜`-65.8%`）。
 - **100% レガシー互換性（`VXQ v1` / `VTQ 1.0`）**：
   - `include/vtq/vtq.h`、`python/vtq_codec.py`、`libvtq_enc.so` により既存の `VTQ 1.0`（`GGUF 64..69`）資産とビット完全互換を維持します。
 
@@ -159,11 +160,37 @@
 | **`TXQ_T2.0`**（`PRMT` `W=8/SK=3`） | `2.86 GiB` | **`141.96`** / `141.76`（`1.77×`） | **`191.36 tok/s`**（`1.60×`） | `3,610.2 / 2,495.2 / 1,812.1 tok/s` | `535.92 tok/s`（`429.64`、`54.9 ms`、`2.56×`） |
 | **`VXQ_T4F` Full**（`VXQ_T4F` ヘッド） | `4.00 GiB` | **`141.92 tok/s`**（HBM2 `>95%`） | — | — | **`1,024.80 tok/s`**（`759.28`） |
 
+#### D. `XQ v3.0` + `XQ-Forge v3.0`：非重複 4 分割 OOD 品質および単一 V100 ランタイム突破（`Qwen3-8B`）
+
+`wt_test`・`ood_code`・`ood_en`・`ood_ko` の 4 テスト分割と重複 0% のバランス多領域チャンクのみで校正および `200` 歩 Proximal Forward-KL ヒーリング（`prox_lambda=5e-3`）を実施（教師 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`、`Q8_0` LMH 本体同条件比較；`KL` および `EAR` はスパース教師 `Top-64 + 集約残余テール` 基準で算出し、`EAR` は Top-64 + 集約テール上界）：
+
+| 構成（`Qwen3-8B`） | 実効 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL（v2.2 比）** | **OOD-AVG EAR** |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Wave 4 v2.2 `VXQ_T2.0`（基準） | `2.125` | `10.481 / 0.1904` | — | — | — | `0.4716` | `0.7788` |
+| Wave 4 v2.2 `TXQ_T2.0`（基準） | `2.008` | `10.635 / 0.1955` | — | — | — | `0.4690` | `0.7827` |
+| Wave 4 v2.2 `TXQ_T2.5`（基準） | `2.508` | `10.071 / 0.1050` | — | — | — | `0.2469` | `0.8514` |
+| Wave 4 v2.2 `TXQ_T3.0`（基準） | `3.008` | `9.835 / 0.0602` | — | — | — | `0.1382` | `0.8931` |
+| **`B8` `VXQ_T2.0` v3**（均一） | `2.125` | `11.399 / 0.2775` | `3.717 / 0.2774 / 0.8619` | `8.899 / 0.2071 / 0.8625` | `6.342 / 0.0905 / 0.9095` | **`0.1917`**（`-59.4%`） | **`0.8780`** |
+| **`B1` `TXQ_2.0` v3**（均一） | `2.008` | `11.223 / 0.2616` | `3.681 / 0.2633 / 0.8673` | `8.899 / 0.2002 / 0.8636` | `6.309 / 0.0883 / 0.9113` | **`0.1839`**（`-60.8%`） | **`0.8807`** |
+| **`B7` `TXQ_2.0` v3 混合**（`min_ks=3`） | `2.008` | `11.230 / 0.2570` | `3.669 / 0.2582 / 0.8701` | `8.898 / 0.1966 / 0.8669` | `6.352 / 0.0851 / 0.9131` | **`0.1800`**（`-61.6%`） | **`0.8834`** |
+| **`B10` 72 ブロック融合 Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`**（`-63.2%`） | **`0.8856`** |
+| **`B9` `TXQ_2.125` v3 混合**（`min_ks=4`） | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`**（`-65.8%`） | **`0.8904`** |
+
+**単一 V100 実機ランタイム（`CUDAXceed`、`Tesla V100-SXM2-16GB`、100% Full-VRAM、`sparkDash` `code_c1` & `code_c16`、純 AR `T=0.0`、`lossless=yes`、Best-of-3）**：
+
+| 構成（`Qwen3-8B` + 別記以外は `VXQ_T4F` LMHead） | GGUF 容量 | `M=1` デコード | `C=16` サービング（`agg / pure_dec`、`TTFT`） | `4K / 16K / 32K` 純プリフィル |
+|---|---:|---:|---:|---:|
+| **`B8` `VXQ_T2.0` v3 + `VXQ_T4F` LMH**（均一融合） | `2.640 GiB` | **`202.18 tok/s`** | **`1,012.76 / 1,161.38 tok/s`**（`20.7 ms`） | `3,594.2 / 2,509.2 / 1,823.4 tok/s` |
+| **`B10` 72 ブロック融合 Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | **`2.740 GiB`** | **`196.48 tok/s`** | **`964.12 / 1,130.07 tok/s`**（`20.0 ms`） | **`3,737.7 / 2,634.9 / 1,892.1 tok/s`** |
+| **`B10` 72 ブロック融合 Mixed-`VXQ` `2.25` + `Q8_0` LMH** | `3.057 GiB` | **`182.96 tok/s`** | **`842.44 / 964.48 tok/s`**（`20.3 ms`） | — |
+| **`B9` Mixed-`TXQ` `2.125`（5 ティア）+ `VXQ_T4F` LMH** | `2.639 GiB` | **`145.49 tok/s`** | **`799.63 / 850.68 tok/s`** | `3,607.5 / 2,563.2 tok/s`（`4K / 16K`） |
+| **`B7` Mixed-`TXQ` `2.0`（6 ティア）+ `VXQ_T4F` LMH** | `2.544 GiB` | **`141.54 tok/s`** | **`791.11 / 841.90 tok/s`** | `3,510.5 tok/s`（`4K`） |
+
 ---
 
 ## 4. ビルドとクイックスタート
 
-### CMake（C++17 ヘッダ、CUDA エンコーダ共有ライブラリ、全 7 種の CTest）
+### CMake（C++17 ヘッダ、CUDA エンコーダ共有ライブラリ、全 8 種の CTest）
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
@@ -180,11 +207,12 @@ CUDA デバイス上での実機 GPU 検証（`VXQ`/`ATXQ` 13 ティア、`TXQ v
 ./build/vtq_enc_test 0
 ```
 
-### Python CLI および `XQ-Forge v2`
+### Python CLI および `XQ-Forge v3.0`
 
 ```bash
-# 全コーデック + TXQ v1 + XQ-Forge v2（連立スケール修復、GPTAQ、割当器）セルフテスト実行
+# 全コーデック + TXQ v1 + XQ-Forge v3.0（Fisher ビタビ、72 ブロック融合割当器、LDLQ、Proximal KL）セルフテスト実行
 PYTHONPATH=python python3 -m xq --self-test
+PYTHONPATH=python python3 tests/test_xq_v3.py -v
 
 # 40-GPU 実機シリコン・アトラス・ディスパッチ方針の確認
 PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
@@ -239,7 +267,7 @@ python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- 
 xq/
 ├── include/
 │   ├── xq/
-│   │   ├── xq.h             # v2.2 マスター統合ヘッダおよび 40-GPU シリコン・アトラス・ディスパッチ
+│   │   ├── xq.h             # v3.0 マスター統合ヘッダおよび 40-GPU シリコン・アトラス・ディスパッチ
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4、13 ティア表、0x6000/0x4C00、Warp-Chained、FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1（Volta sm_70 Quadpair、ID 80..92）
 │   │   ├── vxq_kernels.cuh  # 本番 Volta sm_70 R=1 dp4a および R=8/16 0x6000 HMMA CUDA カーネル
@@ -270,7 +298,8 @@ xq/
 ├── tests/
 │   ├── xq_host_test.cpp     # C++17 ホストおよびクロス言語ビット完全一致検証器（TXQ v1・アトラス含む）
 │   ├── vtq_host_test.cpp    # レガシー VTQ 1.0/1.1 C++17 ホスト検証器
-│   └── test_vtq_v11.py      # VTQ 1.1 直接 HF コンバータおよび --auto-mixed-bpw 検証スイート
+│   ├── test_vtq_v11.py      # VTQ 1.1 直接 HF コンバータおよび --auto-mixed-bpw 検証スイート
+│   └── test_xq_v3.py        # XQ-Forge v3.0 Fisher ビタビ・融合割当器・LDLQ・EAR ユニットテスト
 ├── FORMAT{,.ko,.zh-CN,.ja}.md
 ├── README{,.ko,.zh-CN,.ja}.md
 └── NOTICE / LICENSE

@@ -1,5 +1,5 @@
 # xq/python/xq/__init__.py
-"""XQ (Xceed Quantization) v2.1 — Architecture-Specialized Quantization Suite & XQ-Forge."""
+"""XQ (Xceed Quantization) v3.0 — Architecture-Specialized Quantization Suite & XQ-Forge v3.0."""
 
 from .codecs import (
     TRELLIS_TIERS,
@@ -39,7 +39,7 @@ from .codecs import (
 from .manifest import XQManifest, XQTensorEntry
 from . import forge
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"
 
 __all__ = [
     "__version__",

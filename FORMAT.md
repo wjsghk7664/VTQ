@@ -1,4 +1,4 @@
-# XQ v2.2 Binary Format Specification
+# XQ v3.0 Binary Format Specification (100% Wire-Compatible with v2.2)
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="FORMAT.ko.md">한국어</a> &nbsp;|&nbsp; <a href="FORMAT.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="FORMAT.ja.md">日本語</a>
@@ -8,7 +8,7 @@
 
 ## 1. Codec Family Registry
 
-**XQ (Xceed Quantization) v2.2** defines a unified, bit-exact, architecture-specialized quantization suite sharing a common calibration/healing engine (`XQ-Forge v2`) and a portable manifest (`xq_manifest.json`):
+**XQ (Xceed Quantization) v3.0** defines a unified, bit-exact, architecture-specialized quantization suite (100% wire-compatible with `v2.2`) sharing a common calibration/healing engine (`XQ-Forge v3.0`) and a portable manifest (`xq_manifest.json`):
 
 | Codec Family | Format IDs | Target Silicon | Core Primitive | Block / Super-Tile |
 |---|---|---|---|---|
@@ -162,13 +162,15 @@ For block size $N \in \{64, 128, 256\}$, $\tilde{w} = \frac{1}{\sqrt{N}} H_N (s_
 
 ---
 
-## 9. `XQ-Forge v2.2` Calibration, `+0 B` Healing Semantics, & Legacy `VTQ 1.0` Compatibility
+## 9. `XQ-Forge v3.0` Calibration, `+0 B` Proximal Healing Semantics, & Legacy `VTQ 1.0` Compatibility
 
-- **`XQ-Forge v2.2` Stage 1 — Curvature-Ordered Layer Solver (`gptaq_layer_solve(block_size=16|128, asym_alpha=0.25, actorder=True)` + `xq_forge_v2_block128_cuda`)**:
-  - Sorts blocks (`block_size=16` for `TXQ`, `block_size=128` for `VXQ`/`ATXQ`) in descending diagonal Hessian energy (Block-ActOrder) and executes exact Schur-complement block-LDLQ with Asymmetric GPTAQ cross-layer drift compensation (experiment setting `asym_alpha = 0.25`) using full-rank calibration (`N / K >= 10×`).
+- **`XQ-Forge v3.0` Stage 1 — Curvature-Ordered Layer Solver (`gptaq_layer_solve`, `reverse_cholesky_ldlq_factors`, `xq_encode_txq_w16_fisher_cuda`, `xq_forge_v2_block128_cuda`)**:
+  - Sorts blocks (`block_size=16` for `TXQ`, `block_size=128` for `VXQ`/`ATXQ`) in descending diagonal Hessian energy (Block-ActOrder) and executes exact Schur-complement block-LDLQ with Asymmetric GPTAQ cross-layer drift compensation (`asym_alpha = 0.25`) using full-rank calibration (`N / K >= 10×`).
+  - Immutable Reverse-Cholesky factors (`reverse_cholesky_ldlq_factors`) enable multi-pass Coordinate Descent at zero extra $O(K^3)$ Cholesky cost, and per-tile Fisher × `row_scale^2` weighting (`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`) weights `TXQ` Viterbi path distortion by both input curvature and output sensitivity.
+  - Engine-Fused Mixed-Bit Allocation (`allocate_fused_group_budget`) ties `{attn_q, attn_k, attn_v, attn_output}` and `{ffn_gate, ffn_up, ffn_down}` to homogeneous per-group tiers so mixed-precision checkpoints preserve 100% fused GPU dispatch (`attn_homog` & `ffn_homog_gated`).
   - Inside each `128`-col block (`VXQ`/`ATXQ`), runs exact causal Step-4 sliding-window Lookahead-4 LDLQ-Viterbi under $4 \times 4$ Hessian blocks $M_4$, followed by a `+0 B` ridge-stabilized joint solve across all `K/128` FP16 block scales per row (`heal_block_scales_joint_hessian`) or closed-form Hessian per-row scale solve (`heal_row_scales_hessian` for `TXQ`/`RowF32`).
-- **`XQ-Forge v2.2` Stage 2 — `+0 B` Multiplicative-Gain E2E Forward-KL Healing (`xq.forge.e2e_heal`)**:
-  - Freezes 100% of quantized trellis/integer codes and optimizes only existing per-row FP32 scales (`TXQ`), per-block FP16 scales (`VXQ`/`ATXQ`), and existing FP32 RMSNorm gains via dimensionless multiplicative gains (`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, initialized at `g = 1.0`), full-vocab Top-K + residual-tail sparse teacher Forward-KL (`KL(P_T || P_S)`), overflow-free FP32 inner-product accumulation in `FrozenXQLinear` (plus `compute_safe_pow2_prescale(..., act_abs_max=...)` for optional FP16 pre-scaled callers), and dynamic `GradScaler` — adding **+0 wire bytes** and **0 runtime FLOPs**.
+- **`XQ-Forge v3.0` Stage 2 — `+0 B` OOD-Regularized Proximal E2E Forward-KL Healing (`xq.forge.e2e_heal`)**:
+  - Freezes 100% of quantized trellis/integer codes and optimizes only existing per-row FP32 scales (`TXQ`), per-block FP16 scales (`VXQ`/`ATXQ`), and existing FP32 RMSNorm gains via dimensionless multiplicative gains (`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, initialized at `g = 1.0`), full-vocab Top-K + residual-tail sparse teacher Forward-KL (`KL(P_T || P_S)`), zero-extra-memory Proximal L2 Anchor regularization toward `g = 1.0` (`prox_lambda = 5e-3`, `lr_scale = 1.5e-3`, `lr_norm = 2.0e-3`), Top-K + aggregated-tail `EAR` upper-bound / Top-1 evaluation (`compute_ear_and_top1`, equal to exact full-vocab EAR when `K = V`), overflow-free FP32 inner-product accumulation in `FrozenXQLinear` (plus `compute_safe_pow2_prescale(..., act_abs_max=...)` for optional FP16 pre-scaled callers), and dynamic `GradScaler` — adding **+0 wire bytes** and **0 runtime FLOPs**.
 - **Bit-Exact `TXQ v1` CUDA Decode Paths (`include/xq/txq.h` & `txq_kernels.cuh`)**:
   - On CUDA, `decode_4wt_u8` performs `PRMT`-first byte lane permutation (`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`, exact in `[0..60]` with zero carry), and `decode_4wt_s8` converts it to symmetric signed `int8` `[-30..+30]`. The reference kernels in `include/xq/txq_kernels.cuh` execute signed `__dp4a(int, int, ...)` (4-warp reduction, zero `sum_a` correction) and `mma.m16n8k32.s8.s8`; downstream runtimes (such as `CUDAXceed`) may alternatively feed `decode_4wt_u8` directly into unsigned-weight `dp4a.u32.s32` with per-block `30 · sum_a` bias compensation (`W=8/SK=3`), preserving exact bit-for-bit parity with the normative `[-30..+30]` specification.
 - **Legacy `VTQ 1.0` (`VXQ v1`) Compatibility**: Header `include/vtq/vtq.h` forwards to `include/xq/vxq_v1.h`, preserving 100% binary and API compatibility for `VTQ 1.0` (`GGUF Types 64..69`, `4`-state `CCE8`, `R_64` Dual-Block WHT, and `Quadpair` swizzle).

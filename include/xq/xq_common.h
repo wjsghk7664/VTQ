@@ -648,7 +648,8 @@ template <int TIER_IDX>
 __device__ __forceinline__ void decode_tile32_lane_soa_raw_u8(
     const Tile32SoaRaw& raw, int prev_lane, bool is_q0, uint32_t (&q_out)[8]) {
   constexpr TrellisTierSpec sp = trellis_tier_spec(TIER_IDX);
-  const uint32_t c0 = raw.c0, c1 = raw.c1;
+  const uint32_t c0 = raw.c0;
+  [[maybe_unused]] const uint32_t c1 = raw.c1;
   [[maybe_unused]] const uint32_t f0 = raw.f0, f1 = raw.f1, f2 = raw.f2, f3 = raw.f3;
 
   // Extract trailing state `my_tail` in registers and warp-chain via ONE `__shfl_sync`!
@@ -663,9 +664,9 @@ __device__ __forceinline__ void decode_tile32_lane_soa_raw_u8(
     cur_be = ((c0 & 0xFFu) << 8) | ((c0 >> 8) & 0xFFu);
     my_tail = cur_be;
   } else {
-    // kS_c == 6: bytes [b0,b1,b2,b3] in c0, [b4,b5] in c1
-    hi24 = ((c0 & 0xFFu) << 16) | (c0 & 0xFF00u) | ((c0 >> 16) & 0xFFu);
-    lo24 = ((c0 >> 24) << 16) | ((c1 & 0xFFu) << 8) | ((c1 >> 8) & 0xFFu);
+    // kS_c == 6: bytes [b0,b1,b2,b3] in c0, [b4,b5] in c1 -> 2x PRMT instead of 12 shifts/masks!
+    hi24 = __byte_perm(c0, 0u, 0x7012u);
+    lo24 = __byte_perm(c0, c1, 0x7345u);
     my_tail = lo24;
   }
   const uint32_t shfl_tail = __shfl_sync(0xFFFFFFFFu, my_tail, prev_lane);
@@ -698,18 +699,23 @@ __device__ __forceinline__ void decode_tile32_lane_soa_raw_u8(
       xs[st] = s16 | (s16 << 16);
     }
   } else {
-    const uint32_t s24[8] = {
-        ((prev_tail << 6)  | (hi24 >> 18)) & 0xFFFFFFu,
-        ((prev_tail << 12) | (hi24 >> 12)) & 0xFFFFFFu,
-        ((prev_tail << 18) | (hi24 >> 6))  & 0xFFFFFFu,
-        hi24,
-        ((hi24 << 6)  | (lo24 >> 18)) & 0xFFFFFFu,
-        ((hi24 << 12) | (lo24 >> 12)) & 0xFFFFFFu,
-        ((hi24 << 18) | (lo24 >> 6))  & 0xFFFFFFu,
-        lo24,
-    };
-#pragma unroll
-    for (int st = 0; st < 8; ++st) xs[st] = s24[st] | ((s24[st] & 0xFFu) << 24);
+    // Bit-exact SHF.L + PRMT expansion (18 ops vs 52 ops, 0 masks!)
+    const uint32_t hi24_sh = hi24 << 8;
+    const uint32_t lo24_sh = lo24 << 8;
+    const uint32_t t0 = __funnelshift_l(hi24_sh, prev_tail, 6u);
+    const uint32_t t1 = __funnelshift_l(hi24_sh, prev_tail, 12u);
+    const uint32_t t2 = __funnelshift_l(hi24_sh, prev_tail, 18u);
+    const uint32_t t4 = __funnelshift_l(lo24_sh, hi24, 6u);
+    const uint32_t t5 = __funnelshift_l(lo24_sh, hi24, 12u);
+    const uint32_t t6 = __funnelshift_l(lo24_sh, hi24, 18u);
+    xs[0] = __byte_perm(t0,   t0,   0x0210u);
+    xs[1] = __byte_perm(t1,   t1,   0x0210u);
+    xs[2] = __byte_perm(t2,   t2,   0x0210u);
+    xs[3] = __byte_perm(hi24, hi24, 0x0210u);
+    xs[4] = __byte_perm(t4,   t4,   0x0210u);
+    xs[5] = __byte_perm(t5,   t5,   0x0210u);
+    xs[6] = __byte_perm(t6,   t6,   0x0210u);
+    xs[7] = __byte_perm(lo24, lo24, 0x0210u);
   }
 
 #pragma unroll

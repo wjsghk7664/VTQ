@@ -1,4 +1,4 @@
-# XQ v2.2 바이너리 포맷 명세서
+# XQ v3.0 바이너리 포맷 명세서 (v2.2와 100% 와이어 호환)
 
 <p align="center">
   <a href="FORMAT.md">English</a> &nbsp;|&nbsp; <strong>한국어</strong> &nbsp;|&nbsp; <a href="FORMAT.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="FORMAT.ja.md">日本語</a>
@@ -8,7 +8,7 @@
 
 ## 1. 코덱 패밀리 레지스트리
 
-**XQ (Xceed Quantization) v2.2**는 공통 캘리브레이션·힐링 엔진(`XQ-Forge v2`)과 이식 가능한 매니페스트(`xq_manifest.json`)를 공유하면서 각 하드웨어 실리콘에 bit-exact로 특화된 양자화 규격 모음입니다.
+**XQ (Xceed Quantization) v3.0**은 공통 캘리브레이션·힐링 엔진(`XQ-Forge v3.0`)과 이식 가능한 매니페스트(`xq_manifest.json`)를 공유하면서 각 하드웨어 실리콘에 bit-exact로 특화된 양자화 규격 모음입니다(`v2.2`와 100% 와이어 호환).
 
 | 코덱 패밀리 | 포맷 ID | 타겟 실리콘 | 핵심 프리미티브 | 블록 / 슈퍼타일 |
 |---|---|---|---|---|
@@ -162,13 +162,15 @@
 
 ---
 
-## 9. `XQ-Forge v2.2` 캘리브레이션·`+0 B` 힐링 규약 및 레거시 `VTQ 1.0` 호환성
+## 9. `XQ-Forge v3.0` 캘리브레이션·`+0 B` 근접(Proximal) 힐링 규약 및 레거시 `VTQ 1.0` 호환성
 
-- **`XQ-Forge v2.2` 1단계 — 곡률 정렬 레이어 솔버 (`gptaq_layer_solve(block_size=16|128, asym_alpha=0.25, actorder=True)` + `xq_forge_v2_block128_cuda`)**:
-  - 대각 헤시안 에너지 내림차순으로 블록(`TXQ` `block_size=16`, `VXQ`/`ATXQ` `block_size=128`)을 정렬(Block-ActOrder)하고, 풀랭크 캘리브레이션(`N / K >= 10×`) 기반의 정확한 슈어 보완 블록-LDLQ 및 비대칭 GPTAQ 층간 드리프트 보정(실험 인자 `asym_alpha = 0.25`)을 수행합니다.
+- **`XQ-Forge v3.0` 1단계 — 곡률 정렬 레이어 솔버 (`gptaq_layer_solve`, `reverse_cholesky_ldlq_factors`, `xq_encode_txq_w16_fisher_cuda`, `xq_forge_v2_block128_cuda`)**:
+  - 대각 헤시안 에너지 내림차순으로 블록(`TXQ` `block_size=16`, `VXQ`/`ATXQ` `block_size=128`)을 정렬(Block-ActOrder)하고, 풀랭크 캘리브레이션(`N / K >= 10×`) 기반의 정확한 슈어 보완 블록-LDLQ 및 비대칭 GPTAQ 층간 드리프트 보정(`asym_alpha = 0.25`)을 수행합니다.
+  - 불변 역-콜레스키(Reverse-Cholesky) 인수(`reverse_cholesky_ldlq_factors`)로 추가 $O(K^3)$ 분해 비용 없이 다중 패스 좌표 하강(Coordinate Descent)을 지원하며, 타일별 Fisher × `row_scale^2` 가중치(`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`)로 `TXQ` 비터비 경로 왜곡에 입력 곡률과 출력 민감도를 동시 반영합니다.
+  - 엔진 융합 혼합비트 할당기(`allocate_fused_group_budget`)는 `{attn_q, attn_k, attn_v, attn_output}` 및 `{ffn_gate, ffn_up, ffn_down}`을 그룹별 단일 티어로 묶어 혼합 정밀도 체크포인트에서도 100% 융합 GPU 디스패치(`attn_homog` 및 `ffn_homog_gated`)를 유지합니다.
   - 각 `128`열 블록(`VXQ`/`ATXQ`) 내부에서는 정확한 $4 \times 4$ 헤시안 블록 $M_4$ 하에서 인과 Step-4 슬라이딩 윈도우 Lookahead-4 LDLQ-비터비를 실행한 뒤, 와이어 포맷 변경 없이 행당 전체 `K/128`개 FP16 블록 스케일(`heal_block_scales_joint_hessian`) 또는 행 스케일 폐형식 헤시안 해(`heal_row_scales_hessian`, `TXQ`/`RowF32`)를 `+0 B`로 재최적화합니다.
-- **`XQ-Forge v2.2` 2단계 — `+0 B` 승수 게인 E2E Forward-KL 힐링 (`xq.forge.e2e_heal`)**:
-  - 양자화된 트렐리스·정수 코드를 100% 동결한 채 기존 행별 FP32 스케일(`TXQ`), 블록별 FP16 스케일(`VXQ`/`ATXQ`), 기존 FP32 RMSNorm 게인만 무차원 승수 게인(`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, 초기값 `g = 1.0`)으로 재매개변수화하고, 전체 어휘 Top-K + 잔여 꼬리 희소 교사 Forward-KL(`KL(P_T || P_S)`), `FrozenXQLinear`의 오버플로우 없는 FP32 내적 누산(및 선택적 FP16 프리-스케일 호출자용 `compute_safe_pow2_prescale(..., act_abs_max=...)`), 동적 `GradScaler`로 최적화합니다 — **추가 와이어 바이트 `+0 B`, 런타임 추가 FLOP `0`**.
+- **`XQ-Forge v3.0` 2단계 — `+0 B` OOD 정규화 근접(Proximal) E2E Forward-KL 힐링 (`xq.forge.e2e_heal`)**:
+  - 양자화된 트렐리스·정수 코드를 100% 동결한 채 기존 행별 FP32 스케일(`TXQ`), 블록별 FP16 스케일(`VXQ`/`ATXQ`), 기존 FP32 RMSNorm 게인만 무차원 승수 게인(`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, 초기값 `g = 1.0`)으로 재매개변수화하고, 전체 어휘 Top-K + 잔여 꼬리 희소 교사 Forward-KL(`KL(P_T || P_S)`), 추가 메모리 없는 `g = 1.0` 향 근접 L2 앵커 정규화(`prox_lambda = 5e-3`, `lr_scale = 1.5e-3`, `lr_norm = 2.0e-3`), Top-K + 집계 잔여 꼬리 기반 `EAR` 상한 / Top-1 평가(`compute_ear_and_top1`, `K = V`일 때 전체 어휘 EAR와 일치), `FrozenXQLinear`의 오버플로우 없는 FP32 내적 누산(및 선택적 FP16 프리-스케일 호출자용 `compute_safe_pow2_prescale(..., act_abs_max=...)`), 동적 `GradScaler`로 최적화합니다 — **추가 와이어 바이트 `+0 B`, 런타임 추가 FLOP `0`**.
 - **비트 일치 `TXQ v1` CUDA 디코드 경로 (`include/xq/txq.h` & `txq_kernels.cuh`)**:
   - CUDA 경로에서 `decode_4wt_u8`는 `PRMT` 우선 바이트 재배열(`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`, 캐리 0으로 `[0..60]` 정확 계산)을 수행하고 `decode_4wt_s8`가 대칭 부호형 `int8` `[-30..+30]`로 변환합니다. 본 저장소 레퍼런스 커널(`include/xq/txq_kernels.cuh`)은 부호형 `__dp4a(int, int, ...)`(4-워프 축소, 별도 `sum_a` 보정 없음) 및 `mma.m16n8k32.s8.s8`을 실행하며, 하위 런타임(`CUDAXceed` 등)은 `decode_4wt_u8`를 비부호 가중치 `dp4a.u32.s32`와 블록당 1회 `30 · sum_a` 바이어스 보정(`W=8/SK=3`)에 직결해 규범 `[-30..+30]` 스펙과 비트 단위 완전 일치를 유지할 수 있습니다.
 - **레거시 `VTQ 1.0` (`VXQ v1`) 호환성**: `include/vtq/vtq.h` 헤더는 `include/xq/vxq_v1.h`로 포워딩되며 `VTQ 1.0`(`GGUF Types 64..69`, 4-상태 `CCE8`, `R_64` 이중 블록 WHT, `Quadpair` 스위즐)과 100% 바이너리·API 하위 호환을 유지합니다.

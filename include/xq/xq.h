@@ -1,8 +1,8 @@
 #pragma once
 // xq/include/xq/xq.h
-// XQ (Xceed Quantization) Master Umbrella Header (v2.2).
+// XQ (Xceed Quantization) Master Umbrella Header (v3.0 — 100% wire-compatible with v2.2).
 //
-// Architecture-Specialized Codec Family (40-GPU Real-Silicon Atlas Mapped + Shared XQ-Forge v2 Engine):
+// Architecture-Specialized Codec Family (40-GPU Real-Silicon Atlas Mapped + Shared XQ-Forge v3.0 Engine):
 //   - VXQ v1 (`xq/vxq_v1.h`): Legacy VTQ 1.0 (Volta sm_70 CCE8, GGUF 64..69, 100% backward compatible)
 //   - VXQ v2 (`xq/vxq.h`)   : Volta sm_70 Dual-Issue 0-rotr Q2/Q4 Warp-Chained Quadpair (0.5..6.0 bpw + T4-Fast,
 //                             0 LUT, 0 B weight SMEM, 0 xsum 0x6000 Direct-HMMA, R_64/R_128 WHT)
@@ -31,8 +31,8 @@
 
 namespace xq {
 
-inline constexpr int kXQVersionMajor = 2;
-inline constexpr int kXQVersionMinor = 2;
+inline constexpr int kXQVersionMajor = 3;
+inline constexpr int kXQVersionMinor = 0;
 
 enum class SiliconTier : uint8_t {
   Datacenter  = 0,  // Full 1.00x accF32 / FP6 / FP8 / HBM (V100, T4, A100, A40, A10, L40S, L4, H100, H200, B200, B300)

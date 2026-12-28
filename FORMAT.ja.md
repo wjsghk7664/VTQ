@@ -1,4 +1,4 @@
-# XQ v2.2 バイナリフォーマット仕様書
+# XQ v3.0 バイナリフォーマット仕様書（v2.2 と 100% ワイヤ互換）
 
 <p align="center">
   <a href="FORMAT.md">English</a> &nbsp;|&nbsp; <a href="FORMAT.ko.md">한국어</a> &nbsp;|&nbsp; <a href="FORMAT.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
@@ -8,7 +8,7 @@
 
 ## 1. コーデックファミリー一覧
 
-**XQ (Xceed Quantization) v2.2** は、共通のキャリブレーション・ヒーリングエンジン（`XQ-Forge v2`）と移植性の高いマニフェスト（`xq_manifest.json`）を共有しながら、各ハードウェアアーキテクチャにビット厳密に特化した量子化規格スイートです。
+**XQ (Xceed Quantization) v3.0** は、共通のキャリブレーション・ヒーリングエンジン（`XQ-Forge v3.0`）と移植性の高いマニフェスト（`xq_manifest.json`）を共有しながら、各ハードウェアアーキテクチャにビット厳密に特化した量子化規格スイートです（`v2.2` と 100% ワイヤ互換）。
 
 | コーデックファミリー | フォーマット ID | 対象シリコン | コアプリミティブ | ブロック / スーパータイル |
 |---|---|---|---|---|
@@ -162,13 +162,15 @@
 
 ---
 
-## 9. `XQ-Forge v2.2` キャリブレーション・`+0 B` ヒーリング仕様および旧 `VTQ 1.0` 互換性
+## 9. `XQ-Forge v3.0` キャリブレーション・`+0 B` 近接（Proximal）ヒーリング仕様および旧 `VTQ 1.0` 互換性
 
-- **`XQ-Forge v2.2` ステージ 1 — 曲率順レイヤソルバ（`gptaq_layer_solve(block_size=16|128, asym_alpha=0.25, actorder=True)` + `xq_forge_v2_block128_cuda`）**:
-  - 対角ヘシアンエネルギー降順にブロック（`TXQ` は `block_size=16`、`VXQ`/`ATXQ` は `block_size=128`、Block-ActOrder）を並べ替え、フルランク・キャリブレーション（`N / K >= 10×`）の下で厳密なシューア補元ブロック LDLQ と非対称 GPTAQ 層間ドリフト補償（実験引数 `asym_alpha = 0.25`）を実行します。
+- **`XQ-Forge v3.0` ステージ 1 — 曲率順レイヤソルバ（`gptaq_layer_solve`、`reverse_cholesky_ldlq_factors`、`xq_encode_txq_w16_fisher_cuda`、`xq_forge_v2_block128_cuda`）**:
+  - 対角ヘシアンエネルギー降順にブロック（`TXQ` は `block_size=16`、`VXQ`/`ATXQ` は `block_size=128`、Block-ActOrder）を並べ替え、フルランク・キャリブレーション（`N / K >= 10×`）の下で厳密なシューア補元ブロック LDLQ と非対称 GPTAQ 層間ドリフト補償（`asym_alpha = 0.25`）を実行します。
+  - 不変の逆コレスキー因子（`reverse_cholesky_ldlq_factors`）により追加 $O(K^3)$ 分解コストゼロでマルチパス座標降下（Coordinate Descent）を実行でき、タイル単位 Fisher × `row_scale^2` 重み付け（`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`）により `TXQ` ビタビ経路歪みへ入力曲率と出力感度の双方を反映します。
+  - エンジン融合混合ビット割当器（`allocate_fused_group_budget`）は `{attn_q, attn_k, attn_v, attn_output}` および `{ffn_gate, ffn_up, ffn_down}` をグループ単位で同一ティアへ揃え、混合精度チェックポイントでも 100% 融合 GPU ディスパッチ（`attn_homog`・`ffn_homog_gated`）を保持します。
   - 各 `128` 列ブロック（`VXQ`/`ATXQ`）内では厳密な $4 \times 4$ ヘシアンブロック $M_4$ の下で因果 Step-4 スライディングウィンドウ Lookahead-4 LDLQ-ビタビを実行した後、ワイヤフォーマットを一切変更せず行あたり全 `K/128` 個の FP16 ブロックスケールのリッジ安定化連立求解（`heal_block_scales_joint_hessian`）または閉形式ヘシアン行スケール求解（`heal_row_scales_hessian`、`TXQ`/`RowF32` 向け）を `+0 B` で適用します。
-- **`XQ-Forge v2.2` ステージ 2 — `+0 B` 乗算ゲイン E2E Forward-KL ヒーリング（`xq.forge.e2e_heal`）**:
-  - 量子化トレリス・整数コードを 100% 凍結したまま、既存の行別 FP32 スケール（`TXQ`）、ブロック別 FP16 スケール（`VXQ`/`ATXQ`）、および既存 FP32 RMSNorm ゲインのみを無次元乗算ゲイン（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`、初期値 `g = 1.0`）で再パラメータ化し、全語彙 Top-K + 残余テール分布のスパース教師 Forward-KL（`KL(P_T || P_S)`）、`FrozenXQLinear` のオーバーフロー無縁な FP32 内積累算（および任意 FP16 プリスケール呼出元向け `compute_safe_pow2_prescale(..., act_abs_max=...)`）、動的 `GradScaler` で最適化します — **追加ワイヤバイト `+0 B`、追加ランタイム FLOP `0`**。
+- **`XQ-Forge v3.0` ステージ 2 — `+0 B` OOD 正則化近接（Proximal）E2E Forward-KL ヒーリング（`xq.forge.e2e_heal`）**:
+  - 量子化トレリス・整数コードを 100% 凍結したまま、既存の行別 FP32 スケール（`TXQ`）、ブロック別 FP16 スケール（`VXQ`/`ATXQ`）、および既存 FP32 RMSNorm ゲインのみを無次元乗算ゲイン（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`、初期値 `g = 1.0`）で再パラメータ化し、全語彙 Top-K + 残余テール分布のスパース教師 Forward-KL（`KL(P_T || P_S)`）、追加メモリゼロの `g = 1.0` 向け近接 L2 アンカー正則化（`prox_lambda = 5e-3`、`lr_scale = 1.5e-3`、`lr_norm = 2.0e-3`）、Top-K + 集約残余テールに基づく `EAR` 上界 / Top-1 評価（`compute_ear_and_top1`、`K = V` のとき厳密な全語彙 EAR に一致）、`FrozenXQLinear` のオーバーフロー無縁な FP32 内積累算（および任意 FP16 プリスケール呼出元向け `compute_safe_pow2_prescale(..., act_abs_max=...)`）、動的 `GradScaler` で最適化します — **追加ワイヤバイト `+0 B`、追加ランタイム FLOP `0`**。
 - **ビット厳密一致の `TXQ v1` CUDA デコード経路（`include/xq/txq.h` & `txq_kernels.cuh`）**:
   - CUDA 経路では `decode_4wt_u8` が `PRMT` 先行バイト並べ替え（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`、桁上がりゼロで `[0..60]` を厳密計算）を行い、`decode_4wt_s8` が対称符号付き `int8` `[-30..+30]` へ変換します。本リポジトリのリファレンスカーネル（`include/xq/txq_kernels.cuh`）は符号付き `__dp4a(int, int, ...)`（4 ワープ縮約、`sum_a` 補正不要）および `mma.m16n8k32.s8.s8` を実行し、下流ランタイム（`CUDAXceed` 等）は代替として `decode_4wt_u8` を符号なし重み `dp4a.u32.s32` とブロックあたり 1 回の `30 · sum_a` バイアス補償（`W=8/SK=3`）へ直結でき、規範 `[-30..+30]` 仕様とビット完全一致を保ちます。
 - **旧 `VTQ 1.0`（`VXQ v1`）互換性**: ヘッダ `include/vtq/vtq.h` は `include/xq/vxq_v1.h` へ転送され、`VTQ 1.0`（`GGUF Types 64..69`、4 状態 `CCE8`、`R_64` 二重ブロック WHT、`Quadpair` スウィズル）との 100% バイナリ・API 後方互換性を維持します。

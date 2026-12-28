@@ -1027,16 +1027,17 @@ __global__ void k_build_txq_cb_h2(__half2* __restrict__ cb_h2) {
 
 template <int KS, bool USE_SMEM>
 __global__ void __launch_bounds__(256) k_encode_txq_w16_smem(
-    const float* __restrict__ W_tiles,   // [n_tiles, 256]
-    const float* __restrict__ d_scale,   // [n_tiles]
-    const float* __restrict__ h_tile,    // [256] optional curvature weights
-    const __half2* __restrict__ cb_h2,   // [65536] L2-resident IH4 pair codebook
-    uint8_t* __restrict__ bp_buf,        // [n_tiles, 128, S]
-    float* __restrict__ c_glb,           // [n_tiles, 2 * S] used only when USE_SMEM == false
+    const float* __restrict__ W_tiles,     // [n_tiles, 256]
+    const float* __restrict__ d_scale,     // [n_tiles]
+    const float* __restrict__ h_tile,      // [256] optional curvature weights
+    const float* __restrict__ h_row_tiles, // [n_tiles, 16] optional per-tile row Fisher * rs^2 weights
+    const __half2* __restrict__ cb_h2,     // [65536] L2-resident IH4 pair codebook
+    uint8_t* __restrict__ bp_buf,          // [n_tiles, 128, S]
+    float* __restrict__ c_glb,             // [n_tiles, 2 * S] used only when USE_SMEM == false
     int n_tiles,
-    uint32_t* __restrict__ dst_tiles,    // [n_tiles, 4 * KS] canonical packed ring words (optional)
-    float* __restrict__ Q_int_out,       // [n_tiles, 256] exact int8 codes as float (optional)
-    float* __restrict__ Q_out) {         // [n_tiles, 256] Q_int_out * d (optional)
+    uint32_t* __restrict__ dst_tiles,      // [n_tiles, 4 * KS] canonical packed ring words (optional)
+    float* __restrict__ Q_int_out,         // [n_tiles, 256] exact int8 codes as float (optional)
+    float* __restrict__ Q_out) {           // [n_tiles, 256] Q_int_out * d (optional)
   constexpr int M_BITS = 16 - KS;
   constexpr int S = 1 << M_BITS;
   constexpr int P = 1 << KS;
@@ -1049,7 +1050,11 @@ __global__ void __launch_bounds__(256) k_encode_txq_w16_smem(
 
   const float d = d_scale[tile];
   const float wv_raw = W_tiles[static_cast<size_t>(tile) * 256 + tid];
-  const float hv_raw = h_tile ? h_tile[tid] : 1.0f;
+  float hv_raw = h_tile ? h_tile[tid] : 1.0f;
+  if (h_row_tiles) {
+    const float rf = h_row_tiles[static_cast<size_t>(tile) * 16 + (tid >> 4)];
+    hv_raw *= (isfinite(rf) && rf > 0.0f) ? rf : 1.0f;
+  }
 
   __shared__ float sm_W[256];
   __shared__ float sm_H[256];
@@ -1252,7 +1257,7 @@ static TxqDeviceSlot g_txq_slots[kMaxTxqDevs];
 
 template <int KS>
 static int launch_encode_txq_w16_t(
-    const float* d_W, const float* d_sc, const float* d_h, int n_tiles,
+    const float* d_W, const float* d_sc, const float* d_h, const float* d_hrow, int n_tiles,
     uint32_t* d_tiles, float* d_Qint, float* d_Q) {
   int dev = 0;
   if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= kMaxTxqDevs) return -2;
@@ -1284,13 +1289,14 @@ static int launch_encode_txq_w16_t(
     uint32_t* dt = d_tiles ? (d_tiles + static_cast<size_t>(t0) * N_WORDS) : nullptr;
     float* qi = d_Qint ? (d_Qint + static_cast<size_t>(t0) * 256) : nullptr;
     float* qo = d_Q ? (d_Q + static_cast<size_t>(t0) * 256) : nullptr;
+    const float* hr = d_hrow ? (d_hrow + static_cast<size_t>(t0) * 16) : nullptr;
     if (use_smem) {
       k_encode_txq_w16_smem<KS, true><<<bt, 256, SMEM>>>(
-          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, ws.cb,
+          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, hr, ws.cb,
           ws.bp, nullptr, bt, dt, qi, qo);
     } else {
       k_encode_txq_w16_smem<KS, false><<<bt, 256>>>(
-          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, ws.cb,
+          d_W + static_cast<size_t>(t0) * 256, d_sc + t0, d_h, hr, ws.cb,
           ws.bp, ws.cg, bt, dt, qi, qo);
     }
     if (cudaGetLastError() != cudaSuccess) return -3;
@@ -1635,25 +1641,33 @@ XQ_ENC_API int xq_forge_v2_block128_cuda(const float* h_W, const float* h_M4, co
   return 0;
 }
 
-XQ_ENC_API int xq_encode_txq_w16_cuda_device(const float* d_W, const float* d_sc, const float* d_h, int n_tiles, int kS,
-                                             uint32_t* d_tiles, float* d_Qint, float* d_Q) {
+XQ_ENC_API int xq_encode_txq_w16_fisher_cuda_device(const float* d_W, const float* d_sc, const float* d_h,
+                                                    const float* d_hrow, int n_tiles, int kS,
+                                                    uint32_t* d_tiles, float* d_Qint, float* d_Q) {
   if (!d_W || !d_sc || n_tiles <= 0 || kS < 3 || kS > 8) return -1;
   switch (kS) {
-    case 3: return xq::cuda_enc::launch_encode_txq_w16_t<3>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
-    case 4: return xq::cuda_enc::launch_encode_txq_w16_t<4>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
-    case 5: return xq::cuda_enc::launch_encode_txq_w16_t<5>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
-    case 6: return xq::cuda_enc::launch_encode_txq_w16_t<6>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
-    case 7: return xq::cuda_enc::launch_encode_txq_w16_t<7>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
-    case 8: return xq::cuda_enc::launch_encode_txq_w16_t<8>(d_W, d_sc, d_h, n_tiles, d_tiles, d_Qint, d_Q);
+    case 3: return xq::cuda_enc::launch_encode_txq_w16_t<3>(d_W, d_sc, d_h, d_hrow, n_tiles, d_tiles, d_Qint, d_Q);
+    case 4: return xq::cuda_enc::launch_encode_txq_w16_t<4>(d_W, d_sc, d_h, d_hrow, n_tiles, d_tiles, d_Qint, d_Q);
+    case 5: return xq::cuda_enc::launch_encode_txq_w16_t<5>(d_W, d_sc, d_h, d_hrow, n_tiles, d_tiles, d_Qint, d_Q);
+    case 6: return xq::cuda_enc::launch_encode_txq_w16_t<6>(d_W, d_sc, d_h, d_hrow, n_tiles, d_tiles, d_Qint, d_Q);
+    case 7: return xq::cuda_enc::launch_encode_txq_w16_t<7>(d_W, d_sc, d_h, d_hrow, n_tiles, d_tiles, d_Qint, d_Q);
+    case 8: return xq::cuda_enc::launch_encode_txq_w16_t<8>(d_W, d_sc, d_h, d_hrow, n_tiles, d_tiles, d_Qint, d_Q);
     default: return -1;
   }
 }
 
-XQ_ENC_API int xq_encode_txq_w16_cuda(const float* h_W, const float* h_sc, const float* h_h, int n_tiles, int kS,
-                                      uint32_t* h_tiles, float* h_Qint, float* h_Q) {
+XQ_ENC_API int xq_encode_txq_w16_cuda_device(const float* d_W, const float* d_sc, const float* d_h, int n_tiles, int kS,
+                                             uint32_t* d_tiles, float* d_Qint, float* d_Q) {
+  return xq_encode_txq_w16_fisher_cuda_device(d_W, d_sc, d_h, nullptr, n_tiles, kS, d_tiles, d_Qint, d_Q);
+}
+
+XQ_ENC_API int xq_encode_txq_w16_fisher_cuda(const float* h_W, const float* h_sc, const float* h_h,
+                                             const float* h_hrow, int n_tiles, int kS,
+                                             uint32_t* h_tiles, float* h_Qint, float* h_Q) {
   if (!h_W || !h_sc || n_tiles <= 0 || kS < 3 || kS > 8) return -1;
   // Fail closed on non-finite host inputs so bitstreams never silently diverge from weights.
   const size_t w_elems = static_cast<size_t>(n_tiles) * 256;
+  const size_t hr_elems = static_cast<size_t>(n_tiles) * 16;
   for (int t = 0; t < n_tiles; ++t) {
     if (!std::isfinite(h_sc[t])) return -1;
   }
@@ -1665,9 +1679,14 @@ XQ_ENC_API int xq_encode_txq_w16_cuda(const float* h_W, const float* h_sc, const
       if (!std::isfinite(h_h[i])) return -1;
     }
   }
+  if (h_hrow) {
+    for (size_t i = 0; i < hr_elems; ++i) {
+      if (!std::isfinite(h_hrow[i])) return -1;
+    }
+  }
   const int n_words = xq::txq::txq_tile_words(kS);
   const size_t t_words = static_cast<size_t>(n_tiles) * static_cast<size_t>(n_words);
-  xq::cuda_enc::DevBuf<float> d_W, d_sc, d_h, d_Qi, d_Q;
+  xq::cuda_enc::DevBuf<float> d_W, d_sc, d_h, d_hrow, d_Qi, d_Q;
   xq::cuda_enc::DevBuf<uint32_t> d_t;
   if (!d_W.alloc(w_elems) || !d_sc.alloc(static_cast<size_t>(n_tiles))) return -2;
   if (!d_W.upload(h_W, w_elems) || !d_sc.upload(h_sc, static_cast<size_t>(n_tiles))) return -3;
@@ -1675,15 +1694,25 @@ XQ_ENC_API int xq_encode_txq_w16_cuda(const float* h_W, const float* h_sc, const
     if (!d_h.alloc(256)) return -2;
     if (!d_h.upload(h_h, 256)) return -3;
   }
+  if (h_hrow) {
+    if (!d_hrow.alloc(hr_elems)) return -2;
+    if (!d_hrow.upload(h_hrow, hr_elems)) return -3;
+  }
   if (h_tiles && !d_t.alloc(t_words)) return -2;
   if (h_Qint && !d_Qi.alloc(w_elems)) return -2;
   if (h_Q && !d_Q.alloc(w_elems)) return -2;
-  const int rc = xq_encode_txq_w16_cuda_device(d_W.ptr, d_sc.ptr, d_h.ptr, n_tiles, kS, d_t.ptr, d_Qi.ptr, d_Q.ptr);
+  const int rc = xq_encode_txq_w16_fisher_cuda_device(
+      d_W.ptr, d_sc.ptr, d_h.ptr, d_hrow.ptr, n_tiles, kS, d_t.ptr, d_Qi.ptr, d_Q.ptr);
   if (rc != 0) return rc;
   if (h_tiles && !d_t.download(h_tiles, t_words)) return -3;
   if (h_Qint && !d_Qi.download(h_Qint, w_elems)) return -3;
   if (h_Q && !d_Q.download(h_Q, w_elems)) return -3;
   return 0;
+}
+
+XQ_ENC_API int xq_encode_txq_w16_cuda(const float* h_W, const float* h_sc, const float* h_h, int n_tiles, int kS,
+                                      uint32_t* h_tiles, float* h_Qint, float* h_Q) {
+  return xq_encode_txq_w16_fisher_cuda(h_W, h_sc, h_h, nullptr, n_tiles, kS, h_tiles, h_Qint, h_Q);
 }
 
 XQ_ENC_API void xq_txq_release_workspace() {
@@ -2082,6 +2111,22 @@ int main() {
       txq_nan[0] = std::nanf("");
       const float sc1 = 1.0f;
       if (xq_encode_txq_w16_cuda(txq_nan.data(), &sc1, nullptr, 1, 4, txq_out.data(), nullptr, nullptr) != -1)
+        edge_ok = false;
+      // Fisher-weighted Viterbi parity & fail-closed non-finite h_hrow check (XQ v3.0)
+      std::vector<float> txq_w(256), txq_hr(16);
+      for (int i = 0; i < 256; ++i) txq_w[i] = static_cast<float>(((i * 17) % 19) - 9) * 0.1f;
+      for (int r = 0; r < 16; ++r) txq_hr[r] = (r < 8) ? 4.0f : 0.25f;
+      if (xq_encode_txq_w16_fisher_cuda(txq_w.data(), &sc1, nullptr, txq_hr.data(), 1, 4,
+                                        txq_out.data(), txq_qi.data(), txq_q.data()) != 0)
+        edge_ok = false;
+      int8_t dec_f[256];
+      xq::txq::decode_txq_tile_s8(txq_out.data(), 4, dec_f);
+      for (int i = 0; i < 256; ++i) {
+        if (static_cast<float>(dec_f[i]) != txq_qi[i]) edge_ok = false;
+      }
+      txq_hr[3] = std::nanf("");
+      if (xq_encode_txq_w16_fisher_cuda(txq_w.data(), &sc1, nullptr, txq_hr.data(), 1, 4,
+                                        txq_out.data(), nullptr, nullptr) != -1)
         edge_ok = false;
     }
     xq_txq_release_workspace();

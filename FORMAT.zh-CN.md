@@ -1,4 +1,4 @@
-# XQ v2.2 二进制格式规范
+# XQ v3.0 二进制格式规范（与 v2.2 100% 线格式兼容）
 
 <p align="center">
   <a href="FORMAT.md">English</a> &nbsp;|&nbsp; <a href="FORMAT.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="FORMAT.ja.md">日本語</a>
@@ -8,7 +8,7 @@
 
 ## 1. 编解码器家族注册表
 
-**XQ (Xceed Quantization) v2.2** 定义了一套面向不同硬件微架构特化、按位精确的量化编解码器家族，共享统一校准与修复引擎（`XQ-Forge v2`）和可移植清单格式（`xq_manifest.json`）：
+**XQ (Xceed Quantization) v3.0** 定义了一套面向不同硬件微架构特化、按位精确的量化编解码器家族（与 `v2.2` 100% 线格式兼容），共享统一校准与修复引擎（`XQ-Forge v3.0`）和可移植清单格式（`xq_manifest.json`）：
 
 | 编解码器家族 | 格式 ID | 目标芯片架构 | 核心原语 | 块 / 超级瓦片布局 |
 |---|---|---|---|---|
@@ -162,13 +162,15 @@
 
 ---
 
-## 9. `XQ-Forge v2.2` 校准、`+0 B` 修复语义与旧版 `VTQ 1.0` 兼容性
+## 9. `XQ-Forge v3.0` 校准、`+0 B` 近端修复语义与旧版 `VTQ 1.0` 兼容性
 
-- **`XQ-Forge v2.2` 阶段 1 — 曲率排序逐层求解器（`gptaq_layer_solve(block_size=16|128, asym_alpha=0.25, actorder=True)` + `xq_forge_v2_block128_cuda`）**：
-  - 按对角海森能量降序排列块（`TXQ` 为 `block_size=16`、`VXQ`/`ATXQ` 为 `block_size=128`，Block-ActOrder），在满秩校准（`N / K >= 10×`）下执行精确舒尔补块级 LDLQ 与非对称 GPTAQ 跨层漂移补偿（实验参数 `asym_alpha = 0.25`）。
+- **`XQ-Forge v3.0` 阶段 1 — 曲率排序逐层求解器（`gptaq_layer_solve`、`reverse_cholesky_ldlq_factors`、`xq_encode_txq_w16_fisher_cuda`、`xq_forge_v2_block128_cuda`）**：
+  - 按对角海森能量降序排列块（`TXQ` 为 `block_size=16`、`VXQ`/`ATXQ` 为 `block_size=128`，Block-ActOrder），在满秩校准（`N / K >= 10×`）下执行精确舒尔补块级 LDLQ 与非对称 GPTAQ 跨层漂移补偿（`asym_alpha = 0.25`）。
+  - 不可变反向 Cholesky 因子（`reverse_cholesky_ldlq_factors`）以零额外 $O(K^3)$ 分解开销支持多轮坐标下降（Coordinate Descent），逐瓦片 Fisher × `row_scale^2` 加权（`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`）同时以输入曲率与输出敏感度约束 `TXQ` Viterbi 路径失真。
+  - 引擎融合混合比特分配器（`allocate_fused_group_budget`）将 `{attn_q, attn_k, attn_v, attn_output}` 与 `{ffn_gate, ffn_up, ffn_down}` 绑定到组内统一档位，确保混合精度检查点 100% 保留融合 GPU 调度（`attn_homog` 与 `ffn_homog_gated`）。
   - 在每个 `128` 列块（`VXQ`/`ATXQ`）内，在精确 $4 \times 4$ 海森块 $M_4$ 下执行因果 Step-4 滑动窗口 Lookahead-4 LDLQ-Viterbi，随后在不改变线缆格式的前提下，以 `+0 B` 对每行全部 `K/128` 个 FP16 块缩放执行岭稳定联合重解（`heal_block_scales_joint_hessian`）或闭式海森逐行缩放求解（`heal_row_scales_hessian`，用于 `TXQ`/`RowF32`）。
-- **`XQ-Forge v2.2` 阶段 2 — `+0 B` 乘性增益端到端 Forward-KL 修复（`xq.forge.e2e_heal`）**：
-  - 100% 冻结量化网格/整数码字，仅对现有逐行 FP32 缩放（`TXQ`）、逐块 FP16 缩放（`VXQ`/`ATXQ`）与现有 FP32 RMSNorm 增益采用无量纲乘性增益重参数化（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`，初值 `g = 1.0`），结合全词表 Top-K + 残余尾分布稀疏教师 Forward-KL（`KL(P_T || P_S)`）、`FrozenXQLinear` 无溢出 FP32 内积累加（及可选 FP16 预缩放辅助函数 `compute_safe_pow2_prescale(..., act_abs_max=...)`）与动态 `GradScaler` 进行端到端优化 — **零额外线缆字节（`+0 B`），零额外运行时 FLOP**。
+- **`XQ-Forge v3.0` 阶段 2 — `+0 B` OOD 正则化近端端到端 Forward-KL 修复（`xq.forge.e2e_heal`）**：
+  - 100% 冻结量化网格/整数码字，仅对现有逐行 FP32 缩放（`TXQ`）、逐块 FP16 缩放（`VXQ`/`ATXQ`）与现有 FP32 RMSNorm 增益采用无量纲乘性增益重参数化（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`，初值 `g = 1.0`），结合全词表 Top-K + 残余尾分布稀疏教师 Forward-KL（`KL(P_T || P_S)`）、零额外显存的 `g = 1.0` 近端 L2 锚点正则化（`prox_lambda = 5e-3`、`lr_scale = 1.5e-3`、`lr_norm = 2.0e-3`）、Top-K + 聚合残余尾 `EAR` 上界 / Top-1 评测（`compute_ear_and_top1`，当 `K = V` 时等于精确全词表 EAR）、`FrozenXQLinear` 无溢出 FP32 内积累加（及可选 FP16 预缩放辅助函数 `compute_safe_pow2_prescale(..., act_abs_max=...)`）与动态 `GradScaler` 进行端到端优化 — **零额外线缆字节（`+0 B`），零额外运行时 FLOP**。
 - **位级一致的 `TXQ v1` CUDA 解码路径（`include/xq/txq.h` 与 `txq_kernels.cuh`）**：
   - 在 CUDA 路径上，`decode_4wt_u8` 执行 `PRMT` 优先字节重排（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`，无进位精确落在 `[0..60]`），再由 `decode_4wt_s8` 转为对称有符号 `int8` `[-30..+30]`。本仓库参考内核（`include/xq/txq_kernels.cuh`）使用有符号 `__dp4a(int, int, ...)`（4-warp 归约，无需 `sum_a` 补偿）与 `mma.m16n8k32.s8.s8`；下游运行时（如 `CUDAXceed`）也可将 `decode_4wt_u8` 直接输入无符号权重 `dp4a.u32.s32` 并每块执行一次 `30 · sum_a` 偏置抵消（`W=8/SK=3`），与规范 `[-30..+30]` 定义保持逐位一致。
 - **旧版 `VTQ 1.0`（`VXQ v1`）兼容性**：头文件 `include/vtq/vtq.h` 自动转发至 `include/xq/vxq_v1.h`，对 `VTQ 1.0`（`GGUF Types 64..69`、4 状态 `CCE8`、`R_64` 双块 WHT 及 `Quadpair` 重排）保持 100% 二进制与 API 向后兼容。

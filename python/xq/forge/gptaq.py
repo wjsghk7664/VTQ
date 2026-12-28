@@ -105,6 +105,48 @@ def gptaq_layer_solve(
     return W_q.astype(np.float32), sqnr
 
 
+def reverse_cholesky_ldlq_factors(
+    H_perm: np.ndarray,
+    damp_rel: float = 0.01,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute immutable Reverse-Cholesky factors `(L_up, L_inv)` of an SPD Hessian `H_perm` [K, K]
+    such that `H_perm + damp*I = L_up @ L_up.T` with `L_up` upper-triangular and `L_inv = L_up^{-1}`.
+
+    For any column block `[c0:c1]`, the exact Schur-complement block precision and error-diffusion
+    operator are obtained in O(bs^2 * K) with ZERO per-block matrix inversions:
+        P_bb = L_up[c0:c1, c0:c1] @ L_up[c0:c1, c0:c1].T
+        diag(P_bb) = sum(L_up[c0:c1, c0:c1]^2, axis=1)
+        E_blk @ U  = (E_blk @ L_up[c0:c1, c0:c1]) @ L_inv[c0:c1, c1:]
+    Because `(L_up, L_inv)` are immutable, multi-pass Coordinate Descent reuses them at zero extra O(K^3) cost.
+    """
+    H = np.asarray(H_perm, dtype=np.float64).copy()
+    K = H.shape[0]
+    if H.ndim != 2 or H.shape[1] != K:
+        raise ValueError(f"H_perm must be square 2D, got shape {H.shape}")
+    mean_d = float(np.mean(np.diag(H)))
+    damp = max(float(damp_rel) * mean_d, 1e-8)
+    H[np.arange(K), np.arange(K)] += damp
+    H_flip = np.ascontiguousarray(H[::-1, ::-1])
+    Lf = None
+    last_err: Exception | None = None
+    prev_mult = 1.0
+    for mult in (1.0, 2.0, 5.0, 10.0, 50.0):
+        try:
+            if mult > prev_mult:
+                H_flip[np.arange(K), np.arange(K)] += (mult - prev_mult) * damp
+                prev_mult = mult
+            Lf = np.linalg.cholesky(H_flip)
+            break
+        except np.linalg.LinAlgError as exc:
+            last_err = exc
+    if Lf is None:
+        raise np.linalg.LinAlgError(f"Reverse Cholesky failed after damping retries: {last_err}")
+    L_up = np.ascontiguousarray(Lf[::-1, ::-1])
+    L_inv = np.linalg.solve(L_up, np.eye(K, dtype=np.float64))
+    return L_up, L_inv
+
+
 def gptaq_compensate_blocks(
     W: np.ndarray,
     X_teacher: np.ndarray,

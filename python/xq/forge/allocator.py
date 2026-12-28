@@ -8,7 +8,9 @@ under a strict total VRAM / average-bpw budget!
 from __future__ import annotations
 
 import dataclasses
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
 
 
 @dataclasses.dataclass(frozen=True)
@@ -17,6 +19,105 @@ class LayerCandidate:
     bpw: float
     byte_size: int
     loss_proxy: float  # Expected KL / H-weighted MSE distortion (lower is better!)
+
+
+def make_fisher_row_weights(
+    row_scale: np.ndarray,
+    f_out: Optional[np.ndarray] = None,
+    fisher_power: float = 0.5,
+    tile_rows: int = 16,
+    clip_lo: float = 0.15,
+    clip_hi: float = 6.0,
+) -> np.ndarray:
+    """
+    Compute exact per-tile normalized two-sided row importance weights for TXQ Fisher-Viterbi:
+        w_m = (row_scale[m]^2) * (f_out[m] / median(f_out))^fisher_power
+    normalized to unit mean per `tile_rows`-row tile and clamped to `[clip_lo, clip_hi]`.
+    Returns float32 array of shape `[M // tile_rows, tile_rows]`.
+    """
+    rs = np.asarray(row_scale, dtype=np.float64).reshape(-1)
+    M = rs.shape[0]
+    if M == 0 or (M % tile_rows) != 0:
+        raise ValueError(f"row_scale length {M} must be a positive multiple of tile_rows={tile_rows}")
+    w = np.maximum(rs * rs, 1e-20)
+    if f_out is not None:
+        f = np.asarray(f_out, dtype=np.float64).reshape(-1)
+        if f.shape[0] != M:
+            raise ValueError(f"f_out length {f.shape[0]} != row_scale length {M}")
+        f = np.maximum(f, 1e-20)
+        med = max(float(np.median(f)), 1e-20)
+        w = w * np.power(f / med, float(fisher_power))
+    w_t = w.reshape(M // tile_rows, tile_rows)
+    w_t = w_t / np.maximum(w_t.mean(axis=1, keepdims=True), 1e-20)
+    return np.clip(w_t, float(clip_lo), float(clip_hi)).astype(np.float32)
+
+
+def allocate_fused_group_budget(
+    tensor_candidates: Dict[str, List[LayerCandidate]],
+    fused_groups: Sequence[Tuple[str, Sequence[str]]],
+    max_total_bytes: int,
+) -> Tuple[Dict[str, LayerCandidate], int, float]:
+    """
+    Engine-Fused Block Fisher-Optimal Mixed-Precision Allocator (XQ-Forge v3.0).
+
+    Ties all tensors within each fused group (e.g., Attention `{attn_q, attn_k, attn_v, attn_output}`
+    and FFN `{ffn_gate, ffn_up, ffn_down}`) to a single common `tier_name` so every layer remains
+    homogeneous for fused QKV / Gate+Up GPU dispatch (`attn_homog` & `ffn_homog_gated`), then
+    solves the exact convex-hull marginal sensitivity-per-byte optimization under `max_total_bytes`.
+
+    Returns `(per_tensor_selected_map, total_bytes, total_loss_proxy)`.
+    """
+    grouped_cands: Dict[str, List[LayerCandidate]] = {}
+    group_member_lookup: Dict[str, Dict[str, Dict[str, LayerCandidate]]] = {}
+    grouped_tensors = set()
+
+    for gname, members in fused_groups:
+        if gname in grouped_cands:
+            raise ValueError(f"Duplicate fused group name {gname!r}")
+        if not members:
+            raise ValueError(f"Fused group {gname!r} must contain at least one tensor")
+        member_maps: Dict[str, Dict[str, LayerCandidate]] = {}
+        common_tiers = None
+        for m in members:
+            if m not in tensor_candidates:
+                raise KeyError(f"Tensor {m!r} in fused group {gname!r} not found in tensor_candidates")
+            if m in grouped_tensors:
+                raise ValueError(f"Tensor {m!r} assigned to multiple fused groups")
+            grouped_tensors.add(m)
+            tmap = {c.tier_name: c for c in tensor_candidates[m]}
+            member_maps[m] = tmap
+            common_tiers = set(tmap.keys()) if common_tiers is None else (common_tiers & set(tmap.keys()))
+        if not common_tiers:
+            raise ValueError(f"Fused group {gname!r} has no common tier_name across members {list(members)}")
+        g_list: List[LayerCandidate] = []
+        for tname in sorted(common_tiers):
+            tot_b = sum(member_maps[m][tname].byte_size for m in members)
+            tot_l = sum(member_maps[m][tname].loss_proxy for m in members)
+            avg_bpw = float(sum(member_maps[m][tname].bpw for m in members)) / float(len(members))
+            g_list.append(LayerCandidate(tier_name=tname, bpw=avg_bpw, byte_size=tot_b, loss_proxy=tot_l))
+        grouped_cands[gname] = g_list
+        group_member_lookup[gname] = member_maps
+
+    # Include any ungrouped standalone tensors directly:
+    standalone: List[str] = []
+    for tname, cands in tensor_candidates.items():
+        if tname not in grouped_tensors:
+            if tname in grouped_cands:
+                raise ValueError(f"Standalone tensor name {tname!r} collides with a fused group name")
+            grouped_cands[tname] = cands
+            standalone.append(tname)
+
+    sel_groups, used_bytes, total_loss = allocate_mixed_precision_budget(grouped_cands, max_total_bytes)
+
+    per_tensor: Dict[str, LayerCandidate] = {}
+    for gname, members in fused_groups:
+        chosen_tier = sel_groups[gname].tier_name
+        for m in members:
+            per_tensor[m] = group_member_lookup[gname][m][chosen_tier]
+    for tname in standalone:
+        per_tensor[tname] = sel_groups[tname]
+
+    return per_tensor, used_bytes, total_loss
 
 
 def allocate_mixed_precision_budget(
