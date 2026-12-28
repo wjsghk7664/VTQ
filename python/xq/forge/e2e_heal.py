@@ -29,7 +29,6 @@ class E2EHealConfig:
     grad_accum: int = 4
     lr_scale: float = 1.5e-3
     lr_norm: float = 2.0e-3
-    prox_lambda: float = 5.0e-3
     warmup_steps: int = 16
     min_gain: float = 0.50
     max_gain: float = 1.50
@@ -38,6 +37,7 @@ class E2EHealConfig:
     grad_scaler_growth_factor: float = 1.5
     grad_scaler_growth_interval: int = 20
     log_interval: int = 20
+    prox_lambda: float = 5.0e-3
 
 
 def _require_torch():
@@ -219,10 +219,13 @@ def sparse_topk_forward_kl(student_logits, teacher_indices, teacher_probs, inclu
 
 def compute_ear_and_top1(student_logits, teacher_indices, teacher_probs):
     """
-    Compute exact Expected Acceptance Rate (`EAR = sum_v min(P_T(v), P_S(v))` including aggregated
-    non-Top-K tail mass) and Top-1 teacher-agreement rate in `[0, 1]`.
+    Compute the Top-K + aggregated-tail Expected Acceptance Rate upper bound
+    (`sum_{k in Top-K} min(P_T(k), P_S(k)) + min(P_T_tail, P_S_tail)`) and Top-1
+    teacher-agreement rate in `[0, 1]`.
 
-    `EAR` measures exact speculative-decoding / sampling distribution overlap (`1.0` = identical).
+    Note: Because non-Top-K probabilities are collapsed into a single residual tail bucket,
+    the returned EAR is an upper bound on exact full-vocabulary `sum_v min(P_T(v), P_S(v))`
+    whenever `K < V` (and equals exact full-vocabulary EAR when full-vocab `K = V` is passed).
     """
     torch = _require_torch()
     with torch.no_grad():

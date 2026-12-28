@@ -162,7 +162,7 @@
 
 #### D. `XQ v3.0` + `XQ-Forge v3.0`: 0%-Overlap 4-Split OOD 품질 및 단일 V100 런타임 돌파 (`Qwen3-8B`)
 
-`wt_test`·`ood_code`·`ood_en`·`ood_ko` 4개 테스트 스플릿과 0% 중복인 균형 멀티 도메인 청크로만 캘리브레이션 및 `200`스텝 Proximal Forward-KL 힐링(`prox_lambda=5e-3`) 수행(교사 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH 본체 통제 비교):
+`wt_test`·`ood_code`·`ood_en`·`ood_ko` 4개 테스트 스플릿과 0% 중복인 균형 멀티 도메인 청크로만 캘리브레이션 및 `200`스텝 Proximal Forward-KL 힐링(`prox_lambda=5e-3`) 수행(교사 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH 본체 통제 비교; `KL` 및 `EAR`는 희소 교사 `Top-64 + 집계 잔여 꼬리` 기준으로 산출하며, `EAR`는 Top-64 + 집계 꼬리 상한):
 
 | 구성 (`Qwen3-8B`) | 실효 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL (v2.2 대비)** | **OOD-AVG EAR** |
 |---|---:|---:|---:|---:|---:|---:|---:|

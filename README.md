@@ -162,7 +162,7 @@ Evaluated on `Qwen3-8B-Q8_0.gguf` (all 36 layers / 252 linear projections quanti
 
 #### D. `XQ v3.0` + `XQ-Forge v3.0`: 0%-Overlap 4-Split OOD Quality & Single-V100 Runtime Breakthrough (`Qwen3-8B`)
 
-Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) strictly on disjoint balanced multi-domain chunks (0% overlap with `wt_test`, `ood_code`, `ood_en`, and `ood_ko`; Teacher `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH body comparison):
+Calibrated and healed (`200` steps Proximal Forward-KL, `prox_lambda=5e-3`) strictly on disjoint balanced multi-domain chunks (0% overlap with `wt_test`, `ood_code`, `ood_en`, and `ood_ko`; Teacher `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`, `Q8_0` LMH body comparison; `KL` and `EAR` evaluated via `Top-64 + aggregated-tail` sparse teacher probabilities, where `EAR` is the Top-64 + aggregated-tail upper bound):
 
 | Configuration (`Qwen3-8B`) | Eff. `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL (vs. v2.2)** | **OOD-AVG EAR** |
 |---|---:|---:|---:|---:|---:|---:|---:|

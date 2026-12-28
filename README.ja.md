@@ -162,7 +162,7 @@
 
 #### D. `XQ v3.0` + `XQ-Forge v3.0`：非重複 4 分割 OOD 品質および単一 V100 ランタイム突破（`Qwen3-8B`）
 
-`wt_test`・`ood_code`・`ood_en`・`ood_ko` の 4 テスト分割と重複 0% のバランス多領域チャンクのみで校正および `200` 歩 Proximal Forward-KL ヒーリング（`prox_lambda=5e-3`）を実施（教師 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`、`Q8_0` LMH 本体同条件比較）：
+`wt_test`・`ood_code`・`ood_en`・`ood_ko` の 4 テスト分割と重複 0% のバランス多領域チャンクのみで校正および `200` 歩 Proximal Forward-KL ヒーリング（`prox_lambda=5e-3`）を実施（教師 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`、`Q8_0` LMH 本体同条件比較；`KL` および `EAR` はスパース教師 `Top-64 + 集約残余テール` 基準で算出し、`EAR` は Top-64 + 集約テール上界）：
 
 | 構成（`Qwen3-8B`） | 実効 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL（v2.2 比）** | **OOD-AVG EAR** |
 |---|---:|---:|---:|---:|---:|---:|---:|

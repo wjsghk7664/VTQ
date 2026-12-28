@@ -162,7 +162,7 @@
 
 #### D. `XQ v3.0` + `XQ-Forge v3.0`：零重叠 4 分割 OOD 质量与单卡 V100 运行时突破（`Qwen3-8B`）
 
-严格在 `wt_test`、`ood_code`、`ood_en`、`ood_ko` 四个测试分割零重叠的均衡多域校准块上完成校准与 `200` 步 Proximal Forward-KL 修复（`prox_lambda=5e-3`；教师 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`，`Q8_0` LMH 主体同口径对比）：
+严格在 `wt_test`、`ood_code`、`ood_en`、`ood_ko` 四个测试分割零重叠的均衡多域校准块上完成校准与 `200` 步 Proximal Forward-KL 修复（`prox_lambda=5e-3`；教师 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`，`Q8_0` LMH 主体同口径对比；`KL` 与 `EAR` 基于稀疏教师 `Top-64 + 聚合残余尾` 计算，其中 `EAR` 为 Top-64 + 聚合尾上界）：
 
 | 配置（`Qwen3-8B`） | 有效 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL（相对 v2.2）** | **OOD-AVG EAR** |
 |---|---:|---:|---:|---:|---:|---:|---:|

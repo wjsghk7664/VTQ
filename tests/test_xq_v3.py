@@ -101,6 +101,17 @@ class TestXqForgeV3Numpy(unittest.TestCase):
         with self.assertRaises(ValueError):
             allocate_fused_group_budget(tensor_cands, [("lm_head", attn_members)], 2000)
 
+    def test_e2e_heal_config_positional_backward_compat(self):
+        cfg_pos = E2EHealConfig(200, 4, 0.002, 0.001, 16, 0.5, 1.5)
+        self.assertEqual(cfg_pos.steps, 200)
+        self.assertEqual(cfg_pos.grad_accum, 4)
+        self.assertAlmostEqual(cfg_pos.lr_scale, 0.002)
+        self.assertAlmostEqual(cfg_pos.lr_norm, 0.001)
+        self.assertEqual(cfg_pos.warmup_steps, 16)
+        self.assertAlmostEqual(cfg_pos.min_gain, 0.5)
+        self.assertAlmostEqual(cfg_pos.max_gain, 1.5)
+        self.assertAlmostEqual(cfg_pos.prox_lambda, 5.0e-3)
+
 
 class TestXqForgeV3Torch(unittest.TestCase):
     def test_compute_ear_and_top1_and_proximal_heal(self):
