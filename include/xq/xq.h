@@ -1,8 +1,8 @@
 #pragma once
 // xq/include/xq/xq.h
-// XQ (Xceed Quantization) Master Umbrella Header (v3.0 — 100% wire-compatible with v2.2).
+// XQ (Xceed Quantization) Master Umbrella Header (v4.0 — 100% wire-compatible with v2.2 / v3.0).
 //
-// Architecture-Specialized Codec Family (40-GPU Real-Silicon Atlas Mapped + Shared XQ-Forge v3.0 Engine):
+// Architecture-Specialized Codec Family (40-GPU Real-Silicon Atlas Mapped + Shared XQ-Forge v4.0 Engine):
 //   - VXQ v1 (`xq/vxq_v1.h`): Legacy VTQ 1.0 (Volta sm_70 CCE8, GGUF 64..69, 100% backward compatible)
 //   - VXQ v2 (`xq/vxq.h`)   : Volta sm_70 Dual-Issue 0-rotr Q2/Q4 Warp-Chained Quadpair (0.5..6.0 bpw + T4-Fast,
 //                             0 LUT, 0 B weight SMEM, 0 xsum 0x6000 Direct-HMMA, R_64/R_128 WHT)
@@ -15,7 +15,7 @@
 //   - HXQ    (`xq/axq.h`)   : Hopper (sm_90a) H100 (50 MiB L2) / H200 (60 MiB L2, 4.68 TB/s) WGMMA FP8 & RS policy
 //   - BXQ    (`xq/bxq.h`)   : Blackwell DC B200 (`sm_100a`), Blackwell Ultra B300 (`sm_103a`, Ultra K=96 FP4 & 2x EX2),
 //                             & Blackwell Workstation/GeForce (`sm_120a`: Consumer MXFP8 2.00x free speedup + FP6 fuse guard)
-//   - XQ-KV  (`xq/xq_kv.h`) : Asymmetric KV Cache (128-dim k4_rot 80 B rec., 128/256-dim NVFP4 + 1-bit QJL, Exact Q)
+//   - XQ-KV  (`xq/xq_kv.h`) : Asymmetric & Mean-Centered Spherical KV Cache (XQ-KV v2 2/3/4-bit + NVFP4/QJL, Exact Q)
 //
 // Copyright 2026 XQ Contributors
 // SPDX-License-Identifier: Apache-2.0
@@ -31,7 +31,7 @@
 
 namespace xq {
 
-inline constexpr int kXQVersionMajor = 3;
+inline constexpr int kXQVersionMajor = 4;
 inline constexpr int kXQVersionMinor = 0;
 
 enum class SiliconTier : uint8_t {

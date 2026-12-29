@@ -1,4 +1,4 @@
-# XQ v3.0 二进制格式规范（与 v2.2 100% 线格式兼容）
+# XQ v4.0 二进制格式规范（与 v2.2 / v3.0 100% 线格式兼容）
 
 <p align="center">
   <a href="FORMAT.md">English</a> &nbsp;|&nbsp; <a href="FORMAT.ko.md">한국어</a> &nbsp;|&nbsp; <strong>简体中文</strong> &nbsp;|&nbsp; <a href="FORMAT.ja.md">日本語</a>
@@ -8,7 +8,7 @@
 
 ## 1. 编解码器家族注册表
 
-**XQ (Xceed Quantization) v3.0** 定义了一套面向不同硬件微架构特化、按位精确的量化编解码器家族（与 `v2.2` 100% 线格式兼容），共享统一校准与修复引擎（`XQ-Forge v3.0`）和可移植清单格式（`xq_manifest.json`）：
+**XQ (Xceed Quantization) v4.0** 定义了一套面向不同硬件微架构特化、按位精确的量化编解码器家族（与 `v2.2` / `v3.0` 100% 线格式兼容），共享统一校准与修复引擎（`XQ-Forge v4.0`）和可移植清单格式（`xq_manifest.json`）：
 
 | 编解码器家族 | 格式 ID | 目标芯片架构 | 核心原语 | 块 / 超级瓦片布局 |
 |---|---|---|---|---|
@@ -18,8 +18,8 @@
 | **`TXQ v1`** | `112..117` | 全部 GPU (`sm_70..sm_120a`) 与 CPU 目标（`1.5..4.0 bpw`） | 边索引 `W=16` 尾咬纯 INT8 `IH4`（`[-30..+30]`、`1-IMAD`、零 LUT、零 FP16 ALU、零 2D 输出阿达玛） | `[16×16]`（`48..128 B`，`16B` 对齐）→ `[16×32]` INT8 IMMA 超级瓦片 |
 | **`AXQ v1`** | 策略 + `FP8`/`ATXQ`/`TXQ`/`BXQ-FP4` | NVIDIA Ada (`sm_89`) | Dual-8（`M<=16` `AdaPair-S8`/`TXQ`；`M>16` 消费级 `FP8 accF16` `2.00×` vs. DC/WS `FP8 accF32`） | `128` / `[8×128]` / `[16×16]` |
 | **`HXQ v2`** | 策略 + `FP8`/`ATXQ` | NVIDIA Hopper (`sm_90a`, H100 `50 MiB` L2 / H200 `60 MiB` L2) | 屋顶线感知 TMA + `WGMMA_FP8` / `WGMMA_FP16_accF32_RS`（面向 H200 `4.8 TB/s` 的 `ATXQ-Q2` `T4.0-Fast`） | `128` / `[8×128]` |
-| **`BXQ v1.2`** | `39, 40, 70, 71` | NVIDIA Blackwell（`sm_100a` B200、`sm_103a` B300 Ultra `K=96`、`sm_120a` PRO/GeForce）与 Rubin | 原生 `NVFP4`（`H-MultiScale` + 2-Term `W4A4`）、`MXFP4`（B200 `+97 MHz` TDP 余量）、`MXFP6-E2M3`（WS/DC `1.00×`）、`MXFP8`（消费级 `sm_120a` `2.00×` 免费 `accF32`） | `64` (`36 B`) ↔ `288 B` SP / `32` (`25 B`) ↔ `200 B` SP |
-| **`XQ-KV`** | 非对称 KV | 全部 GPU 与 CPU 后端 | Key：`R_128` Group-32 INT4 或 `H_128`/`H_256` + `NVFP4` + 1-bit Rademacher QJL；Query 保持精确 `FP32/FP16` | `128` 维 = `80 B`/`92 B`；`256` 维 = `180 B` |
+| **`BXQ v1.3`** | `39, 40, 70, 71` | NVIDIA Blackwell（`sm_100a` B200、`sm_103a` B300 Ultra `K=96`、`sm_120a` PRO/GeForce）与 Rubin | 原生 `MXFP4`（`id=39`，`17 B/32` = `4.250 bpw`，`H-MultiScale` + 2-Term）、`NVFP4`（`H-MultiScale` + 2-Term `W4A4`）、`MXFP6-E2M3`（WS/DC `1.00×`）、`MXFP8`（消费级 `sm_120a` `2.00×` 免费 `accF32`） | `32` (`17 B`) ↔ `136 B` SP / `64` (`36 B`) ↔ `288 B` SP / `32` (`25 B`) ↔ `200 B` SP |
+| **`XQ-KV v2`** | 非对称 KV | 全部 GPU 与 CPU 后端 | 在线按头均值中心化（`+0 B/tok`）：`R_128` `k4_rot_centered`（`80 B`）、球面 Lloyd-Max `2/3/4b` + 1-bit QJL（`52/68/84 B` K）、`val_centered`（`34/50/66 B` V）；以及 v1 `NVFP4+QJL`（`92/180 B`）；Query 保持精确 `FP32/FP16` | `128` 维 K = `52/68/80/84/92 B`，V = `34/50/66 B`；`256` 维 K = `180 B` |
 
 ---
 
@@ -137,40 +137,47 @@
 
 ---
 
-## 7. `BXQ v1.2` 微缩放浮点格式与实测芯片调度策略
+## 7. `BXQ v1.3` 微缩放浮点格式与实测芯片调度策略
 
-1. **`BXQ-FP4`（`id = 40`，`64` 元素 = `36 B` = `4.500 bpw`）**：
+1. **`BXQ-MXFP4`（`id = 39`，`32` 元素 = `17 B` = `4.250 bpw`）**：
+   - `[1 B UE8M0 共享二的幂缩放 (exp + 127)] + [16 B 打包 FP4 E2M1 半字节]`，采用标准 `GGML_TYPE_MXFP4` 半区拆分顺序（`i = 0..15`：`byte[1 + i] = lo(elem[i]) | (hi(elem[i + 16]) << 4)`）。
+   - 采用曲率加权 **`H-MultiScale`（`de ∈ {0, -1, -2}`，`+0 B`，`encode_block_mxfp4_hmultiscale` / `xq_encode_bxq_mxfp4_cuda`）** 与可选双项残差（`quant_block_mxfp4_twoterm`）编码；第二层 **`MXFP4-SP`** `[8×32] = 136 B`（`8 B` 缩放 + `128 B` 半字节，`pack_bxq_mxfp4_sp`）。
+   - 在 `B200`（`sm_100a`）上，`MXFP4` 相比 `NVFP4` 拥有更充裕的 TDP 余量（`+97 MHz` 加速时钟）；在 `B300`（`sm_103a`）上调度原生 `Ultra K=96`（`k_size=1<<31`）。
+2. **`BXQ-FP4`（`id = 40`，`64` 元素 = `36 B` = `4.500 bpw`）**：
    - `[4 B UE4M3 块缩放（每 16 元素 1 B）] + [32 B 打包 FP4 E2M1 半字节]` + 每张量 FP32 `scale2`。
    - 采用无旋转曲率加权 **`H-MultiScale`（`divs = {6.0, 4.0, 5.0, 3.0, 2.5}`，`+0 B`）** 编码；第二层 **`NVFP4-SP`** `[8×64] = 288 B`（`32 B` 缩放 + `256 B` 码字）。
    - **双项残差 `W4A4`**：用共享 `scale2` 的两个 `36 B` 项表示激活 $A \approx s_2 (Q_1 S_1 + Q_2 S_2)$，权重仅读取一次。
    - **Blackwell Ultra `sm_103a`（`B300`）**：调度原生 `Ultra K=96`（`k_size=1<<31`）`NVFP4`/`MXFP4` Tensor Core 指令与 `2×` `MUFU.EX2`（`227 KiB` SMEM 上限）。
-2. **`BXQ-FP6`（`id = 71`，`MXFP6-E2M3`，`32` 元素 = `25 B` = `6.250 bpw`）**：
+3. **`BXQ-FP6`（`id = 71`，`MXFP6-E2M3`，`32` 元素 = `25 B` = `6.250 bpw`）**：
    - `[1 B UE8M0 二的幂缩放] + [24 B 紧凑 6 位 E2M3 编码]`（每 3 字节小端 `w24` 存放 4 个码字，零填充位，最大幅值 `7.5`）。
    - 第二层 **`MXFP6-SP`** `[8×32] = 200 B`（`8 B` 缩放 + `192 B` 码字）。
    - **消费级 `sm_120a` 熔断保护**：Blackwell 数据中心（`sm_100a`/`sm_103a`）与工作站（`RTX PRO 6000..4000`）全速 `1.00×`，但消费级 GeForce `sm_120a` 被限速至 `0.50×`，因此 `>= 6 bpw` 自动路由至满速 `MXFP8`。
-3. **`BXQ-FP8`（`id = 70`，`MXFP8`，`32` 元素 = `33 B` = `8.250 bpw`）**：`[1 B UE8M0] + [32 B E4M3FN]`。
+4. **`BXQ-FP8`（`id = 70`，`MXFP8`，`32` 元素 = `33 B` = `8.250 bpw`）**：`[1 B UE8M0] + [32 B E4M3FN]`。
    - 在消费级 GeForce `sm_120a`（`RTX 5090..5060`）上，块缩放 `MXFP8`（`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32...f32.e4m3.e4m3.f32.ue8m0`）以精确 FP32 累加实现 **`1.00×` 满速（较普通 `FP8 accF32` 快 `2.00×`）**（`sm_120a` SMEM 上限 `99 KiB`）。
 
 ---
 
-## 8. `XQ-KV` 非对称 KV 缓存（`head_dim = 128` 与 `head_dim = 256`）
+## 8. `XQ-KV v2` 在线均值中心化非对称 KV 缓存（`head_dim = 128` 与 `256`）
 
-- **`head_dim = 128` 流式旋转 Group-32 INT4（`80 B`，较 FP16 `256 B` 降低 `68.8%`）**：对 Key 施加精确正交 $R_{128}$ FWHT 后执行 `4 × 32` 元素非对称 4-bit 分组量化（`16 B` FP16 缩放/最小值元数据 + `64 B` 打包半字节），无需离线逐通道缓冲区即可在线消除 Key 通道离群值（`encode_key_head128_k4_rot`）。
-- **`head_dim = 128` 无偏 `NVFP4 + QJL`（`92 B`，较 FP16 `256 B` 降低 `64.1%`）**：施加正交 $H_{128}$、`8 × 16` 元素 `NVFP4`（`64 B` 码字 + `8 B` UE4M3 缩放）与 1-bit Rademacher QJL 残差草图（`4 × u32` 符号位 + `1 × f32` $\sqrt{\pi / 256}\|r\|_2$ = `20 B`；`encode_key_head128_nvfp4_qjl`）。
-- **`head_dim = 256` 无偏 `NVFP4 + QJL`（`180 B`，较 FP16 `512 B` 降低 `64.8%`）**：施加正交 $H_{256}$（`1/16` 缩放）、`16 × 16` 元素 `NVFP4`（`128 B` 码字 + `16 B` UE4M3 缩放）与 1-bit Rademacher QJL 残差草图（`8 × u32` 符号位 + `1 × f32` $\sqrt{\pi / 512}\|r\|_2$ = `36 B`；`encode_key_head256_nvfp4_qjl`）。
+- **在线按头均值中心化（`RunningHeadMean128`，`+0 B/token`）**：按头流式维护 Welford 均值 $\mu_K, \mu_V \in \mathbb{R}^{128}$（`+0 B/token`），在旋转与量化前消除巨幅 DC 通道偏置，并在每个查询头中一次性精确合并标量 $q \cdot \mu_K$。
+- **`head_dim = 128` 均值中心化旋转 Group-32 INT4（`80 B`，较 FP16 `256 B` 降低 `68.8%`）**：施加正交 $R_{128}(k - \mu_K)$ 后执行 `4 × 32` 元素非对称 4-bit 分组量化（`16 B` FP16 缩放/最小值元数据 + `64 B` 打包半字节；`encode_key_head128_k4_rot_centered` / v1 `encode_key_head128_k4_rot`）。
+- **`head_dim = 128` 均值中心化球面 Lloyd-Max + 1-bit QJL Key（`2/3/4-bit`：`52 B / 68 B / 84 B`）**：对 $R_{128}(k - \mu_K)$ 归一化坐标采用精确 $\text{Beta}((d-1)/2, (d-1)/2)$ 球面 Lloyd-Max 码本（`kSphereLloyd{2,3,4}`：`32/48/64 B` 码字 + `2 B` 范数）量化，并附加无偏 1-bit Rademacher QJL 残差草图（`4 × u32` 符号位 + `1 × f32` $\sqrt{\pi / 256}\|r\|_2$ = `20 B`；`encode_key_head128_tq_qjl_centered`）。
+- **`head_dim = 128` 均值中心化球面 Lloyd-Max Value（`2/3/4-bit`：`34 B / 50 B / 66 B`）**：对 $R_{128}(v - \mu_V)$ 量化（`encode_val_head128_centered`），支持 FlashAttention 单次末尾逆变换恒等式（`decode_val_head128_centered_rot`：在旋转域累加全部 Value 后于末尾仅执行 1 次 $R_{128}^{-1}$ + $\mu_V$）。
+- **`head_dim = 128` 与 `256` 无偏 `NVFP4 + QJL`（`92 B` / `180 B`）**：正交 $H_{128}$/$H_{256}$ + `NVFP4`（`16` 元素 `UE4M3`）+ 1-bit Rademacher QJL 残差（`encode_key_head128_nvfp4_qjl`、`encode_key_head256_nvfp4_qjl`）。
 - Query `Q` 始终保持精确 FP32/FP16（严禁对 `Q` 二次量化）。
 
 ---
 
-## 9. `XQ-Forge v3.0` 校准、`+0 B` 近端修复语义与旧版 `VTQ 1.0` 兼容性
+## 9. `XQ-Forge v4.0` 校准、`+0 B` 近端修复、`PV-XQ v4` 与旧版 `VTQ 1.0` 兼容性
 
-- **`XQ-Forge v3.0` 阶段 1 — 曲率排序逐层求解器（`gptaq_layer_solve`、`reverse_cholesky_ldlq_factors`、`xq_encode_txq_w16_fisher_cuda`、`xq_forge_v2_block128_cuda`）**：
-  - 按对角海森能量降序排列块（`TXQ` 为 `block_size=16`、`VXQ`/`ATXQ` 为 `block_size=128`，Block-ActOrder），在满秩校准（`N / K >= 10×`）下执行精确舒尔补块级 LDLQ 与非对称 GPTAQ 跨层漂移补偿（`asym_alpha = 0.25`）。
-  - 不可变反向 Cholesky 因子（`reverse_cholesky_ldlq_factors`）以零额外 $O(K^3)$ 分解开销支持多轮坐标下降（Coordinate Descent），逐瓦片 Fisher × `row_scale^2` 加权（`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`）同时以输入曲率与输出敏感度约束 `TXQ` Viterbi 路径失真。
-  - 引擎融合混合比特分配器（`allocate_fused_group_budget`）将 `{attn_q, attn_k, attn_v, attn_output}` 与 `{ffn_gate, ffn_up, ffn_down}` 绑定到组内统一档位，确保混合精度检查点 100% 保留融合 GPU 调度（`attn_homog` 与 `ffn_homog_gated`）。
-  - 在每个 `128` 列块（`VXQ`/`ATXQ`）内，在精确 $4 \times 4$ 海森块 $M_4$ 下执行因果 Step-4 滑动窗口 Lookahead-4 LDLQ-Viterbi，随后在不改变线缆格式的前提下，以 `+0 B` 对每行全部 `K/128` 个 FP16 块缩放执行岭稳定联合重解（`heal_block_scales_joint_hessian`）或闭式海森逐行缩放求解（`heal_row_scales_hessian`，用于 `TXQ`/`RowF32`）。
-- **`XQ-Forge v3.0` 阶段 2 — `+0 B` OOD 正则化近端端到端 Forward-KL 修复（`xq.forge.e2e_heal`）**：
-  - 100% 冻结量化网格/整数码字，仅对现有逐行 FP32 缩放（`TXQ`）、逐块 FP16 缩放（`VXQ`/`ATXQ`）与现有 FP32 RMSNorm 增益采用无量纲乘性增益重参数化（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`，初值 `g = 1.0`），结合全词表 Top-K + 残余尾分布稀疏教师 Forward-KL（`KL(P_T || P_S)`）、零额外显存的 `g = 1.0` 近端 L2 锚点正则化（`prox_lambda = 5e-3`、`lr_scale = 1.5e-3`、`lr_norm = 2.0e-3`）、Top-K + 聚合残余尾 `EAR` 上界 / Top-1 评测（`compute_ear_and_top1`，当 `K = V` 时等于精确全词表 EAR）、`FrozenXQLinear` 无溢出 FP32 内积累加（及可选 FP16 预缩放辅助函数 `compute_safe_pow2_prescale(..., act_abs_max=...)`）与动态 `GradScaler` 进行端到端优化 — **零额外线缆字节（`+0 B`），零额外运行时 FLOP**。
+- **`XQ-Forge v4.0` 阶段 0 — 零开销等变 SwiGLU 离群通道缩放（`xq.forge.transforms`，`+0 B`，运行时 `0` FLOP）**：
+  - 仅对 FFN 中间层离群通道（`rms > threshold * median`，默认 `alpha=0.35, threshold=8.0, max_scale=3.5`）执行精确 SwiGLU 等变缩放 `W_up' = W_up / s[:, None]`、`W_down' = W_down * s[None, :]`，**严禁吸收 RMSNorm 权重**（避免将残差流离群值扩散到全部 `128` 列旋转块）。
+- **`XQ-Forge v4.0` 阶段 1 — `Beam-32 / Lookahead-6` GPU 因果 LDLQ + 精确单调全海森 BCD（`xq_forge_v4_block128_cuda`、`xq.forge.bcd`、`xq_encode_txq_w16_fisher_cuda`）**：
+  - 按对角海森能量降序排列块（`TXQ` 为 `block_size=16`、`VXQ`/`ATXQ` 为 `block_size=128`，Block-ActOrder），利用不可变反向 Cholesky 因子（`reverse_cholesky_ldlq_factors`）与满秩校准（`N / K >= 10×`）执行精确舒尔补块级 LDLQ 及非对称 GPTAQ 跨层漂移补偿（`asym_alpha = 0.25`）。
+  - 在每个 `128` 列块（`VXQ`/`ATXQ`）内，`k_xq_block128_causal_ldlq_v4` 执行全 32-lane 线程束驻留 `Beam-32 / Lookahead-6` + 每 lane Top-3 线程束双调归并（`0 B` 溢出，`~6.4–6.9 KiB` SMEM）与可选精炼初始缩放 `d_init_sc`，随后运行增量精确全海森块坐标下降（`RH = W G_eff - Q H_bcd`，仅在全海森二次误差严格下降时接受）并以 `+0 B` 执行联合块缩放重解（`heal_block_scales_joint_hessian`）或闭式海森逐行缩放求解（`heal_row_scales_hessian`）。
+  - **144 块引擎融合混合比特分配器（`build_144_engine_fused_groups`）**：在全显存驻留层上解耦 `{attn_output}` 与 `{ffn_down}`，每层形成 4 个独立组（`{QKV}`、`{Wo}`、`{Gate+Up}`、`{Down}` × `L` 层 = 36 层共 `144` 组），在 `0` 额外内核启动的前提下 100% 保留融合 GPU 调度（`attn_homog` 与 `ffn_homog_gated`）。
+- **`XQ-Forge v4.0` 阶段 2 — `+0 B` 近端端到端 Forward-KL 修复 + 精确二阶高斯-牛顿信赖域 `PV-XQ v4`（`xq.forge.e2e_heal`、`xq.forge.pv_xq`）**：
+  - 通过无量纲乘性增益（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`）、全词表 Top-K + 残余尾分布 Forward-KL（`KL(P_T || P_S)`）与近端 L2 锚点正则化（`prox_lambda = 5e-3`）优化现有缩放与 RMSNorm 增益，随后执行 **`PV-XQ v4`**：基于精确 $T$-不变秩-1 高斯-牛顿曲率 $H_{ij} = (\sum_t u_{t,i}^2)(\sum_t x_{\text{rot},t,j}^2)$ 构造阻尼自然牛顿目标并离散重编码（`VXQ [1,128]` 与 `TXQ [16,16]`），仅接受满足二阶信赖域门控 $\langle g_W, \Delta W \rangle + \frac{\gamma}{2}\sum H_{ij}\Delta W_{ij}^2 < 0$（$\gamma = 1.5$）的离散更新，并执行 PV 后缩放/归一化微调 — **零额外线缆字节（`+0 B`），零额外运行时 FLOP**。
 - **位级一致的 `TXQ v1` CUDA 解码路径（`include/xq/txq.h` 与 `txq_kernels.cuh`）**：
   - 在 CUDA 路径上，`decode_4wt_u8` 执行 `PRMT` 优先字节重排（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`，无进位精确落在 `[0..60]`），再由 `decode_4wt_s8` 转为对称有符号 `int8` `[-30..+30]`。本仓库参考内核（`include/xq/txq_kernels.cuh`）使用有符号 `__dp4a(int, int, ...)`（4-warp 归约，无需 `sum_a` 补偿）与 `mma.m16n8k32.s8.s8`；下游运行时（如 `CUDAXceed`）也可将 `decode_4wt_u8` 直接输入无符号权重 `dp4a.u32.s32` 并每块执行一次 `30 · sum_a` 偏置抵消（`W=8/SK=3`），与规范 `[-30..+30]` 定义保持逐位一致。
 - **旧版 `VTQ 1.0`（`VXQ v1`）兼容性**：头文件 `include/vtq/vtq.h` 自动转发至 `include/xq/vxq_v1.h`，对 `VTQ 1.0`（`GGUF Types 64..69`、4 状态 `CCE8`、`R_64` 双块 WHT 及 `Quadpair` 重排）保持 100% 二进制与 API 向后兼容。

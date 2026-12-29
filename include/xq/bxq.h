@@ -29,6 +29,8 @@ inline constexpr int kBXQ_NVFP4 = 40;  // 64 elems / 36 B (4.500 bpw)
 inline constexpr int kBXQ_MXFP8 = 70;  // 32 elems / 33 B (8.250 bpw)
 inline constexpr int kBXQ_MXFP6 = 71;  // 32 elems / 25 B (6.250 bpw, E2M3!)
 
+inline constexpr int kMxfp4BlockBytes = 17;   // [32]   = 1 B UE8M0 scale + 16 B packed E2M1 nibbles
+inline constexpr int kMxfp4TileBytes  = 136;  // [8x32] = 8 B UE8M0 scales + 128 B E2M1 nibbles
 inline constexpr int kNvfp4BlockBytes = 36;
 inline constexpr int kNvfp4TileBytes  = 288;  // [8x64] = 32 B UE4M3 scales + 256 B E2M1 nibbles
 inline constexpr int kMxfp6BlockBytes = 25;   // [32]   = 1 B UE8M0 scale + 24 B packed 6-bit E2M3
@@ -177,6 +179,127 @@ XQ_HD XQ_FI uint8_t f32_to_ue8m0(float target_scale) {
   if (exp < 1) exp = 1;
   if (exp > 254) exp = 254;
   return static_cast<uint8_t>(exp);
+}
+
+// ============================================================================================================
+// BXQ-MXFP4 (OCP MXFP4-E2M1: 32 elems = 17 B = 1 B UE8M0 + 16 B E2M1, 4.250 bpw, H-MultiScale de={0,-1,-2})
+//   - 100% bit-compatible with OCP MXFP4 / Blackwell `mxf4nvf4` & B300 Ultra K=96 (`13,377 TFLOPS`)!
+//   - Curvature-weighted exponent search `de in {0, -1, -2}` recovers clipping vs underflow at +0 B overhead.
+// ============================================================================================================
+
+inline void encode_block_mxfp4_hmultiscale(const float* src32, const float* curv32, uint8_t* dst17) {
+  float amax = 0.0f;
+  bool ok = true;
+  for (int i = 0; i < 32; ++i) {
+    if (!std::isfinite(src32[i])) ok = false;
+    const float av = std::fabs(src32[i]);
+    if (av > amax) amax = av;
+  }
+  if (!ok || !(amax > 0.0f)) {
+    std::memset(dst17, 0, kMxfp4BlockBytes);
+    return;
+  }
+  const uint8_t e_nom = f32_to_ue8m0(amax / 6.0f);
+  uint8_t best_e = 0u;
+  float best_err = 1e38f;
+  uint8_t best_q[32] = {};
+  bool found = false;
+
+  for (int de = 0; de >= -2; --de) {
+    const int e_i = static_cast<int>(e_nom) + de;
+    if (e_i < 1 || e_i > 254) continue;
+    const uint8_t ce = static_cast<uint8_t>(e_i);
+    const float sc = ue8m0_to_f32(ce);
+    if (!(sc > 1e-30f)) continue;
+    const float inv_sc = 1.0f / sc;
+    float herr = 0.0f;
+    uint8_t qtmp[32];
+    for (int i = 0; i < 32; ++i) {
+      const uint8_t q = f32_to_e2m1(src32[i] * inv_sc);
+      qtmp[i] = q;
+      const float diff = src32[i] - e2m1_to_f32(q) * sc;
+      const float w = curv32 ? curv32[i] : 1.0f;
+      herr += w * diff * diff;
+    }
+    if (std::isfinite(herr) && (!found || herr < best_err)) {
+      found = true;
+      best_err = herr;
+      best_e = ce;
+      std::memcpy(best_q, qtmp, 32);
+    }
+  }
+  if (!found) {
+    std::memset(dst17, 0, kMxfp4BlockBytes);
+    return;
+  }
+  dst17[0] = best_e;
+  uint8_t* qdst = dst17 + 1;
+  // Canonical GGML_TYPE_MXFP4 (id=39) split-half nibble order: lo = elem[i], hi = elem[i + 16].
+  for (int i = 0; i < 16; ++i) {
+    qdst[i] = static_cast<uint8_t>((best_q[i] & 0xFu) | ((best_q[i + 16] & 0xFu) << 4));
+  }
+}
+
+XQ_HD inline void decode_block_mxfp4(const uint8_t* src17, float* dst32) {
+  const float sc = ue8m0_to_f32(src17[0]);
+  const uint8_t* q = src17 + 1;
+  for (int i = 0; i < 16; ++i) {
+    const uint8_t byte = q[i];
+    dst32[i]      = e2m1_to_f32(byte & 0xFu) * sc;
+    dst32[i + 16] = e2m1_to_f32(byte >> 4) * sc;
+  }
+}
+
+inline void quant_block_mxfp4_twoterm(const float* src32, uint8_t* dst17_term1, uint8_t* dst17_term2) {
+  encode_block_mxfp4_hmultiscale(src32, nullptr, dst17_term1);
+  float rec1[32], res[32];
+  decode_block_mxfp4(dst17_term1, rec1);
+  for (int i = 0; i < 32; ++i) res[i] = src32[i] - rec1[i];
+  encode_block_mxfp4_hmultiscale(res, nullptr, dst17_term2);
+}
+
+// Layer 2 Zero-Overhead `MXFP4-SP` `[8x32] = 136 B` Swizzler & Unpacker:
+inline void pack_bxq_mxfp4_sp(const uint8_t* src, int64_t src_rb, uint8_t* dst, int M, int nb32) {
+  const int m_tiles = M >> 3;
+  const int64_t tile_rb = static_cast<int64_t>(nb32) * kMxfp4TileBytes;
+  for (int mt = 0; mt < m_tiles; ++mt) {
+    for (int b = 0; b < nb32; ++b) {
+      uint8_t* td = dst + static_cast<int64_t>(mt) * tile_rb + static_cast<int64_t>(b) * kMxfp4TileBytes;
+      for (int r = 0; r < 8; ++r) {
+        const uint8_t* blk = src + static_cast<int64_t>(mt * 8 + r) * src_rb + static_cast<int64_t>(b) * kMxfp4BlockBytes;
+        td[r] = blk[0];
+        std::memcpy(td + 8 + r * 16, blk + 1, 16);
+      }
+    }
+  }
+  const int r_tail = m_tiles * 8;
+  if (r_tail < M) {
+    const int64_t row_b = static_cast<int64_t>(nb32) * kMxfp4BlockBytes;
+    uint8_t* tail_dst = dst + static_cast<int64_t>(m_tiles) * tile_rb;
+    for (int r = r_tail; r < M; ++r) {
+      std::memcpy(tail_dst + static_cast<int64_t>(r - r_tail) * row_b,
+                  src + static_cast<int64_t>(r) * src_rb, static_cast<size_t>(row_b));
+    }
+  }
+}
+
+inline void unpack_bxq_mxfp4_row_sp(const uint8_t* mat, int M, int nb32, int r, uint8_t* dst_row) {
+  const int m_tiles = M >> 3;
+  const int64_t tile_rb = static_cast<int64_t>(nb32) * kMxfp4TileBytes;
+  if (r >= m_tiles * 8) {
+    const int64_t row_b = static_cast<int64_t>(nb32) * kMxfp4BlockBytes;
+    std::memcpy(dst_row, mat + static_cast<int64_t>(m_tiles) * tile_rb + static_cast<int64_t>(r - m_tiles * 8) * row_b,
+                static_cast<size_t>(row_b));
+    return;
+  }
+  const int mt = r >> 3;
+  const int j = r & 7;
+  for (int b = 0; b < nb32; ++b) {
+    const uint8_t* ts = mat + static_cast<int64_t>(mt) * tile_rb + static_cast<int64_t>(b) * kMxfp4TileBytes;
+    uint8_t* db = dst_row + static_cast<int64_t>(b) * kMxfp4BlockBytes;
+    db[0] = ts[j];
+    std::memcpy(db + 1, ts + 8 + j * 16, 16);
+  }
 }
 
 // ============================================================================================================

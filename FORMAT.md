@@ -1,4 +1,4 @@
-# XQ v3.0 Binary Format Specification (100% Wire-Compatible with v2.2)
+# XQ v4.0 Binary Format Specification (100% Wire-Compatible with v2.2 & v3.0)
 
 <p align="center">
   <strong>English</strong> &nbsp;|&nbsp; <a href="FORMAT.ko.md">한국어</a> &nbsp;|&nbsp; <a href="FORMAT.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <a href="FORMAT.ja.md">日本語</a>
@@ -8,7 +8,7 @@
 
 ## 1. Codec Family Registry
 
-**XQ (Xceed Quantization) v3.0** defines a unified, bit-exact, architecture-specialized quantization suite (100% wire-compatible with `v2.2`) sharing a common calibration/healing engine (`XQ-Forge v3.0`) and a portable manifest (`xq_manifest.json`):
+**XQ (Xceed Quantization) v4.0** defines a unified, bit-exact, architecture-specialized quantization suite (100% wire-compatible with `v2.2` and `v3.0`) sharing a common calibration/healing engine (`XQ-Forge v4.0`) and a portable manifest (`xq_manifest.json`):
 
 | Codec Family | Format IDs | Target Silicon | Core Primitive | Block / Super-Tile |
 |---|---|---|---|---|
@@ -18,8 +18,8 @@
 | **`TXQ v1`** | `112..117` | All GPU (`sm_70..sm_120a`) & CPU targets (`1.5..4.0 bpw`) | Edge-indexed `W=16` tail-biting pure-INT8 `IH4` (`[-30..+30]`, `1-IMAD`, `0` LUT, `0` FP16 ALU, `0` 2D Output Hadamard) | `[16×16]` (`48..128 B`, `16B`-aligned) → `[16×32]` INT8 IMMA super-tile |
 | **`AXQ v1`** | Policy + `FP8`/`ATXQ`/`TXQ`/`BXQ-FP4` | NVIDIA Ada (`sm_89`) | Dual-8 (`M<=16` `AdaPair-S8`/`TXQ`; `M>16` Consumer `FP8 accF16` `2.00×` vs. DC/WS `FP8 accF32`) | `128` / `[8×128]` / `[16×16]` |
 | **`HXQ v2`** | Policy + `FP8`/`ATXQ` | NVIDIA Hopper (`sm_90a`, H100 `50 MiB` L2 / H200 `60 MiB` L2) | Roofline-aware TMA + `WGMMA_FP8` / `WGMMA_FP16_accF32_RS` (`ATXQ-Q2` `T4.0-Fast` for H200 `4.8 TB/s`) | `128` / `[8×128]` |
-| **`BXQ v1.2`** | `39, 40, 70, 71` | NVIDIA Blackwell (`sm_100a` B200, `sm_103a` B300 Ultra `K=96`, `sm_120a` PRO/GeForce) & Rubin | Native `NVFP4` (`H-MultiScale` + 2-Term `W4A4`), `MXFP4` (`+97 MHz` TDP headroom on B200), `MXFP6-E2M3` (WS/DC `1.00×`), `MXFP8` (Consumer `sm_120a` `2.00×` free `accF32`) | `64` (`36 B`) ↔ `288 B` SP / `32` (`25 B`) ↔ `200 B` SP |
-| **`XQ-KV`** | Asymmetric KV | All GPU & CPU Backends | Keys: `R_128` Group-32 INT4 or `H_128`/`H_256` + `NVFP4` + 1-bit Rademacher QJL; Exact `FP32/FP16` Queries | `128`-dim = `80 B`/`92 B`; `256`-dim = `180 B` |
+| **`BXQ v1.3`** | `39, 40, 70, 71` | NVIDIA Blackwell (`sm_100a` B200, `sm_103a` B300 Ultra `K=96`, `sm_120a` PRO/GeForce) & Rubin | Native `MXFP4` (`id=39`, `17 B/32` = `4.250 bpw`, `H-MultiScale` + 2-Term), `NVFP4` (`H-MultiScale` + 2-Term `W4A4`), `MXFP6-E2M3` (WS/DC `1.00×`), `MXFP8` (Consumer `sm_120a` `2.00×` free `accF32`) | `32` (`17 B`) ↔ `136 B` SP / `64` (`36 B`) ↔ `288 B` SP / `32` (`25 B`) ↔ `200 B` SP |
+| **`XQ-KV v2`** | Asymmetric KV | All GPU & CPU Backends | Online per-head mean-centered (`+0 B/tok`): `R_128` `k4_rot_centered` (`80 B`), spherical Lloyd-Max `2/3/4b` + 1-bit QJL (`52/68/84 B` K), `val_centered` (`34/50/66 B` V); plus v1 `NVFP4+QJL` (`92/180 B`); Exact `FP32/FP16` Queries | `128`-dim K = `52/68/80/84/92 B`, V = `34/50/66 B`; `256`-dim K = `180 B` |
 
 ---
 
@@ -137,40 +137,47 @@ For block size $N \in \{64, 128, 256\}$, $\tilde{w} = \frac{1}{\sqrt{N}} H_N (s_
 
 ---
 
-## 7. `BXQ v1.2` Microscaled Floating-Point Formats & Real-Silicon Dispatch Policies
+## 7. `BXQ v1.3` Microscaled Floating-Point Formats & Real-Silicon Dispatch Policies
 
-1. **`BXQ-FP4` (`id = 40`, `64` elems = `36 B` = `4.500 bpw`)**:
+1. **`BXQ-MXFP4` (`id = 39`, `32` elems = `17 B` = `4.250 bpw`)**:
+   - `[1 B UE8M0 shared power-of-two scale (exp + 127)] + [16 B packed FP4 E2M1 nibbles]` using canonical `GGML_TYPE_MXFP4` split-half nibble order (`byte[1 + i] = lo(elem[i]) | (hi(elem[i + 16]) << 4)` for `i = 0..15`).
+   - Encoded via curvature-weighted **`H-MultiScale` (`de ∈ {0, -1, -2}`, `+0 B`, `encode_block_mxfp4_hmultiscale` / `xq_encode_bxq_mxfp4_cuda`)** with optional Two-Term residual (`quant_block_mxfp4_twoterm`); Layer 2 **`MXFP4-SP`** `[8×32] = 136 B` (`8 B` scales + `128 B` nibbles, `pack_bxq_mxfp4_sp`).
+   - On `B200` (`sm_100a`), `MXFP4` sustains higher boost clocks (`+97 MHz` TDP headroom vs. `NVFP4`), and on `B300` (`sm_103a`), dispatches native `Ultra K=96` (`k_size=1<<31`).
+2. **`BXQ-FP4` (`id = 40`, `64` elems = `36 B` = `4.500 bpw`)**:
    - `[4 B UE4M3 block scales (1 per 16 elems)] + [32 B packed FP4 E2M1 nibbles]` + per-tensor FP32 `scale2`.
    - Encoded via unrotated curvature-weighted **`H-MultiScale` (`divs = {6.0, 4.0, 5.0, 3.0, 2.5}`, `+0 B`)**; Layer 2 **`NVFP4-SP`** `[8×64] = 288 B` (`32 B` scales + `256 B` nibbles).
    - **Two-Term Residual `W4A4`**: encodes activation $A \approx s_2 (Q_1 S_1 + Q_2 S_2)$ using two `36 B` terms sharing `scale2`, reading weights once.
    - **Blackwell Ultra `sm_103a` (`B300`)**: dispatches native `Ultra K=96` (`k_size=1<<31`) `NVFP4`/`MXFP4` Tensor Core instructions alongside `2×` `MUFU.EX2` (`227 KiB` SMEM ceiling).
-2. **`BXQ-FP6` (`id = 71`, `MXFP6-E2M3`, `32` elems = `25 B` = `6.250 bpw`)**:
+3. **`BXQ-FP6` (`id = 71`, `MXFP6-E2M3`, `32` elems = `25 B` = `6.250 bpw`)**:
    - `[1 B UE8M0 power-of-two scale] + [24 B tightly packed 6-bit E2M3 codes]` (4 codes per 3-byte little-endian `w24`, zero pad bits; max magnitude `7.5`).
    - Layer 2 **`MXFP6-SP`** `[8×32] = 200 B` (`8 B` scales + `192 B` codes).
    - **Consumer `sm_120a` Fuse Guard**: Full `1.00×` rate on Blackwell Datacenter (`sm_100a`/`sm_103a`) and Workstation (`RTX PRO 6000..4000`); throttled to `0.50×` on Consumer GeForce `sm_120a`, which automatically routes `>= 6 bpw` to full-rate `MXFP8`.
-3. **`BXQ-FP8` (`id = 70`, `MXFP8`, `32` elems = `33 B` = `8.250 bpw`)**: `[1 B UE8M0] + [32 B E4M3FN]`.
+4. **`BXQ-FP8` (`id = 70`, `MXFP8`, `32` elems = `33 B` = `8.250 bpw`)**: `[1 B UE8M0] + [32 B E4M3FN]`.
    - On Consumer GeForce `sm_120a` (`RTX 5090..5060`), block-scaled `MXFP8` (`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32...f32.e4m3.e4m3.f32.ue8m0`) runs at **`1.00×` unthrottled (`2.00×` faster than fused plain `FP8 accF32`)** with exact FP32 accumulation (`99 KiB` SMEM ceiling on `sm_120a`).
 
 ---
 
-## 8. `XQ-KV` Asymmetric KV Cache (`head_dim = 128` & `head_dim = 256`)
+## 8. `XQ-KV v2` Online Mean-Centered Asymmetric KV Cache (`head_dim = 128` & `256`)
 
-- **`head_dim = 128` Streaming Rotated Group-32 INT4 (`80 B`, `-68.8%` vs `256 B` FP16)**: Applies exact orthonormal $R_{128}$ FWHT followed by `4 × 32`-elem asymmetric 4-bit groups (`16 B` FP16 scale/min metadata + `64 B` packed nibbles), eliminating key channel outliers online without per-channel calibration buffers (`encode_key_head128_k4_rot`).
-- **`head_dim = 128` Unbiased `NVFP4 + QJL` (`92 B`, `-64.1%` vs `256 B` FP16)**: Applies orthonormal $H_{128}$, `8 × 16`-elem `NVFP4` (`64 B` codes + `8 B` UE4M3 scales), and a 1-bit Rademacher QJL residual sketch (`4 × u32` sign bits + `1 × f32` $\sqrt{\pi / 256}\|r\|_2$ = `20 B`; `encode_key_head128_nvfp4_qjl`).
-- **`head_dim = 256` Unbiased `NVFP4 + QJL` (`180 B`, `-64.8%` vs `512 B` FP16)**: Applies orthonormal $H_{256}$ (`1/16` scaling), `16 × 16`-elem `NVFP4` (`128 B` codes + `16 B` UE4M3 scales), and a 1-bit Rademacher QJL residual sketch (`8 × u32` sign bits + `1 × f32` $\sqrt{\pi / 512}\|r\|_2$ = `36 B`; `encode_key_head256_nvfp4_qjl`).
+- **Online Per-Head Mean Centering (`RunningHeadMean128`, `+0 B/token`)**: Tracks streaming Welford per-head means $\mu_K, \mu_V \in \mathbb{R}^{128}$ once per head (`+0 B/token`), removing massive DC channel bias before rotation/quantization and folding the exact scalar $q \cdot \mu_K$ once per query head.
+- **`head_dim = 128` Mean-Centered Rotated Group-32 INT4 (`80 B`, `-68.8%` vs `256 B` FP16)**: Applies exact orthonormal $R_{128}(k - \mu_K)$ followed by `4 × 32`-elem asymmetric 4-bit groups (`16 B` FP16 scale/min metadata + `64 B` packed nibbles; `encode_key_head128_k4_rot_centered` / v1 `encode_key_head128_k4_rot`).
+- **`head_dim = 128` Mean-Centered Spherical Lloyd-Max + 1-Bit QJL Keys (`52 B / 68 B / 84 B` at `2 / 3 / 4-bit`)**: Rotates $k - \mu_K$ by $R_{128}$, quantizes normalized coordinates with exact $\text{Beta}((d-1)/2, (d-1)/2)$ spherical Lloyd-Max tables (`kSphereLloyd{2,3,4}`: `32 / 48 / 64 B` codes + `2 B` norm), and appends an unbiased 1-bit Rademacher QJL residual sketch (`4 × u32` sign bits + `1 × f32` $\sqrt{\pi / 256}\|r\|_2$ = `20 B`; `encode_key_head128_tq_qjl_centered`).
+- **`head_dim = 128` Mean-Centered Spherical Lloyd-Max Values (`34 B / 50 B / 66 B` at `2 / 3 / 4-bit`)**: Quantizes $R_{128}(v - \mu_V)$ (`encode_val_head128_centered`), supporting FlashAttention's single-final-inverse identity (`decode_val_head128_centered_rot`: accumulate rotated Values across all tokens and apply $R_{128}^{-1}$ + $\mu_V$ once at epilogue).
+- **`head_dim = 128` & `256` Unbiased `NVFP4 + QJL` (`92 B` / `180 B`)**: Orthonormal $H_{128}$/`H_{256}` + `NVFP4` (`16`-elem `UE4M3`) + 1-bit Rademacher QJL residual (`encode_key_head128_nvfp4_qjl`, `encode_key_head256_nvfp4_qjl`).
 - Queries `Q` remain exact FP32/FP16 (`Q` is never double-quantized).
 
 ---
 
-## 9. `XQ-Forge v3.0` Calibration, `+0 B` Proximal Healing Semantics, & Legacy `VTQ 1.0` Compatibility
+## 9. `XQ-Forge v4.0` Calibration, `+0 B` Proximal Healing, `PV-XQ v4`, & Legacy `VTQ 1.0` Compatibility
 
-- **`XQ-Forge v3.0` Stage 1 — Curvature-Ordered Layer Solver (`gptaq_layer_solve`, `reverse_cholesky_ldlq_factors`, `xq_encode_txq_w16_fisher_cuda`, `xq_forge_v2_block128_cuda`)**:
-  - Sorts blocks (`block_size=16` for `TXQ`, `block_size=128` for `VXQ`/`ATXQ`) in descending diagonal Hessian energy (Block-ActOrder) and executes exact Schur-complement block-LDLQ with Asymmetric GPTAQ cross-layer drift compensation (`asym_alpha = 0.25`) using full-rank calibration (`N / K >= 10×`).
-  - Immutable Reverse-Cholesky factors (`reverse_cholesky_ldlq_factors`) enable multi-pass Coordinate Descent at zero extra $O(K^3)$ Cholesky cost, and per-tile Fisher × `row_scale^2` weighting (`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`) weights `TXQ` Viterbi path distortion by both input curvature and output sensitivity.
-  - Engine-Fused Mixed-Bit Allocation (`allocate_fused_group_budget`) ties `{attn_q, attn_k, attn_v, attn_output}` and `{ffn_gate, ffn_up, ffn_down}` to homogeneous per-group tiers so mixed-precision checkpoints preserve 100% fused GPU dispatch (`attn_homog` & `ffn_homog_gated`).
-  - Inside each `128`-col block (`VXQ`/`ATXQ`), runs exact causal Step-4 sliding-window Lookahead-4 LDLQ-Viterbi under $4 \times 4$ Hessian blocks $M_4$, followed by a `+0 B` ridge-stabilized joint solve across all `K/128` FP16 block scales per row (`heal_block_scales_joint_hessian`) or closed-form Hessian per-row scale solve (`heal_row_scales_hessian` for `TXQ`/`RowF32`).
-- **`XQ-Forge v3.0` Stage 2 — `+0 B` OOD-Regularized Proximal E2E Forward-KL Healing (`xq.forge.e2e_heal`)**:
-  - Freezes 100% of quantized trellis/integer codes and optimizes only existing per-row FP32 scales (`TXQ`), per-block FP16 scales (`VXQ`/`ATXQ`), and existing FP32 RMSNorm gains via dimensionless multiplicative gains (`scale_eff = scale0 * clamp(g, 0.5, 1.5)`, initialized at `g = 1.0`), full-vocab Top-K + residual-tail sparse teacher Forward-KL (`KL(P_T || P_S)`), zero-extra-memory Proximal L2 Anchor regularization toward `g = 1.0` (`prox_lambda = 5e-3`, `lr_scale = 1.5e-3`, `lr_norm = 2.0e-3`), Top-K + aggregated-tail `EAR` upper-bound / Top-1 evaluation (`compute_ear_and_top1`, equal to exact full-vocab EAR when `K = V`), overflow-free FP32 inner-product accumulation in `FrozenXQLinear` (plus `compute_safe_pow2_prescale(..., act_abs_max=...)` for optional FP16 pre-scaled callers), and dynamic `GradScaler` — adding **+0 wire bytes** and **0 runtime FLOPs**.
+- **`XQ-Forge v4.0` Stage 0 — Zero-Cost Equivariant SwiGLU Outlier Scaling (`xq.forge.transforms`, `+0 B`, `0` runtime FLOPs)**:
+  - Scales only outlier intermediate FFN channels (`rms > threshold * median`, default `alpha=0.35, threshold=8.0, max_scale=3.5`) via exact SwiGLU equivariance `W_up' = W_up / s[:, None]`, `W_down' = W_down * s[None, :]` with **zero RMSNorm weight absorption** (avoiding residual-stream outlier smearing across `128`-col rotated blocks).
+- **`XQ-Forge v4.0` Stage 1 — `Beam-32 / Lookahead-6` GPU Causal LDLQ + Exact Monotonic Full-Hessian BCD (`xq_forge_v4_block128_cuda`, `xq.forge.bcd`, `xq_encode_txq_w16_fisher_cuda`)**:
+  - Sorts blocks (`block_size=16` for `TXQ`, `block_size=128` for `VXQ`/`ATXQ`) in descending diagonal Hessian energy (Block-ActOrder) and executes exact Schur-complement block-LDLQ with Asymmetric GPTAQ cross-layer drift compensation (`asym_alpha = 0.25`) using immutable Reverse-Cholesky factors (`reverse_cholesky_ldlq_factors`) and full-rank calibration (`N / K >= 10×`).
+  - Inside each `128`-col block (`VXQ`/`ATXQ`), `k_xq_block128_causal_ldlq_v4` runs full `32`-lane warp-resident `Beam-32 / Lookahead-6` with Top-3/lane warp-bitonic merge (`0 B` spills, `~6.4–6.9 KiB` SMEM) and optional refined initial scale `d_init_sc`, followed by incremental exact full-Hessian Block Coordinate Descent (`RH = W G_eff - Q H_bcd`, strictly monotonic per-block acceptance) and `+0 B` ridge-stabilized joint block-scale re-solve (`heal_block_scales_joint_hessian`) or closed-form Hessian row-scale solve (`heal_row_scales_hessian` for `TXQ`/`RowF32`).
+  - **144-Block Engine-Fused Mixed-Bit Allocation (`build_144_engine_fused_groups`)**: Decouples `{attn_output}` and `{ffn_down}` on VRAM-resident layers into 4 independent groups per layer (`{QKV}`, `{Wo}`, `{Gate+Up}`, `{Down}` × `L` layers = `144` groups on 36-layer models), preserving 100% fused packed-QKV / packed-GateUp GPU dispatch (`attn_homog` & `ffn_homog_gated`) with `0` extra kernel launches.
+- **`XQ-Forge v4.0` Stage 2 — `+0 B` Proximal E2E Forward-KL Healing + Exact 2nd-Order Gauss-Newton Trust-Region `PV-XQ v4` (`xq.forge.e2e_heal`, `xq.forge.pv_xq`)**:
+  - Optimizes existing scales and RMSNorm gains via dimensionless multiplicative gains (`scale_eff = scale0 * clamp(g, 0.5, 1.5)`), full-vocab Top-K + residual-tail sparse teacher Forward-KL (`KL(P_T || P_S)`), and zero-extra-memory Proximal L2 Anchor regularization toward `g = 1.0` (`prox_lambda = 5e-3`), followed by **`PV-XQ v4`**: exact $T$-invariant rank-1 Gauss-Newton curvature $H_{ij} = (\sum_t u_{t,i}^2)(\sum_t x_{\text{rot},t,j}^2)$, damped natural-Newton discrete re-encoding (`VXQ [1,128]` & `TXQ [16,16]`), strict 2nd-order trust-region acceptance $\langle g_W, \Delta W \rangle + \frac{\gamma}{2}\sum H_{ij}\Delta W_{ij}^2 < 0$ ($\gamma = 1.5$), and post-PV scale/norm polish — adding **+0 wire bytes** and **0 runtime FLOPs**.
 - **Bit-Exact `TXQ v1` CUDA Decode Paths (`include/xq/txq.h` & `txq_kernels.cuh`)**:
   - On CUDA, `decode_4wt_u8` performs `PRMT`-first byte lane permutation (`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`, exact in `[0..60]` with zero carry), and `decode_4wt_s8` converts it to symmetric signed `int8` `[-30..+30]`. The reference kernels in `include/xq/txq_kernels.cuh` execute signed `__dp4a(int, int, ...)` (4-warp reduction, zero `sum_a` correction) and `mma.m16n8k32.s8.s8`; downstream runtimes (such as `CUDAXceed`) may alternatively feed `decode_4wt_u8` directly into unsigned-weight `dp4a.u32.s32` with per-block `30 · sum_a` bias compensation (`W=8/SK=3`), preserving exact bit-for-bit parity with the normative `[-30..+30]` specification.
 - **Legacy `VTQ 1.0` (`VXQ v1`) Compatibility**: Header `include/vtq/vtq.h` forwards to `include/xq/vxq_v1.h`, preserving 100% binary and API compatibility for `VTQ 1.0` (`GGUF Types 64..69`, `4`-state `CCE8`, `R_64` Dual-Block WHT, and `Quadpair` swizzle).

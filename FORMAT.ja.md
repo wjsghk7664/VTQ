@@ -1,4 +1,4 @@
-# XQ v3.0 バイナリフォーマット仕様書（v2.2 と 100% ワイヤ互換）
+# XQ v4.0 バイナリフォーマット仕様書（v2.2 / v3.0 と 100% ワイヤ互換）
 
 <p align="center">
   <a href="FORMAT.md">English</a> &nbsp;|&nbsp; <a href="FORMAT.ko.md">한국어</a> &nbsp;|&nbsp; <a href="FORMAT.zh-CN.md">简体中文</a> &nbsp;|&nbsp; <strong>日本語</strong>
@@ -8,7 +8,7 @@
 
 ## 1. コーデックファミリー一覧
 
-**XQ (Xceed Quantization) v3.0** は、共通のキャリブレーション・ヒーリングエンジン（`XQ-Forge v3.0`）と移植性の高いマニフェスト（`xq_manifest.json`）を共有しながら、各ハードウェアアーキテクチャにビット厳密に特化した量子化規格スイートです（`v2.2` と 100% ワイヤ互換）。
+**XQ (Xceed Quantization) v4.0** は、共通のキャリブレーション・ヒーリングエンジン（`XQ-Forge v4.0`）と移植性の高いマニフェスト（`xq_manifest.json`）を共有しながら、各ハードウェアアーキテクチャにビット厳密に特化した量子化規格スイートです（`v2.2` / `v3.0` と 100% ワイヤ互換）。
 
 | コーデックファミリー | フォーマット ID | 対象シリコン | コアプリミティブ | ブロック / スーパータイル |
 |---|---|---|---|---|
@@ -18,8 +18,8 @@
 | **`TXQ v1`** | `112..117` | 全 GPU（`sm_70..sm_120a`）・CPU ターゲット（`1.5..4.0 bpw`） | エッジ添字 `W=16` テールバイティング純 INT8 `IH4`（`[-30..+30]`、`1-IMAD`、`0` LUT、`0` FP16 ALU、`0` 2D 出力アダマール） | `[16×16]`（`48..128 B`、`16B` 境界）→ `[16×32]` INT8 IMMA スーパータイル |
 | **`AXQ v1`** | ポリシー + `FP8`/`ATXQ`/`TXQ`/`BXQ-FP4` | NVIDIA Ada (`sm_89`) | Dual-8（`M<=16` `AdaPair-S8`/`TXQ`、`M>16` コンシューマ `FP8 accF16` `2.00×` vs. DC/WS `FP8 accF32`） | `128` / `[8×128]` / `[16×16]` |
 | **`HXQ v2`** | ポリシー + `FP8`/`ATXQ` | NVIDIA Hopper (`sm_90a`、H100 `50 MiB` L2 / H200 `60 MiB` L2) | ルーフライン認識 TMA + `WGMMA_FP8` / `WGMMA_FP16_accF32_RS`（H200 `4.8 TB/s` 向け `ATXQ-Q2` `T4.0-Fast`） | `128` / `[8×128]` |
-| **`BXQ v1.2`** | `39, 40, 70, 71` | NVIDIA Blackwell（`sm_100a` B200、`sm_103a` B300 Ultra `K=96`、`sm_120a` PRO/GeForce）および Rubin | ネイティブ `NVFP4`（`H-MultiScale` + 2-Term `W4A4`）、`MXFP4`（B200 `+97 MHz` TDP 余裕）、`MXFP6-E2M3`（WS/DC `1.00×`）、`MXFP8`（コンシューマ `sm_120a` `2.00×` 無料 `accF32`） | `64` (`36 B`) ↔ `288 B` SP / `32` (`25 B`) ↔ `200 B` SP |
-| **`XQ-KV`** | 非対称 KV | 全 GPU・CPU バックエンド | Key: `R_128` Group-32 INT4 または `H_128`/`H_256` + `NVFP4` + 1-bit Rademacher QJL; Query は厳密 `FP32/FP16` | `128` 次元 = `80 B`/`92 B`、`256` 次元 = `180 B` |
+| **`BXQ v1.3`** | `39, 40, 70, 71` | NVIDIA Blackwell（`sm_100a` B200、`sm_103a` B300 Ultra `K=96`、`sm_120a` PRO/GeForce）および Rubin | ネイティブ `MXFP4`（`id=39`、`17 B/32` = `4.250 bpw`、`H-MultiScale` + 2-Term）、`NVFP4`（`H-MultiScale` + 2-Term `W4A4`）、`MXFP6-E2M3`（WS/DC `1.00×`）、`MXFP8`（コンシューマ `sm_120a` `2.00×` 無料 `accF32`） | `32` (`17 B`) ↔ `136 B` SP / `64` (`36 B`) ↔ `288 B` SP / `32` (`25 B`) ↔ `200 B` SP |
+| **`XQ-KV v2`** | 非対称 KV | 全 GPU・CPU バックエンド | オンラインヘッド別平均中心化（`+0 B/tok`）: `R_128` `k4_rot_centered`（`80 B`）、球面 Lloyd-Max `2/3/4b` + 1-bit QJL（`52/68/84 B` K）、`val_centered`（`34/50/66 B` V）；および v1 `NVFP4+QJL`（`92/180 B`）；Query は厳密 `FP32/FP16` | `128` 次元 K = `52/68/80/84/92 B`、V = `34/50/66 B`；`256` 次元 K = `180 B` |
 
 ---
 
@@ -137,40 +137,47 @@
 
 ---
 
-## 7. `BXQ v1.2` マイクロスケーリング浮動小数点フォーマット＆実シリコン・ディスパッチ方針
+## 7. `BXQ v1.3` マイクロスケーリング浮動小数点フォーマット＆実シリコン・ディスパッチ方針
 
-1. **`BXQ-FP4`（`id = 40`、`64` 要素 = `36 B` = `4.500 bpw`）**:
+1. **`BXQ-MXFP4`（`id = 39`、`32` 要素 = `17 B` = `4.250 bpw`）**:
+   - `[1 B UE8M0 共有 2 のべき乗スケール (exp + 127)] + [16 B パック FP4 E2M1 ニブル]` — 標準 `GGML_TYPE_MXFP4` スプリットハーフ・ニブル順（`i = 0..15` に対し `byte[1 + i] = lo(elem[i]) | (hi(elem[i + 16]) << 4)`）。
+   - 曲率重み付き **`H-MultiScale`（`de ∈ {0, -1, -2}`、`+0 B`、`encode_block_mxfp4_hmultiscale` / `xq_encode_bxq_mxfp4_cuda`）** および任意 2-Term 残差（`quant_block_mxfp4_twoterm`）でエンコード；第 2 層 **`MXFP4-SP`** `[8×32] = 136 B`（`8 B` スケール + `128 B` ニブル、`pack_bxq_mxfp4_sp`）。
+   - `B200`（`sm_100a`）では `MXFP4` が `NVFP4` 比で TDP 余裕による高いブーストクロック（`+97 MHz`）を維持し、`B300`（`sm_103a`）ではネイティブ `Ultra K=96`（`k_size=1<<31`）をディスパッチします。
+2. **`BXQ-FP4`（`id = 40`、`64` 要素 = `36 B` = `4.500 bpw`）**:
    - `[4 B UE4M3 ブロックスケール（16 要素ごと 1 B）] + [32 B パック FP4 E2M1 ニブル]` + テンソル単位 FP32 `scale2`。
    - 無回転曲率重み付き **`H-MultiScale`（`divs = {6.0, 4.0, 5.0, 3.0, 2.5}`、`+0 B`）** でエンコード；第 2 層 **`NVFP4-SP`** `[8×64] = 288 B`（`32 B` スケール + `256 B` コード）。
    - **2-Term 残差 `W4A4`**: 同一 `scale2` を共有する 2 つの `36 B` 項で活性 $A \approx s_2 (Q_1 S_1 + Q_2 S_2)$ を表現し、重みの読み出しを 1 回に抑えます。
    - **Blackwell Ultra `sm_103a`（`B300`）**: ネイティブ `Ultra K=96`（`k_size=1<<31`）`NVFP4`/`MXFP4` Tensor Core 命令と `2×` `MUFU.EX2`（SMEM 上限 `227 KiB`）をディスパッチします。
-2. **`BXQ-FP6`（`id = 71`、`MXFP6-E2M3`、`32` 要素 = `25 B` = `6.250 bpw`）**:
+3. **`BXQ-FP6`（`id = 71`、`MXFP6-E2M3`、`32` 要素 = `25 B` = `6.250 bpw`）**:
    - `[1 B UE8M0 2 のべき乗スケール] + [24 B 高密度パック 6 ビット E2M3 コード]`（リトルエンディアン 3 バイト `w24` あたり 4 コード、パディングゼロ、最大値 `7.5`）。
    - 第 2 層 **`MXFP6-SP`** `[8×32] = 200 B`（`8 B` スケール + `192 B` コード）。
    - **コンシューマ `sm_120a` ヒューズ保護**: Blackwell データセンター（`sm_100a`/`sm_103a`）およびワークステーション（`RTX PRO 6000..4000`）では `1.00×` フルレート動作ですが、コンシューマ GeForce `sm_120a` では `0.50×` に制限されるため、`>= 6 bpw` を自動でフルレート `MXFP8` へルーティングします。
-3. **`BXQ-FP8`（`id = 70`、`MXFP8`、`32` 要素 = `33 B` = `8.250 bpw`）**: `[1 B UE8M0] + [32 B E4M3FN]`。
+4. **`BXQ-FP8`（`id = 70`、`MXFP8`、`32` 要素 = `33 B` = `8.250 bpw`）**: `[1 B UE8M0] + [32 B E4M3FN]`。
    - コンシューマ GeForce `sm_120a`（`RTX 5090..5060`）では、ブロックスケール `MXFP8`（`mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32...f32.e4m3.e4m3.f32.ue8m0`）が厳密な FP32 累積を保ったまま **`1.00×` フルレート（通常 `FP8 accF32` 比 `2.00×` 高速）** で動作します（`sm_120a` の SMEM 上限 `99 KiB`）。
 
 ---
 
-## 8. `XQ-KV` 非対称 KV キャッシュ（`head_dim = 128` および `head_dim = 256`）
+## 8. `XQ-KV v2` オンライン平均中心化・非対称 KV キャッシュ（`head_dim = 128` および `256`）
 
-- **`head_dim = 128` ストリーミング回転 Group-32 INT4（`80 B`、FP16 `256 B` 比 `-68.8%`）**: 厳密正規直交 $R_{128}$ FWHT 後に `4 × 32` 要素非対称 4 ビットグループ（`16 B` FP16 スケール/最小値メタデータ + `64 B` パックニブル）へ量子化し、オフラインのチャネル別バッファ無しでオンラインに Key チャネル外れ値を除去します（`encode_key_head128_k4_rot`）。
-- **`head_dim = 128` 不偏 `NVFP4 + QJL`（`92 B`、FP16 `256 B` 比 `-64.1%`）**: 正規直交 $H_{128}$、`8 × 16` 要素 `NVFP4`（`64 B` コード + `8 B` UE4M3 スケール）、1-bit Rademacher QJL 残差スケッチ（`4 × u32` 符号ビット + `1 × f32` $\sqrt{\pi / 256}\|r\|_2$ = `20 B`、`encode_key_head128_nvfp4_qjl`）。
-- **`head_dim = 256` 不偏 `NVFP4 + QJL`（`180 B`、FP16 `512 B` 比 `-64.8%`）**: 正規直交 $H_{256}$（`1/16` スケーリング）、`16 × 16` 要素 `NVFP4`（`128 B` コード + `16 B` UE4M3 スケール）、1-bit Rademacher QJL 残差スケッチ（`8 × u32` 符号ビット + `1 × f32` $\sqrt{\pi / 512}\|r\|_2$ = `36 B`、`encode_key_head256_nvfp4_qjl`）。
+- **オンラインヘッド別平均中心化（`RunningHeadMean128`、`+0 B/トークン`）**: ヘッドごとにストリーミング Welford 平均 $\mu_K, \mu_V \in \mathbb{R}^{128}$ を追跡（`+0 B/トークン`）し、回転・量子化前に巨大な DC チャネルバイアスを除去してクエリヘッドあたり 1 回のみスカラー $q \cdot \mu_K$ を厳密加算します。
+- **`head_dim = 128` 平均中心化回転 Group-32 INT4（`80 B`、FP16 `256 B` 比 `-68.8%`）**: 正規直交 $R_{128}(k - \mu_K)$ 後に `4 × 32` 要素非対称 4 ビットグループ（`16 B` FP16 スケール/最小値 + `64 B` パックニブル；`encode_key_head128_k4_rot_centered` / v1 `encode_key_head128_k4_rot`）。
+- **`head_dim = 128` 平均中心化球面 Lloyd-Max + 1-bit QJL Key（`2/3/4-bit`: `52 B / 68 B / 84 B`）**: $R_{128}(k - \mu_K)$ の正規化座標を厳密な $\text{Beta}((d-1)/2, (d-1)/2)$ 球面 Lloyd-Max テーブル（`kSphereLloyd{2,3,4}`: `32/48/64 B` コード + `2 B` ノルム）で量子化し、不偏 1-bit Rademacher QJL 残差スケッチ（`4 × u32` 符号ビット + `1 × f32` $\sqrt{\pi / 256}\|r\|_2$ = `20 B`、`encode_key_head128_tq_qjl_centered`）を付与します。
+- **`head_dim = 128` 平均中心化球面 Lloyd-Max Value（`2/3/4-bit`: `34 B / 50 B / 66 B`）**: $R_{128}(v - \mu_V)$ を量子化（`encode_val_head128_centered`）し、FlashAttention の単一最終逆変換恒等式（`decode_val_head128_centered_rot`: 全トークンの回転 Value を累積後にエピローグで $R_{128}^{-1}$ + $\mu_V$ を 1 回適用）に対応します。
+- **`head_dim = 128` & `256` 不偏 `NVFP4 + QJL`（`92 B` / `180 B`）**: 正規直交 $H_{128}$/$H_{256}$ + `NVFP4`（`16` 要素 `UE4M3`）+ 1-bit Rademacher QJL 残差（`encode_key_head128_nvfp4_qjl`、`encode_key_head256_nvfp4_qjl`）。
 - Query `Q` は常に厳密 FP32/FP16 を維持します（`Q` の二重量子化を禁止）。
 
 ---
 
-## 9. `XQ-Forge v3.0` キャリブレーション・`+0 B` 近接（Proximal）ヒーリング仕様および旧 `VTQ 1.0` 互換性
+## 9. `XQ-Forge v4.0` キャリブレーション・`+0 B` 近接ヒーリング・`PV-XQ v4` および旧 `VTQ 1.0` 互換性
 
-- **`XQ-Forge v3.0` ステージ 1 — 曲率順レイヤソルバ（`gptaq_layer_solve`、`reverse_cholesky_ldlq_factors`、`xq_encode_txq_w16_fisher_cuda`、`xq_forge_v2_block128_cuda`）**:
-  - 対角ヘシアンエネルギー降順にブロック（`TXQ` は `block_size=16`、`VXQ`/`ATXQ` は `block_size=128`、Block-ActOrder）を並べ替え、フルランク・キャリブレーション（`N / K >= 10×`）の下で厳密なシューア補元ブロック LDLQ と非対称 GPTAQ 層間ドリフト補償（`asym_alpha = 0.25`）を実行します。
-  - 不変の逆コレスキー因子（`reverse_cholesky_ldlq_factors`）により追加 $O(K^3)$ 分解コストゼロでマルチパス座標降下（Coordinate Descent）を実行でき、タイル単位 Fisher × `row_scale^2` 重み付け（`make_fisher_row_weights` + `xq_encode_txq_w16_fisher_cuda`）により `TXQ` ビタビ経路歪みへ入力曲率と出力感度の双方を反映します。
-  - エンジン融合混合ビット割当器（`allocate_fused_group_budget`）は `{attn_q, attn_k, attn_v, attn_output}` および `{ffn_gate, ffn_up, ffn_down}` をグループ単位で同一ティアへ揃え、混合精度チェックポイントでも 100% 融合 GPU ディスパッチ（`attn_homog`・`ffn_homog_gated`）を保持します。
-  - 各 `128` 列ブロック（`VXQ`/`ATXQ`）内では厳密な $4 \times 4$ ヘシアンブロック $M_4$ の下で因果 Step-4 スライディングウィンドウ Lookahead-4 LDLQ-ビタビを実行した後、ワイヤフォーマットを一切変更せず行あたり全 `K/128` 個の FP16 ブロックスケールのリッジ安定化連立求解（`heal_block_scales_joint_hessian`）または閉形式ヘシアン行スケール求解（`heal_row_scales_hessian`、`TXQ`/`RowF32` 向け）を `+0 B` で適用します。
-- **`XQ-Forge v3.0` ステージ 2 — `+0 B` OOD 正則化近接（Proximal）E2E Forward-KL ヒーリング（`xq.forge.e2e_heal`）**:
-  - 量子化トレリス・整数コードを 100% 凍結したまま、既存の行別 FP32 スケール（`TXQ`）、ブロック別 FP16 スケール（`VXQ`/`ATXQ`）、および既存 FP32 RMSNorm ゲインのみを無次元乗算ゲイン（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`、初期値 `g = 1.0`）で再パラメータ化し、全語彙 Top-K + 残余テール分布のスパース教師 Forward-KL（`KL(P_T || P_S)`）、追加メモリゼロの `g = 1.0` 向け近接 L2 アンカー正則化（`prox_lambda = 5e-3`、`lr_scale = 1.5e-3`、`lr_norm = 2.0e-3`）、Top-K + 集約残余テールに基づく `EAR` 上界 / Top-1 評価（`compute_ear_and_top1`、`K = V` のとき厳密な全語彙 EAR に一致）、`FrozenXQLinear` のオーバーフロー無縁な FP32 内積累算（および任意 FP16 プリスケール呼出元向け `compute_safe_pow2_prescale(..., act_abs_max=...)`）、動的 `GradScaler` で最適化します — **追加ワイヤバイト `+0 B`、追加ランタイム FLOP `0`**。
+- **`XQ-Forge v4.0` ステージ 0 — ゼロコスト等変 SwiGLU 外れ値スケーリング（`xq.forge.transforms`、`+0 B`、ランタイム `0` FLOP）**:
+  - `RMSNorm` 重み吸収を一切行わず（残差ストリーム外れ値が `128` 列回転ブロック全体へ拡散するのを回避）、外れ値 FFN 中間チャネル（`rms > threshold * median`、既定 `alpha=0.35, threshold=8.0, max_scale=3.5`）のみを厳密な SwiGLU 等変式 `W_up' = W_up / s[:, None]`、`W_down' = W_down * s[None, :]` でスケーリングします。
+- **`XQ-Forge v4.0` ステージ 1 — `Beam-32 / Lookahead-6` GPU 因果 LDLQ + 厳密単調全ヘシアン BCD（`xq_forge_v4_block128_cuda`、`xq.forge.bcd`、`xq_encode_txq_w16_fisher_cuda`）**:
+  - 対角ヘシアンエネルギー降順にブロック（`TXQ` は `block_size=16`、`VXQ`/`ATXQ` は `block_size=128`、Block-ActOrder）を並べ替え、不変逆コレスキー因子（`reverse_cholesky_ldlq_factors`）とフルランク・キャリブレーション（`N / K >= 10×`）で厳密シューア補元ブロック LDLQ および非対称 GPTAQ 層間ドリフト補償（`asym_alpha = 0.25`）を実行します。
+  - 各 `128` 列ブロック（`VXQ`/`ATXQ`）内では `k_xq_block128_causal_ldlq_v4` が全 32 レーンワープ常駐 `Beam-32 / Lookahead-6` + レーンあたり Top-3 ワープバイトニック併合（`0 B` スピル、`~6.4–6.9 KiB` SMEM）と任意初期精密スケール `d_init_sc` を実行した後、増分厳密全ヘシアンブロック座標降下（`RH = W G_eff - Q H_bcd`、全ヘシアン二次誤差が厳密減少する場合のみ採択）および `+0 B` 連立ブロックスケール再求解（`heal_block_scales_joint_hessian`）または閉形式行スケール求解（`heal_row_scales_hessian`）で仕上げます。
+  - **144 ブロック・エンジン融合混合ビット割当器（`build_144_engine_fused_groups`）**: VRAM 常駐層で `{attn_output}` と `{ffn_down}` を分離し、層あたり 4 独立グループ（`{QKV}`、`{Wo}`、`{Gate+Up}`、`{Down}` × `L` 層 = 36 層で `144` グループ）として割り当てつつ、追加カーネル起動 `0` 回で 100% 融合 GPU ディスパッチ（`attn_homog`・`ffn_homog_gated`）を保持します。
+- **`XQ-Forge v4.0` ステージ 2 — `+0 B` 近接（Proximal）E2E Forward-KL ヒーリング + 厳密 2 次ガウス・ニュートン信頼領域 `PV-XQ v4`（`xq.forge.e2e_heal`、`xq.forge.pv_xq`）**:
+  - 既存スケール・RMSNorm ゲインを無次元乗算ゲイン（`scale_eff = scale0 * clamp(g, 0.5, 1.5)`）、全語彙 Top-K + 残余テール Forward-KL（`KL(P_T || P_S)`）、近接 L2 アンカー（`prox_lambda = 5e-3`）で最適化した後、**`PV-XQ v4`** で厳密な $T$-不変ランク 1 ガウス・ニュートン曲率 $H_{ij} = (\sum_t u_{t,i}^2)(\sum_t x_{\text{rot},t,j}^2)$ に基づく減衰自然ニュートン離散再エンコード（`VXQ [1,128]` および `TXQ [16,16]`）と厳密 2 次信頼領域ゲート $\langle g_W, \Delta W \rangle + \frac{\gamma}{2}\sum H_{ij}\Delta W_{ij}^2 < 0$（$\gamma = 1.5$）、さらに PV 後スケール/ノルム微調整を実行します — **追加ワイヤバイト `+0 B`、追加ランタイム FLOP `0`**。
 - **ビット厳密一致の `TXQ v1` CUDA デコード経路（`include/xq/txq.h` & `txq_kernels.cuh`）**:
   - CUDA 経路では `decode_4wt_u8` が `PRMT` 先行バイト並べ替え（`__byte_perm(a0, a1, 0x5410u) + __byte_perm(a0, a1, 0x7632u)`、桁上がりゼロで `[0..60]` を厳密計算）を行い、`decode_4wt_s8` が対称符号付き `int8` `[-30..+30]` へ変換します。本リポジトリのリファレンスカーネル（`include/xq/txq_kernels.cuh`）は符号付き `__dp4a(int, int, ...)`（4 ワープ縮約、`sum_a` 補正不要）および `mma.m16n8k32.s8.s8` を実行し、下流ランタイム（`CUDAXceed` 等）は代替として `decode_4wt_u8` を符号なし重み `dp4a.u32.s32` とブロックあたり 1 回の `30 · sum_a` バイアス補償（`W=8/SK=3`）へ直結でき、規範 `[-30..+30]` 仕様とビット完全一致を保ちます。
 - **旧 `VTQ 1.0`（`VXQ v1`）互換性**: ヘッダ `include/vtq/vtq.h` は `include/xq/vxq_v1.h` へ転送され、`VTQ 1.0`（`GGUF Types 64..69`、4 状態 `CCE8`、`R_64` 二重ブロック WHT、`Quadpair` スウィズル）との 100% バイナリ・API 後方互換性を維持します。
