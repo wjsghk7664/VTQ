@@ -268,16 +268,31 @@ class TestXqV4(unittest.TestCase):
         rec_5090 = recommend_recipe("rtx 5090", model_preset="gemma4-31b", ctx=32768)
         self.assertEqual(rec_5090.recipe_id, "bxq_mxfp8")
         self.assertIn("2.00x", rec_5090.silicon_law_note)
-        rec_5080 = recommend_recipe("rtx 5080", model_preset="gemma4-31b", ctx=32768)
-        self.assertNotEqual(rec_5080.recipe_id, "bxq_fp6")
-        rec_pro4000 = recommend_recipe("pro 4000", model_preset="gemma4-31b", ctx=32768)
-        self.assertEqual(rec_pro4000.recipe_id, "bxq_fp6")
-        self.assertTrue(rec_pro4000.fits_full_vram)
+        rec_5090_32b = recommend_recipe("rtx 5090", model_preset="qwen3-32b", ctx=32768)
+        self.assertNotEqual(rec_5090_32b.recipe_id, "bxq_fp6")
+        rec_pro4500 = recommend_recipe("pro 4500", model_preset="qwen3-32b", ctx=32768)
+        self.assertEqual(rec_pro4500.recipe_id, "bxq_fp6")
+        self.assertTrue(rec_pro4500.fits_full_vram)
 
-        # Gemma-4-12B D=256/512 longctx selects XQ-KV3 cleanly:
+        # Boundary regression (decimal GB -> binary GiB): RTX 3060 (12.01 GiB, usable ~11.31 GiB) must NEVER claim >12.0 GiB fits!
+        rec_3060_14b = recommend_recipe("RTX 3060", model_preset="qwen3-14b", ctx=32768)
+        self.assertLessEqual(rec_3060_14b.usable_vram_gib, 11.4)
+        self.assertLessEqual(rec_3060_14b.total_vram_gib, rec_3060_14b.usable_vram_gib)
+        self.assertNotEqual(rec_3060_14b.kv_mode, "f16")
+
+        # MoE recommendation emits matching --tier & directory output (never hardcoded VXQ_T2 or *.gguf dir):
+        rec_4090_moe = recommend_recipe("rtx 4090", model_preset="qwen4-35b-a3b", ctx=8192)
+        self.assertEqual(rec_4090_moe.recipe_id, "atxq_t4f")
+        self.assertIn("--mode moe-stream", rec_4090_moe.quantize_cmd)
+        self.assertIn("--tier ATXQ_T4F", rec_4090_moe.quantize_cmd)
+        self.assertIn("-o ./out_atxq_t4f", rec_4090_moe.quantize_cmd)
+        self.assertIn("./out_atxq_t4f/out_atxq_t4f.gguf", rec_4090_moe.run_cmd)
+
+        # Gemma-4-12B D=256/512 routes to --mode moe-stream --arch gemma4 & longctx selects XQ-KV3 cleanly:
         rec_g4 = recommend_recipe("v100", model_preset="gemma4-12b", ctx=32768, workload="longctx")
         self.assertEqual(rec_g4.kv_mode, "xq3")
         self.assertTrue(rec_g4.fits_full_vram)
+        self.assertIn("--mode moe-stream --arch gemma4", rec_g4.quantize_cmd)
         self.assertEqual(len(MODEL_PRESETS), 9)
 
     def test_quantize_dense_data_free_gguf_roundtrip(self) -> None:
@@ -359,6 +374,51 @@ class TestXqV4(unittest.TestCase):
             quantize_hf_dense_model(hf_dir, out_atxq, recipe="atxq_t4f", data_free=True, beam=4, verbose=False)
             p_atxq = read_gguf_file(out_atxq)
             self.assertEqual(p_atxq["tensors"]["blk.0.attn_q.weight"]["ggml_type"], 108)  # ATXQ_T4F
+
+            # Review-gate regressions:
+            # 1) P0 overwrite guard: refuse writing inside source HF checkpoint dir & refuse overwriting without --force:
+            with self.assertRaises(ValueError):
+                quantize_hf_dense_model(hf_dir, hf_dir / "model.safetensors", recipe="v4_a2", data_free=True, force=True, verbose=False)
+            with self.assertRaises(FileExistsError):
+                quantize_hf_dense_model(hf_dir, out_gguf, recipe="v4_a2", data_free=True, force=False, verbose=False)
+            # 2) Fail-closed on incompatible data-free options (mixed recipe / healing / save_ckpt / txq4 lmhead):
+            with self.assertRaises(ValueError):
+                quantize_hf_dense_model(hf_dir, Path(td) / "bad1.gguf", recipe="v4_b2", data_free=True, verbose=False)
+            with self.assertRaises(ValueError):
+                quantize_hf_dense_model(hf_dir, Path(td) / "bad2.gguf", recipe="v4_a2", data_free=True, e2e_heal_steps=10, verbose=False)
+            with self.assertRaises(ValueError):
+                quantize_hf_dense_model(hf_dir, Path(td) / "bad3.gguf", recipe="v4_a2", data_free=True, lmhead="txq4", verbose=False)
+            # 3) Fail-closed on missing untied lm_head.weight:
+            hf_nolm = Path(td) / "tiny_nolm"
+            hf_nolm.mkdir()
+            (hf_nolm / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            tensors_nolm = {k: v for k, v in tensors.items() if k != "lm_head.weight"}
+            write_safetensors(hf_nolm / "model.safetensors", tensors_nolm)
+            with self.assertRaises(ValueError):
+                quantize_hf_dense_model(hf_nolm, Path(td) / "bad_nolm.gguf", recipe="v4_a2", data_free=True, verbose=False)
+            # 4) Fail-closed on Gemma-4 routed to --mode dense:
+            hf_g4 = Path(td) / "tiny_g4_dense"
+            hf_g4.mkdir()
+            cfg_g4 = dict(cfg, model_type="gemma4")
+            (hf_g4 / "config.json").write_text(json.dumps(cfg_g4), encoding="utf-8")
+            write_safetensors(hf_g4 / "model.safetensors", tensors)
+            with self.assertRaises(ValueError):
+                quantize_hf_dense_model(hf_g4, Path(td) / "bad_g4.gguf", recipe="v4_a2", data_free=True, verbose=False)
+            # 5) Fail-closed on missing calibration NPZ key or untokenizable user calib text:
+            from xq.forge.pipeline import DenseModelMeta, load_calibration_chunks
+            meta_stub = DenseModelMeta("qwen3", "tiny", 1, 128, 128, 1, 1, 128, 16, 2048, 1e-6, 1e6, False, True, False, "silu")
+            npz_p = Path(td) / "calib.npz"
+            np.savez(str(npz_p), wrong_key=np.ones((4, 32), dtype=np.int64))
+            with self.assertRaises(KeyError):
+                load_calibration_chunks(hf_dir, meta_stub, calib_tokens_npz=npz_p, calib_npz_key="calib_multi")
+            txt_p = Path(td) / "short.txt"
+            txt_p.write_text("hi", encoding="utf-8")
+            with self.assertRaises(RuntimeError):
+                load_calibration_chunks(hf_dir, meta_stub, calib_text_file=txt_p)
+            # 6) Fail-closed on explicit --gpus without compiled native lib in moe-stream:
+            from xq.forge import quantize_hf_moe_streaming
+            with self.assertRaises(RuntimeError):
+                quantize_hf_moe_streaming(hf_dir, Path(td) / "bad_moe", tier="VXQ_T2", gpus=(0, 1), gpus_explicit=True, verbose=False)
 
     def test_quantize_moe_stream_native_vxq_and_atxq(self) -> None:
         import json

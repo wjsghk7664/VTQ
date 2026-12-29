@@ -253,9 +253,9 @@ PYTHONPATH=python python3 -m xq quantize /path/to/hf-dense -o model-v4b2.gguf \
 PYTHONPATH=python python3 -m xq quantize /path/to/hf-dense -o model-df.gguf \
   --mode dense --recipe v4_a2 --data-free
 PYTHONPATH=python python3 -m xq quantize /path/to/hf-moe -o ./out-moe-vxq \
-  --mode moe-stream --tier VXQ_T2 --dense-q8 --gpus 0,1,2,3
+  --mode moe-stream --tier VXQ_T2 --dense-q8 --lib ./build/libxq_enc.so --gpus 0,1,2,3
 PYTHONPATH=python python3 -m xq quantize /path/to/hf-moe -o ./out-moe-mixed \
-  --mode moe-stream --auto-mixed-bpw --family vxq --target-bpw 3.4 --gpus 0,1,2,3
+  --mode moe-stream --auto-mixed-bpw --family vxq --target-bpw 3.4 --lib ./build/libxq_enc.so --gpus 0,1,2,3
 ```
 
 ### 历史 VTQ 1.1 直接 HF 转换器、`--auto-mixed-bpw` 与流式 GGUF 转换器

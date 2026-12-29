@@ -1073,6 +1073,7 @@ class VTQEncoderBackend:
         self._lib: ctypes.CDLL | None = None
         self._has_vtq_api = False
         self._has_xq_api = False
+        self._set_cuda_device: Callable[[int], None] | None = None
         if self.lib_path is not None:
             lib = ctypes.CDLL(str(self.lib_path))
             if hasattr(lib, "vtq128_encode_f32"):
@@ -1099,9 +1100,48 @@ class VTQEncoderBackend:
                 ]
                 fn_xq.restype = ctypes.c_int
                 self._has_xq_api = True
+                self._set_cuda_device = self._resolve_cuda_set_device(lib)
+                if self._set_cuda_device is None and (len(self.gpu_ids) > 1 or any(g != 0 for g in self.gpu_ids)):
+                    raise RuntimeError(
+                        f"Requested CUDA gpu_ids={self.gpu_ids} for XQ native encoder, "
+                        "but cudaSetDevice could not be resolved from cudart or torch.cuda."
+                    )
             if not (self._has_vtq_api or self._has_xq_api):
                 raise RuntimeError(f"Loaded library {self.lib_path} exports neither vtq128_encode_f32 nor xq_encode_trellis_cuda")
             self._lib = lib
+
+    @staticmethod
+    def _resolve_cuda_set_device(lib: ctypes.CDLL) -> Callable[[int], None] | None:
+        if hasattr(lib, "cudaSetDevice"):
+            fn = lib.cudaSetDevice
+            fn.argtypes = [ctypes.c_int]
+            fn.restype = ctypes.c_int
+            def _call_lib(gid: int) -> None:
+                rc = int(fn(int(gid)))
+                if rc != 0:
+                    raise RuntimeError(f"cudaSetDevice({gid}) failed with rc={rc}")
+            return _call_lib
+        for rt_name in ("libcudart.so", "libcudart.so.12", "libcudart.so.13", "cudart64_12.dll", "cudart64_13.dll"):
+            try:
+                rt = ctypes.CDLL(rt_name)
+                if hasattr(rt, "cudaSetDevice"):
+                    fn = rt.cudaSetDevice
+                    fn.argtypes = [ctypes.c_int]
+                    fn.restype = ctypes.c_int
+                    def _call_rt(gid: int, _fn=fn) -> None:
+                        rc = int(_fn(int(gid)))
+                        if rc != 0:
+                            raise RuntimeError(f"cudaSetDevice({gid}) failed with rc={rc}")
+                    return _call_rt
+            except OSError:
+                continue
+        try:
+            import torch  # type: ignore
+            if torch.cuda.is_available():
+                return lambda gid: torch.cuda.set_device(int(gid))
+        except Exception:
+            pass
+        return None
 
     @property
     def is_gpu(self) -> bool:
@@ -1133,6 +1173,9 @@ class VTQEncoderBackend:
         bb = TIER_META[ggml_type][2]
 
         if self._lib is not None and self._has_xq_api:
+            gid = self._next_gpu()
+            if self._set_cuda_device is not None:
+                self._set_cuda_device(gid)
             out = np.empty(n_blocks * bb, dtype=np.uint8)
             rc = self._lib.xq_encode_trellis_cuda(
                 x2d.ctypes.data, m_rows, k_cols, tier_idx, family_id,

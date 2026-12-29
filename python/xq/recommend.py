@@ -39,10 +39,19 @@ class GpuSpec:
         return self.segment == "Consumer"
 
     @property
+    def vram_gib(self) -> float:
+        # Atlas `vram_gb` stores physical decimal GB (bytes / 1e9); convert to binary GiB (bytes / 1024^3).
+        return self.vram_gb * (1e9 / float(1024 ** 3))
+
+    @property
+    def usable_vram_gib(self) -> float:
+        # Reserve practical OS/driver + CUDA context margin (~0.7 GiB on <=16 GiB, ~1.2 GiB on larger GPUs).
+        reserve = 0.7 if self.vram_gib <= 16.5 else 1.2
+        return max(1.0, self.vram_gib - reserve)
+
+    @property
     def usable_vram_gb(self) -> float:
-        # Reserve practical OS/driver + CUDA context margin (~0.7 GiB on <=16 GB, ~1.2 GiB on larger GPUs).
-        reserve = 0.7 if self.vram_gb <= 18.0 else 1.2
-        return max(1.0, self.vram_gb - reserve)
+        return self.usable_vram_gib
 
 
 # Exact 40-GPU real-silicon corpus (zero estimates, zero extrapolations).
@@ -105,18 +114,19 @@ class ModelPreset:
     global_head_dim: int = 0
     global_n_head_kv: int = 0
     embed_lmh_params_b: float = 0.6
+    arch_adapter: str = ""
 
 
 MODEL_PRESETS: Dict[str, ModelPreset] = {
     "qwen3-8b": ModelPreset("qwen3-8b", "Qwen3-8B (Dense 36L)", 8.19, 8.19, 36, 8, 128, False, 0, 0, 128, 8, 1.24),
     "qwen3-14b": ModelPreset("qwen3-14b", "Qwen3-14B (Dense 40L)", 14.77, 14.77, 40, 8, 128, False, 0, 0, 128, 8, 1.56),
     "qwen3-32b": ModelPreset("qwen3-32b", "Qwen3-32B (Dense 64L)", 32.76, 32.76, 64, 8, 128, False, 0, 0, 128, 8, 1.56),
-    "gemma4-12b": ModelPreset("gemma4-12b", "Gemma-4-12B-IT (40 SWA D=256 + 8 Global D=512)", 11.91, 11.91, 48, 8, 256, False, 40, 512, 512, 4, 1.00),
-    "gemma4-31b": ModelPreset("gemma4-31b", "Gemma-4-31B-IT (50 SWA D=256 + 10 Global D=512)", 30.70, 30.70, 60, 8, 256, False, 50, 1024, 512, 4, 1.40),
+    "gemma4-12b": ModelPreset("gemma4-12b", "Gemma-4-12B-IT (40 SWA D=256 + 8 Global D=512)", 11.91, 11.91, 48, 8, 256, False, 40, 512, 512, 4, 1.00, "gemma4"),
+    "gemma4-31b": ModelPreset("gemma4-31b", "Gemma-4-31B-IT (50 SWA D=256 + 10 Global D=512)", 30.70, 30.70, 60, 8, 256, False, 50, 1024, 512, 4, 1.40, "gemma4"),
     "llama3-8b": ModelPreset("llama3-8b", "Llama-3-8B (Dense 32L)", 8.03, 8.03, 32, 8, 128, False, 0, 0, 128, 8, 1.05),
     "llama3-70b": ModelPreset("llama3-70b", "Llama-3-70B (Dense 80L)", 70.55, 70.55, 80, 8, 128, False, 0, 0, 128, 8, 2.10),
-    "qwen4-35b-a3b": ModelPreset("qwen4-35b-a3b", "Qwen4-35B-A3B (MoE 40L)", 35.0, 3.0, 40, 4, 256, True, 0, 0, 256, 4, 0.80),
-    "qwen3.8-176b-moe": ModelPreset("qwen3.8-176b-moe", "Qwen3.8-176B-A10B (MoE 64L)", 176.0, 10.0, 64, 4, 256, True, 0, 0, 256, 4, 1.60),
+    "qwen4-35b-a3b": ModelPreset("qwen4-35b-a3b", "Qwen4-35B-A3B (MoE 40L)", 35.0, 3.0, 40, 4, 256, True, 0, 0, 256, 4, 0.80, "qwen4exp"),
+    "qwen3.8-176b-moe": ModelPreset("qwen3.8-176b-moe", "Qwen3.8-176B-A10B (MoE 64L)", 176.0, 10.0, 64, 4, 256, True, 0, 0, 256, 4, 1.60, "qwen4exp"),
 }
 
 
@@ -193,18 +203,61 @@ def estimate_weight_gib(model: ModelPreset, body_bpw: float, lmh_bpw: float = 4.
     return bytes_total / (1024.0 ** 3)
 
 
-def _arch_codec_candidates(gpu: GpuSpec, is_moe: bool) -> List[Tuple[str, str, float, str]]:
+def _arch_codec_candidates(gpu: GpuSpec, use_stream_converter: bool) -> List[Tuple[str, str, float, str]]:
     """
     Returns ordered list of `(recipe_id, codec_label, effective_bpw, hardware_note)` from highest quality
     down to ultra-compact 2.125 bpw, tailored to the GPU's measured Silicon Atlas laws.
     """
     a = gpu.sm_arch
+    if use_stream_converter:
+        # Streaming converter (`--mode moe-stream`) supports native VXQ/ATXQ tiers across MoE & Gemma-4.
+        if a in ("sm_100a", "sm_103a"):
+            hw_tag = "BXQ-FP4 Ultra K=96 (13.38 PFLOPS!)" if a == "sm_103a" else "BXQ-MXFP4 (+5.9% TDP headroom)"
+            return [
+                ("bxq_mxfp8", "MXFP8 blk32 UE8M0 (tcgen05 2CTA)", 8.25, "Lossless FP8 on Blackwell DC"),
+                ("bxq_fp4", f"{hw_tag} (HW-Native)", 4.50, "Native FP4 Tensor Core; sw_trellis=False"),
+                ("atxq_t2", "ATXQ_T2.0 Streaming (2.125 bpw)", 2.125, "Streaming 1-layer RAM footprint + INT8 IMMA"),
+            ]
+        if a == "sm_120a":
+            if gpu.is_consumer:
+                return [
+                    ("bxq_mxfp8", "MXFP8 blk32 UE8M0 (2.00x free GeForce hack!)", 8.25, "2.00x plain FP8 accF32; NEVER use 0.50x-fused FP6 on GeForce"),
+                    ("bxq_fp4", "BXQ-FP4 NVFP4/MXFP4 (1.00x unthrottled)", 4.50, "1.00x FP4 TC (4,088 F/SM/c)"),
+                    ("atxq_t4f", "ATXQ_T4F Streaming (4.125 bpw, 1.00x INT8 IMMA)", 4.125, "Zero-overhead AdaPair-S8"),
+                    ("atxq_t2", "ATXQ_T2.0 Streaming (2.125 bpw, 1.00x INT8 IMMA)", 2.125, "Streaming 1-layer RAM footprint + INT8 IMMA"),
+                ]
+            return [
+                ("bxq_mxfp8", "MXFP8 blk32 UE8M0 (1.00x WS)", 8.25, "RTX PRO full 1.00x all 11 TC modes"),
+                ("bxq_fp6", "BXQ-FP6 E2M3 (6.25 bpw, 1.00x WS!)", 6.25, "Unthrottled 1.00x FP6 on RTX PRO WS"),
+                ("bxq_fp4", "BXQ-FP4 NVFP4 (4.50 bpw, 1.00x WS)", 4.50, "1.00x FP4 TC"),
+                ("atxq_t4f", "ATXQ_T4F Streaming (4.125 bpw)", 4.125, "AdaPair-S8 INT8 IMMA"),
+                ("atxq_t2", "ATXQ_T2.0 Streaming (2.125 bpw)", 2.125, "Streaming 1-layer RAM footprint + INT8 IMMA"),
+            ]
+        if a == "sm_70":
+            return [
+                ("vxq_t4f", "VXQ_T4F Streaming (4.125 bpw Volta Quadpair)", 4.125, "0x6000 HMMA, 0 B weight SMEM"),
+                ("vxq_t2", "VXQ_T2.0 Streaming (2.125 bpw Volta Quadpair)", 2.125, "Streaming 1-layer RAM footprint + 0x6000 HMMA"),
+            ]
+        f_note = "1.00x INT8 IMMA"
+        if a == "sm_89":
+            f_note = "Consumer FP8 accF16 = 2.00x accF32!" if gpu.is_consumer else "WS/DC full 1.00x FP8 accF32"
+        elif a in ("sm_80", "sm_86"):
+            f_note = "1.00x INT8 IMMA (4x consumer FP16 accF32!)" if gpu.is_consumer else "Full 1.00x accF32 & INT8 IMMA"
+        elif a == "sm_90a":
+            f_note = "227 KiB SMEM, 2.19 INT32 op/wt"
+        elif a == "sm_75":
+            f_note = "64 KiB SMEM; dp4a R=1"
+        return [
+            ("atxq_t4f", "ATXQ_T4F Streaming (4.125 bpw AdaPair-S8)", 4.125, f_note),
+            ("atxq_t2", "ATXQ_T2.0 Streaming (2.125 bpw AdaPair-S8)", 2.125, f"Streaming 1-layer RAM footprint; {f_note}"),
+        ]
+
     if a in ("sm_100a", "sm_103a"):
         hw_tag = "BXQ-FP4 Ultra K=96 (13.38 PFLOPS!)" if a == "sm_103a" else "BXQ-MXFP4 (+5.9% TDP headroom)"
         return [
             ("bxq_mxfp8", "MXFP8 blk32 UE8M0 (tcgen05 2CTA)", 8.25, "Lossless FP8 on Blackwell DC"),
             ("bxq_fp4", f"{hw_tag} (HW-Native)", 4.50, "Native FP4 Tensor Core; sw_trellis=False"),
-            ("v4_b2", "ATXQ v4.0 Mixed 2.25 bpw (Ultra-Compact Fallback)", 2.25, "Extreme VRAM fit only"),
+            ("v4_b2_atxq", "ATXQ v4.0 Mixed 2.25 bpw (Ultra-Compact Fallback)", 2.25, "Extreme VRAM fit only"),
         ]
     if a == "sm_120a":
         if gpu.is_consumer:
@@ -250,11 +303,6 @@ def _arch_codec_candidates(gpu: GpuSpec, is_moe: bool) -> List[Tuple[str, str, f
             ("v4_c2", "XQ-Forge v4.0 Mixed TXQ 16x16 (2.125 bpw)", 2.125, "0 OutHad"),
         ]
     # sm_70 Volta (V100)
-    if is_moe:
-        return [
-            ("vxq_t4f", "VXQ_T4F (4.125 bpw Volta Quadpair)", 4.125, "0x6000 HMMA, 0 B weight SMEM"),
-            ("v4_a2", "VXQ_T2.0 Streaming MoE (2.125 bpw)", 2.125, "Streaming 1-layer RAM footprint + 0x6000 HMMA"),
-        ]
     return [
         ("vxq_t4f", "VXQ_T4F (4.125 bpw Volta Quadpair)", 4.125, "0x6000 HMMA, 0 B weight SMEM"),
         ("v4_b2", "XQ-Forge v4.0 144-Group Mixed VXQ (2.25 bpw)", 2.25, "4xL Fisher-optimal fused + 0x6000 HMMA"),
@@ -349,9 +397,10 @@ def recommend_recipe(
             embed_lmh_params_b=min(pb * 0.15, 1.6),
         )
 
-    usable_total = gpu.usable_vram_gb * float(num_gpus)
+    usable_total = gpu.usable_vram_gib * float(num_gpus)
     workspace_gib = (0.35 + (0.05 if num_gpus > 1 else 0.0)) * float(num_gpus)
-    cands = _arch_codec_candidates(gpu, model.is_moe)
+    use_stream_converter = model.is_moe or (model.arch_adapter == "gemma4")
+    cands = _arch_codec_candidates(gpu, use_stream_converter)
 
     wl = workload.strip().lower()
     xq_kv_supported = (not model.is_moe) and (model.head_dim in (128, 256, 512)) and (
@@ -400,16 +449,48 @@ def recommend_recipe(
         pmode = f"pp={num_gpus}"
         dev_flag = f"--devices {','.join(str(i) for i in range(num_gpus))} --pp"
 
-    mode_arg = "--mode moe-stream --tier VXQ_T2" if model.is_moe else (
-        f"--recipe {recipe_id}" if recipe_id in ("v4_a2", "v4_b2", "v4_b2_atxq", "v4_c2", "vxq_t4f", "atxq_t4f", "atxq_t2", "txq_t2")
-        else ("--recipe atxq_t4f" if recipe_id == "hxq_t4f" else "")
-    )
-    if mode_arg:
-        q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o model_{recipe_id}.gguf {mode_arg}"
-    else:
-        q_cmd = f"# Hardware-native {recipe_id.upper()} checkpoint (or sub-4b fallback: python -m xq quantize <HF_MODEL_DIR> -o model_atxq_t4f.gguf --recipe atxq_t4f)"
+    stream_tier_map = {
+        "vxq_t4f": "VXQ_T4F",
+        "vxq_t2": "VXQ_T2",
+        "v4_a2": "VXQ_T2",
+        "atxq_t4f": "ATXQ_T4F",
+        "hxq_t4f": "ATXQ_T4F",
+        "atxq_t2": "ATXQ_T2",
+    }
     kv_flag = f"--kv-mode {kvm}"
-    r_cmd = f"vx dense run model_{recipe_id}.gguf {dev_flag} --ctx {ctx} {kv_flag}"
+    if use_stream_converter:
+        arch_flag = f" --arch {model.arch_adapter}" if model.arch_adapter else ""
+        out_dir_name = f"out_{recipe_id}"
+        shard_path = f"./{out_dir_name}/{out_dir_name}.gguf"
+        if recipe_id in stream_tier_map:
+            q_cmd = (
+                f"python -m xq quantize <HF_MODEL_DIR> -o ./{out_dir_name} "
+                f"--mode moe-stream{arch_flag} --tier {stream_tier_map[recipe_id]}"
+            )
+        else:
+            q_cmd = (
+                f"# Hardware-native {recipe_id.upper()} checkpoint "
+                f"(or streaming fallback: python -m xq quantize <HF_MODEL_DIR> -o ./{out_dir_name} "
+                f"--mode moe-stream{arch_flag} --tier ATXQ_T4F)"
+            )
+        if model.is_moe:
+            r_cmd = f"vx serve {shard_path} --stages auto"
+        else:
+            r_cmd = f"vx dense run {shard_path} {dev_flag} --ctx {ctx} {kv_flag}"
+    else:
+        mode_arg = (
+            f"--recipe {recipe_id}"
+            if recipe_id in ("v4_a2", "v4_b2", "v4_b2_atxq", "v4_c2", "vxq_t4f", "atxq_t4f", "atxq_t2", "txq_t2")
+            else ("--recipe atxq_t4f" if recipe_id == "hxq_t4f" else "")
+        )
+        if mode_arg:
+            q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o model_{recipe_id}.gguf {mode_arg}"
+        else:
+            q_cmd = (
+                f"# Hardware-native {recipe_id.upper()} checkpoint "
+                f"(or sub-4b fallback: python -m xq quantize <HF_MODEL_DIR> -o model_atxq_t4f.gguf --recipe atxq_t4f)"
+            )
+        r_cmd = f"vx dense run model_{recipe_id}.gguf {dev_flag} --ctx {ctx} {kv_flag}"
 
     return Recommendation(
         gpu=gpu,
@@ -441,7 +522,7 @@ def format_recommendation(rec: Recommendation) -> str:
         "=" * 78,
         f" XQ v4.0 Silicon-Atlas Recipe Recommendation ({g.name} x{rec.num_gpus})",
         "=" * 78,
-        f" Target Silicon : {g.name} ({g.sm_arch}, {g.die}, {g.segment}) | {g.sm_count} SMs | {g.vram_gb:.1f} GB | L2 {g.l2_mib:.2f} MiB | SMEM {g.smem_kib} KiB | {g.dram_read_gbs:.1f} GB/s",
+        f" Target Silicon : {g.name} ({g.sm_arch}, {g.die}, {g.segment}) | {g.sm_count} SMs | {g.vram_gib:.1f} GiB ({g.vram_gb:.1f} GB) | L2 {g.l2_mib:.2f} MiB | SMEM {g.smem_kib} KiB | {g.dram_read_gbs:.1f} GB/s",
         f" Model / Ctx    : {rec.model.label} | ctx={rec.ctx} | workload={rec.workload}",
         f" Weight Recipe  : {rec.recipe_id} -> {rec.codec_label} ({rec.body_bpw:.3f} bpw)",
         f" KV Cache Mode  : --kv-mode {rec.kv_mode} ({rec.kv_gib:.2f} GiB at ctx={rec.ctx})",

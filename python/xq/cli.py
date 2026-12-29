@@ -267,7 +267,7 @@ def _cmd_quantize(argv: list[str]) -> int:
     qp.add_argument("--lmhead", default="auto", choices=("auto", "vxq4f", "atxq4f", "txq4", "q8_0", "none"), help="LMHead quantization mode")
     qp.add_argument("--embd-dtype", default="q8_0", choices=("q8_0", "f16", "bf16", "f32"), help="Token embedding GGUF dtype (default: q8_0)")
     qp.add_argument("--lib", default="", help="Path to libxq_enc.so / xq_enc.dll (or libvtq_enc.so in moe-stream)")
-    qp.add_argument("--gpus", default="0", help="Comma-separated CUDA GPU IDs (e.g. '0' or '0,1' for dual-GPU)")
+    qp.add_argument("--gpus", default=None, help="Comma-separated CUDA GPU IDs (e.g. '0' or '0,1' for dual-GPU)")
     qp.add_argument("--data-free", action="store_true", help="Run zero-PyTorch streaming data-free dense encoder")
     qp.add_argument("--calib-tokens-npz", default="", help="Optional pre-tokenized multi-domain calibration .npz")
     qp.add_argument("--calib-npz-key", default="calib_multi", help="Array key inside --calib-tokens-npz")
@@ -290,7 +290,7 @@ def _cmd_quantize(argv: list[str]) -> int:
     qp.add_argument("--auto-mixed-bpw", action="store_true", help="Enable sensitivity-aware mixed allocator in moe-stream mode")
     qp.add_argument("--target-gb", type=float, default=None, help="Target total GB in moe-stream --auto-mixed-bpw mode")
     qp.add_argument("--dense-q8", action="store_true", help="Keep non-MoE dense layers at Q8_0 in moe-stream mode")
-    qp.add_argument("--force", action="store_true", help="Overwrite existing output directory in moe-stream mode")
+    qp.add_argument("--force", action="store_true", help="Overwrite existing output file/directory")
     qp.add_argument("--list-recipes", action="store_true", help="Print all built-in dense XQ-Forge v4.0 recipes")
     qa = qp.parse_args(argv)
 
@@ -301,7 +301,10 @@ def _cmd_quantize(argv: list[str]) -> int:
     if not qa.hf_dir or not qa.output:
         qp.error("Both hf_dir and -o/--output are required (or pass --list-recipes)")
 
-    gpu_ids = [int(x.strip()) for x in qa.gpus.split(",") if x.strip()]
+    gpus_explicit = qa.gpus is not None
+    gpu_ids = [int(x.strip()) for x in (qa.gpus if gpus_explicit else "0").split(",") if x.strip()]
+    if not gpu_ids:
+        qp.error("--gpus must specify at least one integer GPU ID")
     if qa.mode == "moe-stream":
         quantize_hf_moe_streaming(
             qa.hf_dir,
@@ -315,6 +318,7 @@ def _cmd_quantize(argv: list[str]) -> int:
             dense_q8=bool(qa.dense_q8),
             lib_path=qa.lib or None,
             gpus=gpu_ids,
+            gpus_explicit=gpus_explicit,
             force=bool(qa.force),
         )
         return 0
@@ -343,6 +347,7 @@ def _cmd_quantize(argv: list[str]) -> int:
         save_ckpt_path=qa.save_ckpt or None,
         auto_build_lib=not bool(qa.no_auto_build_lib),
         beam=qa.beam,
+        force=bool(qa.force),
     )
     return 0
 

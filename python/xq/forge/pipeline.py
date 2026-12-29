@@ -211,21 +211,14 @@ def _bind_libxq_ctypes(lib: ctypes.CDLL) -> ctypes.CDLL:
     return lib
 
 
-def resolve_or_build_libxq(
-    lib_path: Optional[str | Path] = None,
-    *,
-    auto_build: bool = True,
-    cuda_arch: Optional[str] = None,
-    verbose: bool = True,
-) -> Optional[ctypes.CDLL]:
-    """Locate or auto-compile `libxq_enc.so` (from `src/xq_encoder_cuda.cu`)."""
-    candidates: List[Path] = []
+def _find_existing_libxq_path(lib_path: Optional[str | Path] = None) -> Optional[Path]:
+    """Return path to an existing compiled `libxq_enc.so` / `xq_enc.dll` without building."""
     if lib_path:
         p = Path(lib_path).expanduser().resolve()
         if not p.is_file():
             raise FileNotFoundError(f"Specified --lib not found: {p}")
-        return _bind_libxq_ctypes(ctypes.CDLL(str(p)))
-
+        return p
+    candidates: List[Path] = []
     env_lib = os.environ.get("XQ_ENC_LIB", "").strip()
     if env_lib:
         candidates.append(Path(env_lib).expanduser())
@@ -237,12 +230,31 @@ def resolve_or_build_libxq(
     ])
     for c in candidates:
         if c.is_file():
-            try:
-                lib = _bind_libxq_ctypes(ctypes.CDLL(str(c)))
-                if hasattr(lib, "xq_forge_v4_block128_cuda_device"):
-                    return lib
-            except OSError:
-                continue
+            return c.resolve()
+    return None
+
+
+def resolve_or_build_libxq(
+    lib_path: Optional[str | Path] = None,
+    *,
+    auto_build: bool = True,
+    cuda_arch: Optional[str] = None,
+    verbose: bool = True,
+) -> Optional[ctypes.CDLL]:
+    """Locate or auto-compile `libxq_enc.so` (from `src/xq_encoder_cuda.cu`)."""
+    if lib_path:
+        p = _find_existing_libxq_path(lib_path)
+        assert p is not None
+        return _bind_libxq_ctypes(ctypes.CDLL(str(p)))
+
+    existing = _find_existing_libxq_path(None)
+    if existing is not None:
+        try:
+            lib = _bind_libxq_ctypes(ctypes.CDLL(str(existing)))
+            if hasattr(lib, "xq_forge_v4_block128_cuda_device"):
+                return lib
+        except OSError:
+            pass
 
     if not auto_build:
         return None
@@ -310,14 +322,18 @@ def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
         cfg.update(raw["text_config"])
 
     mtype = str(cfg.get("model_type", "llama")).lower()
+    if mtype.startswith("gemma"):
+        raise ValueError(
+            f"Model type '{mtype}' uses Gemma-specific layernorms / language_model tensor prefixes "
+            "and is incompatible with `--mode dense`; use `--mode moe-stream --arch gemma4` instead "
+            "(which supports both Gemma-4 Dense and MoE checkpoints)."
+        )
     if mtype in ("qwen3", "qwen3_text"):
         arch_gguf = "qwen3"
     elif mtype in ("qwen2", "qwen2_5", "qwen"):
         arch_gguf = "qwen2"
     elif mtype in ("mistral",):
         arch_gguf = "llama"
-    elif mtype.startswith("gemma"):
-        arch_gguf = mtype
     else:
         arch_gguf = "llama"
 
@@ -335,6 +351,19 @@ def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
     has_qk_norm = ("model.layers.0.self_attn.q_norm.weight" in st) and ("model.layers.0.self_attn.k_norm.weight" in st)
     has_qkv_bias = "model.layers.0.self_attn.q_proj.bias" in st
     hidden_act = str(cfg.get("hidden_act", "silu")).lower()
+
+    if "model.embed_tokens.weight" not in st:
+        raise ValueError(f"Missing required tensor 'model.embed_tokens.weight' in {hf_dir}")
+    if not tie_emb:
+        if "lm_head.weight" not in st:
+            raise ValueError(
+                f"Untied checkpoint (tie_word_embeddings=false) in {hf_dir} is missing required 'lm_head.weight'."
+            )
+        lh_shape = tuple(st.logical_shape("lm_head.weight"))
+        if lh_shape != (vocab_size, hidden_size):
+            raise ValueError(
+                f"Invalid 'lm_head.weight' shape {lh_shape} in {hf_dir}; expected ({vocab_size}, {hidden_size})."
+            )
 
     if hidden_size % 128 != 0 or intermediate_size % 128 != 0 or (n_head * head_dim) % 128 != 0:
         raise ValueError(
@@ -413,12 +442,25 @@ def load_calibration_chunks(
 ) -> np.ndarray:
     """Return int64 calibration token array `[N, T]`."""
     if calib_tokens_npz:
-        data = np.load(str(calib_tokens_npz))
-        key = calib_npz_key if calib_npz_key in data else list(data.keys())[0]
-        arr = np.asarray(data[key], dtype=np.int64)
+        npz_path = Path(calib_tokens_npz)
+        if not npz_path.is_file():
+            raise FileNotFoundError(f"Calibration NPZ file not found: {npz_path}")
+        data = np.load(str(npz_path))
+        if calib_npz_key not in data:
+            raise KeyError(
+                f"Calibration NPZ key '{calib_npz_key}' not found in {npz_path}; "
+                f"available keys: {list(data.keys())}"
+            )
+        arr = np.asarray(data[calib_npz_key], dtype=np.int64)
         if arr.ndim == 1:
             n_full = arr.size // seq_len
+            if n_full < 1:
+                raise ValueError(
+                    f"Calibration array '{calib_npz_key}' in {npz_path} has only {arr.size} tokens (< seq_len={seq_len})."
+                )
             arr = arr[: n_full * seq_len].reshape(n_full, seq_len)
+        elif arr.ndim != 2 or arr.shape[0] < 1 or arr.shape[1] < 2:
+            raise ValueError(f"Calibration array '{calib_npz_key}' has invalid shape {arr.shape}")
         if arr.shape[0] > n_chunks:
             # Evenly strided pick preserves multi-domain balance!
             idx = np.linspace(0, arr.shape[0] - 1, n_chunks, dtype=np.int64)
@@ -427,29 +469,55 @@ def load_calibration_chunks(
             arr = arr[:, :seq_len]
         return np.ascontiguousarray(arr, dtype=np.int64)
 
-    raw_text = ""
-    if calib_text_file:
-        raw_text = Path(calib_text_file).read_text(encoding="utf-8")
+    user_supplied_text = calib_text_file is not None
+    if user_supplied_text:
+        tf = Path(calib_text_file)  # type: ignore[arg-type]
+        if not tf.is_file():
+            raise FileNotFoundError(f"Calibration text file not found: {tf}")
+        raw_text = tf.read_text(encoding="utf-8")
     else:
         raw_text = "\n\n".join(_BUILTIN_CALIB_TEXTS)
 
     ids: List[int] = []
-    # Prefer fast HuggingFace `tokenizers` or `transformers` if installed; fallback to deterministic vocab sampling:
+    tok_err: Optional[Exception] = None
+    # Prefer fast HuggingFace `tokenizers` or `transformers` if installed:
     tok_json = hf_dir / "tokenizer.json"
     if tok_json.is_file():
         try:
             from tokenizers import Tokenizer  # type: ignore
             tok = Tokenizer.from_file(str(tok_json))
             ids = list(tok.encode(raw_text).ids)
-        except Exception:
+        except Exception as e1:
+            tok_err = e1
             try:
                 from transformers import AutoTokenizer  # type: ignore
                 tok = AutoTokenizer.from_pretrained(str(hf_dir), trust_remote_code=False)
                 ids = list(tok.encode(raw_text))
-            except Exception:
+                tok_err = None
+            except Exception as e2:
+                tok_err = e2
                 ids = []
+    elif user_supplied_text:
+        try:
+            from transformers import AutoTokenizer  # type: ignore
+            tok = AutoTokenizer.from_pretrained(str(hf_dir), trust_remote_code=False)
+            ids = list(tok.encode(raw_text))
+        except Exception as e:
+            tok_err = e
+            ids = []
 
     if len(ids) < 32:
+        if user_supplied_text:
+            detail = f" (tokenizer error: {tok_err})" if tok_err is not None else ""
+            raise RuntimeError(
+                f"Failed to tokenize --calib-text-file '{calib_text_file}' into >= 32 tokens "
+                f"(got {len(ids)}){detail}. Install `tokenizers` or `transformers`, or supply --calib-tokens-npz."
+            )
+        if tok_json.is_file() and tok_err is not None:
+            raise RuntimeError(
+                f"Found {tok_json} but could not load a tokenizer to encode built-in calibration text ({tok_err}). "
+                "Install `tokenizers` or `transformers`, or supply --calib-tokens-npz."
+            )
         rng = np.random.default_rng(20260410)
         lo = min(100, meta.vocab_size - 1)
         hi = max(lo + 1, min(meta.vocab_size, 32000))
@@ -495,10 +563,10 @@ def _quantize_hf_dense_data_free(
         lmh_gguf, lmh_fam, lmh_tier = 92, "VXQ", 12
     elif lmhead_mode == "atxq4f":
         lmh_gguf, lmh_fam, lmh_tier = 108, "ATXQ", 12
-    elif lmhead_mode == "q8_0":
+    elif lmhead_mode in ("q8_0", "none"):
         lmh_gguf, lmh_fam, lmh_tier = GGML_TYPE_Q8_0, "Q8_0", -1
     else:
-        lmh_gguf, lmh_fam, lmh_tier = GGML_TYPE_Q8_0, "Q8_0", -1
+        raise ValueError(f"Unsupported lmhead mode '{lmhead_mode}' in --data-free mode (use vxq4f|atxq4f|q8_0|none).")
 
     def encode_xq_2d(w_f32: np.ndarray, t_idx: int, f_name: str, f_id: int) -> bytes:
         w2 = np.ascontiguousarray(w_f32, dtype=np.float32)
@@ -947,27 +1015,40 @@ def _quantize_hf_dense_gpu_v4(
         n_mt, n_kt, n_words = M_r // 16, K_c // 16, 4 * kS
         W_rot_64 = rot_fwd(W, R128_32).double()
         del W
-        diag_h = torch.diagonal(H_s_64).clone()
-        mean_d = float(diag_h.mean().item())
+        H_cpu = H_s_64.cpu() if H_s_64.is_cuda else H_s_64
+        G_cpu = G_64.cpu() if G_64.is_cuda else G_64
+        diag_h_cpu = torch.diagonal(H_cpu).clone()
+        diag_h = diag_h_cpu.to(dev)
+        mean_d = float(diag_h_cpu.mean().item())
         damp = max(damp_rel * mean_d, 1e-8)
-        H_cpu = H_s_64.cpu()
-        G_cpu = G_64.cpu()
 
         if asym_alpha > 0.0:
-            dG = G_64 - H_s_64
-            H_asym = H_s_64.clone()
+            if K_c > 8192:
+                WG_diff = torch.empty((M_r, K_c), device=dev, dtype=torch.float64)
+                for c0 in range(0, K_c, 4096):
+                    c1 = min(K_c, c0 + 4096)
+                    dG_c = (G_cpu[:, c0:c1] - H_cpu[:, c0:c1]).to(dev)
+                    WG_diff[:, c0:c1] = W_rot_64 @ dG_c
+                    del dG_c
+                H_asym = H_cpu.to(dev)
+            else:
+                dG = G_cpu.to(dev) - H_cpu.to(dev)
+                WG_diff = W_rot_64 @ dG
+                del dG
+                H_asym = H_cpu.to(dev)
             H_asym.diagonal().add_(max(max(damp_rel, 0.05) * mean_d, 1e-8))
-            dW = torch.linalg.solve(H_asym, (W_rot_64 @ dG).T).T
-            del H_asym, dG
+            dW = torch.linalg.solve(H_asym, WG_diff.T).T
+            del H_asym, WG_diff
             W_star = W_rot_64 + asym_alpha * dW
             del dW
         else:
             W_star = W_rot_64.clone()
 
-        blk_imp = diag_h.view(n_kt, 16).mean(dim=1)
-        blk_order = torch.argsort(blk_imp, descending=True)
-        col_perm = (blk_order[:, None] * 16 + torch.arange(16, device=dev)[None, :]).reshape(-1)
-        H_perm = H_s_64[col_perm][:, col_perm].contiguous()
+        blk_imp = diag_h_cpu.view(n_kt, 16).mean(dim=1)
+        blk_order = torch.argsort(blk_imp, descending=True).to(dev)
+        col_perm_cpu = (blk_order.cpu()[:, None] * 16 + torch.arange(16)[None, :]).reshape(-1)
+        col_perm = col_perm_cpu.to(dev)
+        H_perm = H_cpu[col_perm_cpu][:, col_perm_cpu].to(dev).contiguous()
         L_up, L_inv = rev_cholesky(H_perm, damp)
         del H_perm
         torch.cuda.empty_cache()
@@ -1187,6 +1268,10 @@ def _quantize_hf_dense_gpu_v4(
                     wk = sd[p + "attn_k.weight"].to(dev0)
                     wv = sd[p + "attn_v.weight"].to(dev0)
                     wo = sd[p + "attn_output.weight"].to(dev0)
+                    bq = sd[p + "attn_q.bias"].to(dev0, dtype=torch.float16) if (p + "attn_q.bias") in sd else None
+                    bk = sd[p + "attn_k.bias"].to(dev0, dtype=torch.float16) if (p + "attn_k.bias") in sd else None
+                    bv = sd[p + "attn_v.bias"].to(dev0, dtype=torch.float16) if (p + "attn_v.bias") in sd else None
+                    bo = sd[p + "attn_output.bias"].to(dev0, dtype=torch.float16) if (p + "attn_output.bias") in sd else None
                     wg = sd[p + "ffn_gate.weight"].to(dev0)
                     wu = sd[p + "ffn_up.weight"].to(dev0)
                     wd = sd[p + "ffn_down.weight"].to(dev0)
@@ -1201,9 +1286,9 @@ def _quantize_hf_dense_gpu_v4(
                         ht = H_pf[ci : ci + b].to(dev0)
                         xn = rms_norm(ht, an)
                         acc_ai += xn.reshape(-1, meta.hidden_size).double().pow(2).sum(dim=0) * inv_tok
-                        q = F.linear(xn, wq).view(b, T_pf, meta.n_head, meta.head_dim)
-                        k = F.linear(xn, wk).view(b, T_pf, meta.n_head_kv, meta.head_dim)
-                        v = F.linear(xn, wv).view(b, T_pf, meta.n_head_kv, meta.head_dim).transpose(1, 2)
+                        q = F.linear(xn, wq, bq).view(b, T_pf, meta.n_head, meta.head_dim)
+                        k = F.linear(xn, wk, bk).view(b, T_pf, meta.n_head_kv, meta.head_dim)
+                        v = F.linear(xn, wv, bv).view(b, T_pf, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                         if qn is not None:
                             q = rms_norm(q, qn)
                             k = rms_norm(k, kn)
@@ -1213,7 +1298,7 @@ def _quantize_hf_dense_gpu_v4(
                             q, k.repeat_interleave(n_rep, dim=1), v.repeat_interleave(n_rep, dim=1), is_causal=True
                         ).transpose(1, 2).contiguous().view(b, T_pf, q_dim)
                         acc_ao += at.reshape(-1, q_dim).double().pow(2).sum(dim=0) * inv_tok
-                        hm = ht + F.linear(at, wo)
+                        hm = ht + F.linear(at, wo, bo)
                         fnt = rms_norm(hm, fn)
                         acc_fi += fnt.reshape(-1, meta.hidden_size).double().pow(2).sum(dim=0) * inv_tok
                         mid = F.silu(F.linear(fnt, wg)) * F.linear(fnt, wu)
@@ -1226,7 +1311,7 @@ def _quantize_hf_dense_gpu_v4(
                     x_e2[p + "ffn_gate"] = acc_fi.float().cpu()
                     x_e2[p + "ffn_up"] = acc_fi.float().cpu()
                     x_e2[p + "ffn_down"] = acc_fd.float().cpu()
-                    del an, fn, qn, kn, wq, wk, wv, wo, wg, wu, wd
+                    del an, fn, qn, kn, wq, wk, wv, wo, bq, bk, bv, bo, wg, wu, wd
                 del H_pf
                 torch.cuda.empty_cache()
 
@@ -1375,6 +1460,10 @@ def _quantize_hf_dense_gpu_v4(
                 "attn_k": sd[p + "attn_k.weight"].to(dev0),
                 "attn_v": sd[p + "attn_v.weight"].to(dev0),
                 "attn_output": sd[p + "attn_output.weight"].to(dev0),
+                "attn_q_bias": sd[p + "attn_q.bias"].to(dev0, dtype=torch.float16) if (p + "attn_q.bias") in sd else None,
+                "attn_k_bias": sd[p + "attn_k.bias"].to(dev0, dtype=torch.float16) if (p + "attn_k.bias") in sd else None,
+                "attn_v_bias": sd[p + "attn_v.bias"].to(dev0, dtype=torch.float16) if (p + "attn_v.bias") in sd else None,
+                "attn_output_bias": sd[p + "attn_output.bias"].to(dev0, dtype=torch.float16) if (p + "attn_output.bias") in sd else None,
                 "ffn_gate": sd[p + "ffn_gate.weight"].to(dev0),
                 "ffn_up": sd[p + "ffn_up.weight"].to(dev0),
                 "ffn_down": sd[p + "ffn_down.weight"].to(dev0),
@@ -1417,9 +1506,9 @@ def _quantize_hf_dense_gpu_v4(
             for ci in range(0, N_ch, BS):
                 b = min(BS, N_ch - ci)
                 xnt = rms_norm(H_t[ci : ci + b].to(dev0), L_orig["attn_norm"])
-                qt = F.linear(xnt, L_orig["attn_q"]).view(b, T, meta.n_head, meta.head_dim)
-                kt = F.linear(xnt, L_orig["attn_k"]).view(b, T, meta.n_head_kv, meta.head_dim)
-                vt = F.linear(xnt, L_orig["attn_v"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
+                qt = F.linear(xnt, L_orig["attn_q"], L_orig["attn_q_bias"]).view(b, T, meta.n_head, meta.head_dim)
+                kt = F.linear(xnt, L_orig["attn_k"], L_orig["attn_k_bias"]).view(b, T, meta.n_head_kv, meta.head_dim)
+                vt = F.linear(xnt, L_orig["attn_v"], L_orig["attn_v_bias"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                 if L_orig["q_norm"] is not None:
                     qt = rms_norm(qt, L_orig["q_norm"])
                     kt = rms_norm(kt, L_orig["k_norm"])
@@ -1429,9 +1518,9 @@ def _quantize_hf_dense_gpu_v4(
                 ).transpose(1, 2).contiguous().view(-1, q_dim)
 
                 xns = rms_norm(H_s[ci : ci + b].to(dev0), L_orig["attn_norm"])
-                qs = F.linear(xns, wq_s).view(b, T, meta.n_head, meta.head_dim)
-                ks = F.linear(xns, wk_s).view(b, T, meta.n_head_kv, meta.head_dim)
-                vs = F.linear(xns, wv_s).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
+                qs = F.linear(xns, wq_s, L_orig["attn_q_bias"]).view(b, T, meta.n_head, meta.head_dim)
+                ks = F.linear(xns, wk_s, L_orig["attn_k_bias"]).view(b, T, meta.n_head_kv, meta.head_dim)
+                vs = F.linear(xns, wv_s, L_orig["attn_v_bias"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                 if L_orig["q_norm"] is not None:
                     qs = rms_norm(qs, L_orig["q_norm"])
                     ks = rms_norm(ks, L_orig["k_norm"])
@@ -1458,9 +1547,9 @@ def _quantize_hf_dense_gpu_v4(
                 ht = H_t[ci : ci + b].to(dev0)
                 hs = H_s[ci : ci + b].to(dev0)
                 xnt = rms_norm(ht, L_orig["attn_norm"])
-                qt = F.linear(xnt, L_orig["attn_q"]).view(b, T, meta.n_head, meta.head_dim)
-                kt = F.linear(xnt, L_orig["attn_k"]).view(b, T, meta.n_head_kv, meta.head_dim)
-                vt = F.linear(xnt, L_orig["attn_v"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
+                qt = F.linear(xnt, L_orig["attn_q"], L_orig["attn_q_bias"]).view(b, T, meta.n_head, meta.head_dim)
+                kt = F.linear(xnt, L_orig["attn_k"], L_orig["attn_k_bias"]).view(b, T, meta.n_head_kv, meta.head_dim)
+                vt = F.linear(xnt, L_orig["attn_v"], L_orig["attn_v_bias"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                 if L_orig["q_norm"] is not None:
                     qt, kt = rms_norm(qt, L_orig["q_norm"]), rms_norm(kt, L_orig["k_norm"])
                 qt, kt = apply_rope(qt.transpose(1, 2), cos0, sin0), apply_rope(kt.transpose(1, 2), cos0, sin0)
@@ -1468,11 +1557,12 @@ def _quantize_hf_dense_gpu_v4(
                     F.scaled_dot_product_attention(qt, kt.repeat_interleave(n_rep, dim=1), vt.repeat_interleave(n_rep, dim=1), is_causal=True)
                     .transpose(1, 2).contiguous().view(b, T, q_dim),
                     L_orig["attn_output"],
+                    L_orig["attn_output_bias"],
                 )
                 xns = rms_norm(hs, L_orig["attn_norm"])
-                qs = F.linear(xns, wq_s).view(b, T, meta.n_head, meta.head_dim)
-                ks = F.linear(xns, wk_s).view(b, T, meta.n_head_kv, meta.head_dim)
-                vs = F.linear(xns, wv_s).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
+                qs = F.linear(xns, wq_s, L_orig["attn_q_bias"]).view(b, T, meta.n_head, meta.head_dim)
+                ks = F.linear(xns, wk_s, L_orig["attn_k_bias"]).view(b, T, meta.n_head_kv, meta.head_dim)
+                vs = F.linear(xns, wv_s, L_orig["attn_v_bias"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                 if L_orig["q_norm"] is not None:
                     qs, ks = rms_norm(qs, L_orig["q_norm"]), rms_norm(ks, L_orig["k_norm"])
                 qs, ks = apply_rope(qs.transpose(1, 2), cos0, sin0), apply_rope(ks.transpose(1, 2), cos0, sin0)
@@ -1480,6 +1570,7 @@ def _quantize_hf_dense_gpu_v4(
                     F.scaled_dot_product_attention(qs, ks.repeat_interleave(n_rep, dim=1), vs.repeat_interleave(n_rep, dim=1), is_causal=True)
                     .transpose(1, 2).contiguous().view(b, T, q_dim),
                     wo_s,
+                    L_orig["attn_output_bias"],
                 )
                 H_t_mid[ci : ci + b] = ht_m.cpu()
                 H_s_mid[ci : ci + b] = hs_m.cpu()
@@ -1631,11 +1722,15 @@ def _quantize_hf_dense_gpu_v4(
         split = meta.n_layers // 2 if dual_gpu else meta.n_layers
 
         class _FrozenLin(nn.Module):
-            def __init__(self, qi: Any, sc: Any, f_tag: str) -> None:
+            def __init__(self, qi: Any, sc: Any, f_tag: str, bias: Optional[Any] = None) -> None:
                 super().__init__()
                 self.f_tag = f_tag
                 self.register_buffer("Q_int", qi)
                 self.register_buffer("scale0", sc.float().clone())
+                if bias is not None:
+                    self.register_buffer("bias", bias.float().clone())
+                else:
+                    self.bias = None
                 self.gain = nn.Parameter(torch.ones_like(sc, dtype=torch.float32))
 
             def eff_scale(self) -> Any:
@@ -1647,12 +1742,16 @@ def _quantize_hf_dense_gpu_v4(
                 if self.f_tag == "txq":
                     c = float(se.detach().abs().max().item())
                     p2 = 2.0 ** math.floor(math.log2(max(c, 1e-5)))
-                    return F.linear((xr.float() * p2).to(torch.float16), self.Q_int.to(torch.float16)) * (se * (1.0 / p2)).to(torch.float16)
-                s_fp16 = se.half().float()
-                s_ste = se + (s_fp16 - se).detach()
-                M_r, K_c = self.Q_int.shape
-                We = (self.Q_int.view(M_r, K_c // 128, 128).to(torch.float16) * s_ste.unsqueeze(-1).to(torch.float16)).view(M_r, K_c)
-                return F.linear(xr, We)
+                    y = F.linear((xr.float() * p2).to(torch.float16), self.Q_int.to(torch.float16)) * (se * (1.0 / p2)).to(torch.float16)
+                else:
+                    s_fp16 = se.half().float()
+                    s_ste = se + (s_fp16 - se).detach()
+                    M_r, K_c = self.Q_int.shape
+                    We = (self.Q_int.view(M_r, K_c // 128, 128).to(torch.float16) * s_ste.unsqueeze(-1).to(torch.float16)).view(M_r, K_c)
+                    y = F.linear(xr, We)
+                if self.bias is not None:
+                    y = y + self.bias.to(y.dtype)
+                return y
 
         class _Blk(nn.Module):
             def __init__(self, l_idx: int) -> None:
@@ -1670,7 +1769,8 @@ def _quantize_hf_dense_gpu_v4(
                     self.kn_g = nn.Parameter(torch.ones_like(self.kn0))
                 sk = "row_scale" if fam == "txq" else "blk_scales"
                 for pn, _ in PROJ_SPECS:
-                    setattr(self, pn, _FrozenLin(quant_layers[l_idx][pn]["Q_int_rot"], quant_layers[l_idx][pn][sk], fam))
+                    b_t = sd.get(p + pn + ".bias")
+                    setattr(self, pn, _FrozenLin(quant_layers[l_idx][pn]["Q_int_rot"], quant_layers[l_idx][pn][sk], fam, bias=b_t))
 
             def forward(self, h: Any, cos: Any, sin: Any, R16: Any) -> Any:
                 B_b, T_t, _ = h.shape
@@ -1928,6 +2028,46 @@ def _quantize_hf_dense_gpu_v4(
 # Public Entry Points (`quantize_hf_dense_model` & `quantize_hf_moe_streaming`)
 # ==============================================================================
 
+def _validate_dense_output_paths(
+    hf_root: Path,
+    out_path: Path,
+    manifest_path: Path,
+    save_ckpt_path: Optional[Path],
+    extra_inputs: Sequence[Optional[str | Path]],
+    *,
+    force: bool,
+) -> None:
+    """Fail-closed guard preventing accidental overwrite of source HF checkpoints, input files, or existing outputs."""
+    if out_path.exists() and out_path.is_dir():
+        raise ValueError(f"Dense output path '{out_path}' is an existing directory; pass a GGUF file path.")
+
+    outputs: List[Tuple[str, Path]] = [("output GGUF", out_path), ("manifest", manifest_path)]
+    if save_ckpt_path is not None:
+        outputs.append(("--save-ckpt", save_ckpt_path))
+
+    input_paths: List[Path] = []
+    for inp in extra_inputs:
+        if inp:
+            input_paths.append(Path(inp).expanduser().resolve())
+
+    seen: Dict[Path, str] = {}
+    for label, p in outputs:
+        if p == hf_root or hf_root in p.parents:
+            raise ValueError(
+                f"Refusing to write {label} inside source HF checkpoint directory '{hf_root}': {p}"
+            )
+        for ip in input_paths:
+            if p == ip:
+                raise ValueError(f"Refusing to overwrite input file '{ip}' with {label}.")
+        if p in seen:
+            raise ValueError(f"Output path collision between {seen[p]} and {label}: {p}")
+        seen[p] = label
+        if p.exists() and not force:
+            raise FileExistsError(
+                f"Refusing to overwrite existing {label} '{p}' without --force."
+            )
+
+
 def quantize_hf_dense_model(
     hf_dir: str | Path,
     out_gguf: str | Path,
@@ -1954,6 +2094,7 @@ def quantize_hf_dense_model(
     save_ckpt_path: Optional[str | Path] = None,
     auto_build_lib: bool = True,
     beam: int = 32,
+    force: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     rk = recipe.strip().lower()
@@ -1963,6 +2104,13 @@ def quantize_hf_dense_model(
 
     hf_root = Path(hf_dir).expanduser().resolve()
     out_path = Path(out_gguf).expanduser().resolve()
+    manifest_path = out_path.with_suffix(out_path.suffix + ".xq_manifest.json")
+    ckpt_path = Path(save_ckpt_path).expanduser().resolve() if save_ckpt_path else None
+    _validate_dense_output_paths(
+        hf_root, out_path, manifest_path, ckpt_path,
+        (calib_tokens_npz, calib_text_file, fisher_profile_path),
+        force=force,
+    )
     cfg_raw = json.loads((hf_root / "config.json").read_text(encoding="utf-8"))
 
     emb_map = {"q8_0": GGML_TYPE_Q8_0, "f16": GGML_TYPE_F16, "bf16": GGML_TYPE_BF16, "f32": GGML_TYPE_F32}
@@ -1975,28 +2123,47 @@ def quantize_hf_dense_model(
     if lmh_mode not in ("vxq4f", "atxq4f", "txq4", "q8_0", "none"):
         raise ValueError(f"Unknown lmhead mode '{lmh_mode}' (expected auto|vxq4f|atxq4f|txq4|q8_0|none)")
 
+    if data_free:
+        if rec.mixed or target_bpw is not None:
+            raise ValueError(
+                f"Recipe '{rec.name}' / --target-bpw requires calibrated mixed-precision GPU mode "
+                "(cannot be combined with --data-free; use a uniform recipe such as v4_a2, vxq_t4f, atxq_t4f, or atxq_t2)."
+            )
+        if rec.family == "txq":
+            raise ValueError("TXQ recipes require calibrated GPU mode (cannot be combined with --data-free).")
+        if e2e_heal_steps > 0:
+            raise ValueError("--e2e-heal-steps requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
+        if ckpt_path is not None:
+            raise ValueError("--save-ckpt requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
+        if lmh_mode == "txq4":
+            raise ValueError("--lmhead txq4 requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
+        if calib_tokens_npz or calib_text_file or fisher_profile_path:
+            raise ValueError("Calibration/Fisher arguments cannot be combined with --data-free.")
+
     with SafetensorsIndex(hf_root) as st:
         meta = parse_hf_dense_config(hf_root, st)
 
-        use_gpu_v4 = not data_free
-        libxq = None
-        if use_gpu_v4:
+        if not data_free:
             try:
                 import torch
-                if not torch.cuda.is_available():
-                    use_gpu_v4 = False
-            except ImportError:
-                use_gpu_v4 = False
-        if use_gpu_v4:
+                has_cuda = bool(torch.cuda.is_available())
+            except ImportError as e:
+                raise RuntimeError(
+                    f"Calibrated XQ-Forge v4.0 recipe '{rec.name}' requires PyTorch with CUDA ({e}). "
+                    "Install PyTorch+CUDA, or pass `--data-free` with a uniform VXQ/ATXQ recipe (e.g. `--recipe v4_a2 --data-free`)."
+                ) from e
+            if not has_cuda:
+                raise RuntimeError(
+                    f"Calibrated XQ-Forge v4.0 recipe '{rec.name}' requires a CUDA GPU (torch.cuda.is_available() is False). "
+                    "Pass `--data-free` with a uniform VXQ/ATXQ recipe for CPU streaming quantization."
+                )
             libxq = resolve_or_build_libxq(lib_path, auto_build=auto_build_lib, verbose=verbose)
             if libxq is None or not hasattr(libxq, "xq_forge_v4_block128_cuda_device"):
-                if rec.family == "txq":
-                    raise RuntimeError("TXQ recipes require libxq_enc.so compiled with CUDA (`--lib` or `nvcc` on PATH).")
-                if verbose:
-                    print("  [XQ-Forge] libxq_enc.so unavailable -> falling back to zero-dependency data-free streaming encoder.", flush=True)
-                use_gpu_v4 = False
-
-        if use_gpu_v4 and libxq is not None:
+                raise RuntimeError(
+                    f"Calibrated XQ-Forge v4.0 recipe '{rec.name}' requires libxq_enc.so / xq_enc.dll compiled with CUDA "
+                    "(pass --lib <path> or ensure `nvcc` is on PATH). "
+                    "For CPU-only uniform encoding, pass `--data-free` with a uniform VXQ/ATXQ recipe."
+                )
             calib = load_calibration_chunks(
                 hf_root, meta,
                 calib_tokens_npz=calib_tokens_npz, calib_npz_key=calib_npz_key,
@@ -2008,17 +2175,15 @@ def quantize_hf_dense_model(
                 libxq=libxq, gpu_ids=gpus, calib_chunks=calib,
                 asym_alpha=asym_alpha, damp_rel=damp_rel, bcd_sweeps=bcd_sweeps,
                 lookahead=lookahead, e2e_heal_steps=e2e_heal_steps, prox_lambda=prox_lambda,
-                fisher_profile_path=fisher_profile_path, save_ckpt_path=save_ckpt_path, verbose=verbose,
+                fisher_profile_path=fisher_profile_path, save_ckpt_path=ckpt_path, verbose=verbose,
             )
         else:
-            if libxq is None and lib_path:
-                libxq = resolve_or_build_libxq(lib_path, auto_build=False, verbose=verbose)
+            libxq = resolve_or_build_libxq(lib_path, auto_build=False, verbose=verbose) if lib_path else None
             manifest = _quantize_hf_dense_data_free(
                 hf_root, out_path, meta, cfg_raw, st, rec,
                 lmhead_mode=lmh_mode, embd_dtype=emb_dt, libxq=libxq, beam=beam, verbose=verbose,
             )
 
-    manifest_path = out_path.with_suffix(out_path.suffix + ".xq_manifest.json")
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
 
@@ -2038,13 +2203,35 @@ def quantize_hf_moe_streaming(
     sensitivity_json: Optional[str | Path] = None,
     lib_path: Optional[str | Path] = None,
     gpus: Sequence[int] = (0,),
+    gpus_explicit: bool = False,
     max_shard_gb: float = 32.0,
     model_prefix: str = "",
     force: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """1-layer streaming MoE HF Safetensors -> native XQ v4.0 (VXQ/ATXQ) or VTQ 1.1 GGUF v3 converter."""
+    """1-layer streaming MoE / Gemma-4 HF Safetensors -> native XQ v4.0 (VXQ/ATXQ) or VTQ 1.1 GGUF v3 converter."""
     from convert_hf_to_vtq import convert_hf_checkpoint_to_vtq  # noqa: E402
+
+    hf_root = Path(hf_dir).expanduser().resolve()
+    out_root = Path(out_dir).expanduser().resolve()
+    if out_root == hf_root or hf_root in out_root.parents or out_root in hf_root.parents:
+        raise ValueError(f"Output directory '{out_root}' must not overlap source HF directory '{hf_root}'.")
+
+    resolved_lib: Optional[str | Path] = lib_path
+    uses_xq_native = (
+        (auto_mixed_bpw and family.strip().lower() in ("vxq", "atxq"))
+        or (not auto_mixed_bpw and tier.strip().upper().startswith(("VXQ", "ATXQ")))
+    )
+    if resolved_lib is None and uses_xq_native:
+        found = _find_existing_libxq_path(None)
+        if found is not None:
+            resolved_lib = found
+    if resolved_lib is None and gpus_explicit:
+        raise RuntimeError(
+            f"--gpus {','.join(str(g) for g in gpus)} was explicitly requested in --mode moe-stream, "
+            "but no compiled native CUDA encoder library (libxq_enc.so / libvtq_enc.so) was found. "
+            "Pass --lib <path> (or omit --gpus to use pure-NumPy CPU streaming)."
+        )
 
     return convert_hf_checkpoint_to_vtq(
         hf_dir,
@@ -2058,7 +2245,7 @@ def quantize_hf_moe_streaming(
         target_gb=target_gb,
         allow_q8_upgrade=allow_q8_upgrade,
         sensitivity_json=sensitivity_json,
-        lib_path=lib_path,
+        lib_path=resolved_lib,
         gpu_ids=gpus,
         max_shard_gb=max_shard_gb,
         model_prefix=model_prefix,
