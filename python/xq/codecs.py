@@ -1127,9 +1127,13 @@ def decode_bxq_mxfp4_block(src17: bytes) -> np.ndarray:
 
 
 def quant_bxq_mxfp4_twoterm(src32: np.ndarray) -> Tuple[bytes, bytes]:
-    t1 = encode_bxq_mxfp4_block(src32)
+    w_arr = np.asarray(src32, dtype=np.float32)
+    if w_arr.size != 32:
+        raise ValueError(f"Expected 32 elements for BXQ-MXFP4 block, got {w_arr.size}")
+    w = w_arr.reshape(32)
+    t1 = encode_bxq_mxfp4_block(w)
     r1 = decode_bxq_mxfp4_block(t1)
-    t2 = encode_bxq_mxfp4_block(np.asarray(src32, dtype=np.float32) - r1)
+    t2 = encode_bxq_mxfp4_block(w - r1)
     return t1, t2
 
 
@@ -1238,9 +1242,13 @@ def decode_bxq_nvfp4_block(src36: bytes, scale2: float = 1.0) -> np.ndarray:
 
 
 def quant_bxq_nvfp4_twoterm(src64: np.ndarray, scale2: float = 1.0) -> Tuple[bytes, bytes]:
-    t1 = encode_bxq_nvfp4_block(src64, scale2=scale2)
+    w_arr = np.asarray(src64, dtype=np.float32)
+    if w_arr.size != 64:
+        raise ValueError(f"Expected 64 elements for BXQ-NVFP4 block, got {w_arr.size}")
+    w = w_arr.reshape(64)
+    t1 = encode_bxq_nvfp4_block(w, scale2=scale2)
     r1 = decode_bxq_nvfp4_block(t1, scale2=scale2)
-    t2 = encode_bxq_nvfp4_block(np.asarray(src64, dtype=np.float32) - r1, scale2=scale2)
+    t2 = encode_bxq_nvfp4_block(w - r1, scale2=scale2)
     return t1, t2
 
 

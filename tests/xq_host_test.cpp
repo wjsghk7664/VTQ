@@ -333,6 +333,10 @@ int verify_cross_lang_vectors(const char* bin_path) {
   std::vector<float> m4_py(static_cast<size_t>(M) * K);
   in.read(reinterpret_cast<char*>(m4_blob.data()), m4_len);
   in.read(reinterpret_cast<char*>(m4_py.data()), static_cast<std::streamsize>(m4_py.size() * sizeof(float)));
+  if (!in) {
+    std::fprintf(stderr, "FAIL: truncated BXQ-MXFP4 section in cross-lang vector file!\n");
+    return 1;
+  }
   size_t m4_mis = 0, m4_enc_mis = 0;
   for (int r = 0; r < M; ++r) {
     for (int b = 0; b < nb32; ++b) {
@@ -368,9 +372,13 @@ int verify_cross_lang_vectors(const char* bin_path) {
   in.read(reinterpret_cast<char*>(py_k4cc), 64);
   in.read(reinterpret_cast<char*>(py_k4cm), 16);
   in.read(reinterpret_cast<char*>(&py_dot_k4c), 4);
+  if (!in) {
+    std::fprintf(stderr, "FAIL: truncated XQ-KV v2 K4 section in cross-lang vector file!\n");
+    return 1;
+  }
   kv::encode_key_head128_k4_rot_centered(k_raw, mu_k, cpp_k4cc, cpp_k4cm);
   const float cpp_dot_k4c = kv::dot_q_key_head128_k4_rot_centered(q_raw, mu_k, cpp_k4cc, cpp_k4cm);
-  if (!in || std::memcmp(cpp_k4cc, py_k4cc, 64) != 0 || std::memcmp(cpp_k4cm, py_k4cm, 16) != 0 ||
+  if (std::memcmp(cpp_k4cc, py_k4cc, 64) != 0 || std::memcmp(cpp_k4cm, py_k4cm, 16) != 0 ||
       std::fabs(cpp_dot_k4c - py_dot_k4c) > 1e-5f) {
     std::fprintf(stderr, "FAIL: XQ-KV v2 K4-Rot-Centered mismatch between Python and C++!\n");
     return 1;
@@ -383,9 +391,13 @@ int verify_cross_lang_vectors(const char* bin_path) {
     in.read(reinterpret_cast<char*>(py_c.data()), cb);
     in.read(reinterpret_cast<char*>(py_qjl_v2), sizeof(py_qjl_v2));
     in.read(reinterpret_cast<char*>(&py_td), 4);
+    if (!in) {
+      std::fprintf(stderr, "FAIL: truncated XQ-KV v2 TQ%d+QJL section in cross-lang vector file!\n", kb);
+      return 1;
+    }
     kv::encode_key_head128_tq_qjl_centered(k_raw, mu_k, kb, cpp_c.data(), cpp_qjl_v2);
     const float cpp_td = kv::dot_q_key_head128_tq_qjl_centered(q_raw, mu_k, kb, cpp_c.data(), cpp_qjl_v2);
-    if (!in || cpp_c != py_c || std::memcmp(cpp_qjl_v2, py_qjl_v2, sizeof(py_qjl_v2)) != 0 ||
+    if (cpp_c != py_c || std::memcmp(cpp_qjl_v2, py_qjl_v2, sizeof(py_qjl_v2)) != 0 ||
         std::fabs(cpp_td - py_td) > 1e-5f) {
       std::fprintf(stderr, "FAIL: XQ-KV v2 TQ%d+QJL-Centered mismatch between Python and C++ (cpp=%.6f py=%.6f)!\n",
                    kb, cpp_td, py_td);
@@ -400,9 +412,13 @@ int verify_cross_lang_vectors(const char* bin_path) {
     in.read(reinterpret_cast<char*>(py_vc.data()), cb);
     in.read(reinterpret_cast<char*>(&py_vu), 2);
     in.read(reinterpret_cast<char*>(py_vdec), sizeof(py_vdec));
+    if (!in) {
+      std::fprintf(stderr, "FAIL: truncated XQ-KV v2 V%d section in cross-lang vector file!\n", vb);
+      return 1;
+    }
     kv::encode_val_head128_centered(v_raw, mu_v, vb, cpp_vc.data(), cpp_vu);
     kv::decode_val_head128_centered(cpp_vc.data(), cpp_vu, mu_v, vb, cpp_vdec);
-    if (!in || cpp_vc != py_vc || cpp_vu != py_vu) {
+    if (cpp_vc != py_vc || cpp_vu != py_vu) {
       std::fprintf(stderr, "FAIL: XQ-KV v2 V%d-Centered encode mismatch between Python and C++!\n", vb);
       return 1;
     }

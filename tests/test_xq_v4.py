@@ -52,6 +52,7 @@ class TestXqV4(unittest.TestCase):
         rec2 = decode_bxq_mxfp4_block(t1) + decode_bxq_mxfp4_block(t2)
         sq2 = 10.0 * math.log10(float(np.sum(w ** 2)) / (float(np.sum((w - rec2) ** 2)) + 1e-30))
         self.assertGreater(sq2, 32.0)
+        self.assertEqual(quant_bxq_mxfp4_twoterm(w.reshape(32, 1)), (t1, t2))
 
         # Canonical GGML_TYPE_MXFP4 (id=39) split-half nibble placement (lo=elem[i], hi=elem[i+16]):
         asym = np.zeros(32, dtype=np.float32)

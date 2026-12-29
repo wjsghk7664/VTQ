@@ -747,10 +747,11 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq(
   constexpr int kBeam = 16;
   constexpr int bb = 2 + 4 * sp.qtr_bytes;
 
-  const int warp = (static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)) >> 5;
+  const uint32_t warp_u = blockIdx.x * 4u + (threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int w_loc = (static_cast<int>(threadIdx.x) >> 5) & 3;
-  if (warp >= M) return;
+  if (warp_u >= static_cast<uint32_t>(M)) return;
+  const int warp = static_cast<int>(warp_u);
 
   __shared__ float   sm_W[4][128];
   __shared__ int16_t sm_Qtrial[4][128];
@@ -988,7 +989,7 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq(
 static void launch_forge_v2_block128(
     int tier_idx, const float* d_W, const float* d_M4, const float* d_Gupd, const float* d_hdiag,
     int M, int n_scales, float* d_Qint, float* d_sc, float* d_Q, uint8_t* d_out_blocks) {
-  const int gs = (M + 3) / 4;
+  const int gs = 1 + (M - 1) / 4;
   switch (tier_idx) {
     case  0: k_xq_block128_causal_ldlq< 0><<<gs, 128>>>(d_W, d_M4, d_Gupd, d_hdiag, M, n_scales, d_Qint, d_sc, d_Q, d_out_blocks); break;
     case  1: k_xq_block128_causal_ldlq< 1><<<gs, 128>>>(d_W, d_M4, d_Gupd, d_hdiag, M, n_scales, d_Qint, d_sc, d_Q, d_out_blocks); break;
@@ -1033,10 +1034,11 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq_v4(
   constexpr int kBeam = 32;
   constexpr int bb = 2 + 4 * sp.qtr_bytes;
 
-  const int warp = (static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x)) >> 5;
+  const uint32_t warp_u = blockIdx.x * 4u + (threadIdx.x >> 5);
   const int lane = static_cast<int>(threadIdx.x) & 31;
   const int w_loc = (static_cast<int>(threadIdx.x) >> 5) & 3;
-  if (warp >= M) return;
+  if (warp_u >= static_cast<uint32_t>(M)) return;
+  const int warp = static_cast<int>(warp_u);
 
   __shared__ float   sm_W[4][128];
   __shared__ int16_t sm_Qtrial[4][128];
@@ -1280,7 +1282,7 @@ static void launch_forge_v4_block128_la(
     int tier_idx, const float* d_W, const float* d_M4, const float* d_Gupd, const float* d_hdiag,
     const float* d_init_sc, int M, int n_scales,
     float* d_Qint, float* d_sc, float* d_Q, uint8_t* d_out_blocks) {
-  const int gs = (M + 3) / 4;
+  const int gs = 1 + (M - 1) / 4;
   switch (tier_idx) {
     case  0: k_xq_block128_causal_ldlq_v4< 0, LOOKAHEAD><<<gs, 128>>>(d_W, d_M4, d_Gupd, d_hdiag, d_init_sc, M, n_scales, d_Qint, d_sc, d_Q, d_out_blocks); break;
     case  1: k_xq_block128_causal_ldlq_v4< 1, LOOKAHEAD><<<gs, 128>>>(d_W, d_M4, d_Gupd, d_hdiag, d_init_sc, M, n_scales, d_Qint, d_sc, d_Q, d_out_blocks); break;
