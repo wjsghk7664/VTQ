@@ -4,8 +4,10 @@ PV-XQ v4.0: Exact 2nd-Order Gauss-Newton Trust-Region Discrete Re-Viterbi Refine
 
 Eliminates first-order gradient overstepping in discrete trellis re-encoding (for BOTH VXQ blk128
 and TXQ 16x16 tiles) using a Kronecker-factored empirical Gauss-Newton diagonal curvature model:
-  1. Collect exact gradient `g_W = dL/dW` [M, K] together with empirical Gauss-Newton diagonal
-     curvature `H_ij = E[g_{y,i}^2] * E[x_j^2]` during the same E2E Forward-KL backward pass.
+  1. Collect exact gradient `g_W = dL/dW` [M, K] (for per-token mean loss `L = (1/N_tok) sum_t l_t`)
+     together with empirical Gauss-Newton diagonal curvature
+     `H_ij = E[u_i^2] * E[x_j^2] = (sum_t g_{y,t,i}^2) * (sum_t x_{t,j}^2)` during the same E2E
+     Forward-KL backward pass, where `u_t = dl_t/dy_t` and `g_{y,t} = u_t / N_tok = dL/dy_t`.
   2. Compute the damped natural-Newton continuous target:
          W_target = W_cur - eta * g_W / (H + damp_rel * mean(H))
      with per-row relative step clamping (`max_rel_step * rms(W_cur_row)`).
@@ -39,9 +41,10 @@ def gauss_newton_diag_curvature(
     """
     Outer-product Gauss-Newton diagonal curvature for a per-token mean loss `L = (1/N_tok) sum_t l_t`:
         `H[M, K] = E[u_i^2][:, None] * E[x_j^2][None, :] = (sum_t g_{y,t,i}^2) * (sum_t x_{t,j}^2)`,
-    where `u_t = dl_t / dy_t` is the per-token output gradient and `g_{y,t} = (1/N_tok) * u_t = dL / dy_t`
+    where `u_t = dl_t / dy_t` is the per-token output gradient and `g_{y,t} = u_t / N_tok = dL / dy_t`
     is the mean-loss backward gradient (so `N_tok` cancels identically, matching `g_W = (1/N_tok) sum_t u_t x_t^T`).
-    Both inputs are 1D non-negative arrays of shapes `[M]` and `[K]`.
+    Pass `grad_out_sq_mean = E[u^2]` (`[M]`) and `act_in_sq_mean = E[x^2]` (`[K]`) — or equivalently
+    `sum_t g_{y,t}^2` and `sum_t x_t^2`. Both inputs are 1D non-negative arrays.
     """
     gy2 = np.asarray(grad_out_sq_mean, dtype=np.float64).reshape(-1)
     x2 = np.asarray(act_in_sq_mean, dtype=np.float64).reshape(-1)
@@ -100,8 +103,8 @@ def trust_region_gate_blocks(
     Accepts block `b` iff `quad_delta(b) < 0.0` (strictly predicted loss decrease under 2nd-order model!).
 
     Important curvature note (verified on 36-layer Qwen3-8B):
-      Near a healed minimum (`calib KL << 0.1`), empirical gradient-squared `E[g_y^2]` can collapse
-      10-100x below True Fisher `F_out = E[(dL/dy)^2]`, causing simultaneous multi-layer overshoot.
+      Near a healed minimum (`calib KL << 0.1`), empirical per-token gradient-squared `E[u^2]` can collapse
+      10-100x below True Fisher `F_out = E[(dl_mc/dy)^2]`, causing simultaneous multi-layer overshoot.
       Pass True Teacher Fisher `F_out` to `gauss_newton_diag_curvature` and/or enforce a global budget
       via `max_total_pred_drop` (e.g. `<= 0.10 * current_loss`) and `max_accept_frac` (e.g. `<= 0.02`).
 
