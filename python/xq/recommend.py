@@ -461,7 +461,13 @@ def recommend_recipe(
     if use_stream_converter:
         arch_flag = f" --arch {model.arch_adapter}" if model.arch_adapter else ""
         out_dir_name = f"out_{recipe_id}"
-        shard_path = f"./{out_dir_name}/{out_dir_name}.gguf"
+        if w_gib > 30.0:
+            shard_path = (
+                f"./{out_dir_name}/$(python3 -c \"import json; "
+                f"print(json.load(open('./{out_dir_name}/vtq_manifest.json'))['shards'][0])\")"
+            )
+        else:
+            shard_path = f"./{out_dir_name}/{out_dir_name}.gguf"
         if recipe_id in stream_tier_map:
             q_cmd = (
                 f"python -m xq quantize <HF_MODEL_DIR> -o ./{out_dir_name} "

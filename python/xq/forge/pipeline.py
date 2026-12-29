@@ -2028,43 +2028,87 @@ def _quantize_hf_dense_gpu_v4(
 # Public Entry Points (`quantize_hf_dense_model` & `quantize_hf_moe_streaming`)
 # ==============================================================================
 
+def _lexical_abs(p: str | Path) -> Path:
+    return Path(os.path.abspath(os.path.expanduser(str(p))))
+
+
+def _collect_protected_hf_paths(hf_lex: Path, hf_real: Path) -> set[Path]:
+    """Collect both lexical and symlink-resolved target paths of all files inside a source HF checkpoint dir."""
+    protected: set[Path] = {hf_lex, hf_real}
+    for root in (hf_lex, hf_real):
+        if not root.exists():
+            continue
+        try:
+            for dirpath, dirnames, filenames in os.walk(str(root), followlinks=False):
+                dp = Path(dirpath)
+                for name in (*dirnames, *filenames):
+                    ep = dp / name
+                    protected.add(_lexical_abs(ep))
+                    try:
+                        protected.add(ep.resolve())
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return protected
+
+
 def _validate_dense_output_paths(
-    hf_root: Path,
-    out_path: Path,
-    manifest_path: Path,
-    save_ckpt_path: Optional[Path],
+    hf_raw: Path,
+    out_raw: Path,
+    manifest_raw: Path,
+    save_ckpt_raw: Optional[Path],
     extra_inputs: Sequence[Optional[str | Path]],
     *,
     force: bool,
 ) -> None:
-    """Fail-closed guard preventing accidental overwrite of source HF checkpoints, input files, or existing outputs."""
-    if out_path.exists() and out_path.is_dir():
-        raise ValueError(f"Dense output path '{out_path}' is an existing directory; pass a GGUF file path.")
+    """Fail-closed guard preventing accidental overwrite of source HF checkpoints (incl. symlinks), input files, or existing outputs."""
+    hf_lex = _lexical_abs(hf_raw)
+    hf_real = hf_raw.expanduser().resolve()
+    out_lex = _lexical_abs(out_raw)
+    out_real = out_raw.expanduser().resolve()
+    if (out_lex.exists() and out_lex.is_dir()) or (out_real.exists() and out_real.is_dir()):
+        raise ValueError(f"Dense output path '{out_raw}' is an existing directory; pass a GGUF file path.")
 
-    outputs: List[Tuple[str, Path]] = [("output GGUF", out_path), ("manifest", manifest_path)]
-    if save_ckpt_path is not None:
-        outputs.append(("--save-ckpt", save_ckpt_path))
+    protected_hf = _collect_protected_hf_paths(hf_lex, hf_real)
+    outputs: List[Tuple[str, Path, Path]] = [
+        ("output GGUF", out_lex, out_real),
+        ("manifest", _lexical_abs(manifest_raw), manifest_raw.expanduser().resolve()),
+    ]
+    if save_ckpt_raw is not None:
+        outputs.append(("--save-ckpt", _lexical_abs(save_ckpt_raw), save_ckpt_raw.expanduser().resolve()))
 
-    input_paths: List[Path] = []
+    input_paths: set[Path] = set()
     for inp in extra_inputs:
         if inp:
-            input_paths.append(Path(inp).expanduser().resolve())
+            ip = Path(inp)
+            input_paths.add(_lexical_abs(ip))
+            try:
+                input_paths.add(ip.expanduser().resolve())
+            except OSError:
+                pass
 
     seen: Dict[Path, str] = {}
-    for label, p in outputs:
-        if p == hf_root or hf_root in p.parents:
+    for label, p_lex, p_real in outputs:
+        if (
+            p_lex == hf_lex or hf_lex in p_lex.parents
+            or p_lex == hf_real or hf_real in p_lex.parents
+            or p_real == hf_real or hf_real in p_real.parents
+            or p_real == hf_lex or hf_lex in p_real.parents
+            or p_lex in protected_hf or p_real in protected_hf
+        ):
             raise ValueError(
-                f"Refusing to write {label} inside source HF checkpoint directory '{hf_root}': {p}"
+                f"Refusing to write {label} inside or onto source HF checkpoint '{hf_real}': {p_lex} (resolved: {p_real})"
             )
-        for ip in input_paths:
-            if p == ip:
-                raise ValueError(f"Refusing to overwrite input file '{ip}' with {label}.")
-        if p in seen:
-            raise ValueError(f"Output path collision between {seen[p]} and {label}: {p}")
-        seen[p] = label
-        if p.exists() and not force:
+        if p_lex in input_paths or p_real in input_paths:
+            raise ValueError(f"Refusing to overwrite input file with {label}: {p_lex}")
+        for key in (p_lex, p_real):
+            if key in seen and seen[key] != label:
+                raise ValueError(f"Output path collision between {seen[key]} and {label}: {key}")
+            seen[key] = label
+        if (p_lex.exists() or p_real.exists()) and not force:
             raise FileExistsError(
-                f"Refusing to overwrite existing {label} '{p}' without --force."
+                f"Refusing to overwrite existing {label} '{p_lex}' without --force."
             )
 
 
@@ -2102,15 +2146,19 @@ def quantize_hf_dense_model(
         raise ValueError(f"Unknown recipe '{recipe}'. Available: {', '.join(sorted(DENSE_RECIPES))}")
     rec = DENSE_RECIPES[rk]
 
-    hf_root = Path(hf_dir).expanduser().resolve()
-    out_path = Path(out_gguf).expanduser().resolve()
-    manifest_path = out_path.with_suffix(out_path.suffix + ".xq_manifest.json")
-    ckpt_path = Path(save_ckpt_path).expanduser().resolve() if save_ckpt_path else None
+    hf_raw = Path(hf_dir)
+    out_raw = Path(out_gguf)
+    manifest_raw = out_raw.with_suffix(out_raw.suffix + ".xq_manifest.json")
+    ckpt_raw = Path(save_ckpt_path) if save_ckpt_path else None
     _validate_dense_output_paths(
-        hf_root, out_path, manifest_path, ckpt_path,
+        hf_raw, out_raw, manifest_raw, ckpt_raw,
         (calib_tokens_npz, calib_text_file, fisher_profile_path),
         force=force,
     )
+    hf_root = hf_raw.expanduser().resolve()
+    out_path = out_raw.expanduser().resolve()
+    manifest_path = manifest_raw.expanduser().resolve()
+    ckpt_path = ckpt_raw.expanduser().resolve() if ckpt_raw else None
     cfg_raw = json.loads((hf_root / "config.json").read_text(encoding="utf-8"))
 
     emb_map = {"q8_0": GGML_TYPE_Q8_0, "f16": GGML_TYPE_F16, "bf16": GGML_TYPE_BF16, "f32": GGML_TYPE_F32}
@@ -2212,10 +2260,17 @@ def quantize_hf_moe_streaming(
     """1-layer streaming MoE / Gemma-4 HF Safetensors -> native XQ v4.0 (VXQ/ATXQ) or VTQ 1.1 GGUF v3 converter."""
     from convert_hf_to_vtq import convert_hf_checkpoint_to_vtq  # noqa: E402
 
+    hf_lex = _lexical_abs(hf_dir)
     hf_root = Path(hf_dir).expanduser().resolve()
+    out_lex = _lexical_abs(out_dir)
     out_root = Path(out_dir).expanduser().resolve()
-    if out_root == hf_root or hf_root in out_root.parents or out_root in hf_root.parents:
-        raise ValueError(f"Output directory '{out_root}' must not overlap source HF directory '{hf_root}'.")
+    protected_hf = _collect_protected_hf_paths(hf_lex, hf_root)
+    if (
+        out_lex == hf_lex or hf_lex in out_lex.parents or out_lex in hf_lex.parents
+        or out_root == hf_root or hf_root in out_root.parents or out_root in hf_root.parents
+        or out_lex in protected_hf or out_root in protected_hf
+    ):
+        raise ValueError(f"Output directory '{out_lex}' must not overlap source HF directory '{hf_root}'.")
 
     resolved_lib: Optional[str | Path] = lib_path
     uses_xq_native = (
@@ -2247,6 +2302,7 @@ def quantize_hf_moe_streaming(
         sensitivity_json=sensitivity_json,
         lib_path=resolved_lib,
         gpu_ids=gpus,
+        required_gpu_api=("xq" if uses_xq_native else "vtq") if gpus_explicit else None,
         max_shard_gb=max_shard_gb,
         model_prefix=model_prefix,
         force=force,

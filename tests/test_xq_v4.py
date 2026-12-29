@@ -287,6 +287,11 @@ class TestXqV4(unittest.TestCase):
         self.assertIn("--tier ATXQ_T4F", rec_4090_moe.quantize_cmd)
         self.assertIn("-o ./out_atxq_t4f", rec_4090_moe.quantize_cmd)
         self.assertIn("./out_atxq_t4f/out_atxq_t4f.gguf", rec_4090_moe.run_cmd)
+        # Multi-shard (>32 GiB) MoE uses vtq_manifest.json shards[0] instead of nonexistent single-file path:
+        rec_h200_176b = recommend_recipe("h200", model_preset="qwen3.8-176b-moe", ctx=8192)
+        self.assertIn("vtq_manifest.json", rec_h200_176b.run_cmd)
+        self.assertIn("shards", rec_h200_176b.run_cmd)
+        self.assertNotIn("out_atxq_t4f.gguf", rec_h200_176b.run_cmd)
 
         # Gemma-4-12B D=256/512 routes to --mode moe-stream --arch gemma4 & longctx selects XQ-KV3 cleanly:
         rec_g4 = recommend_recipe("v100", model_preset="gemma4-12b", ctx=32768, workload="longctx")
@@ -415,10 +420,55 @@ class TestXqV4(unittest.TestCase):
             txt_p.write_text("hi", encoding="utf-8")
             with self.assertRaises(RuntimeError):
                 load_calibration_chunks(hf_dir, meta_stub, calib_text_file=txt_p)
-            # 6) Fail-closed on explicit --gpus without compiled native lib in moe-stream:
+            # 6) Fail-closed on explicit --gpus without compiled native lib or mismatched API in moe-stream:
+            import ctypes as _ctypes
+            from unittest.mock import patch as _patch
             from xq.forge import quantize_hf_moe_streaming
-            with self.assertRaises(RuntimeError):
-                quantize_hf_moe_streaming(hf_dir, Path(td) / "bad_moe", tier="VXQ_T2", gpus=(0, 1), gpus_explicit=True, verbose=False)
+            with _patch("xq.forge.pipeline._find_existing_libxq_path", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    quantize_hf_moe_streaming(hf_dir, Path(td) / "bad_moe", tier="VXQ_T2", gpus=(0, 1), gpus_explicit=True, verbose=False)
+            # VTQ-only lib (missing xq_encode_trellis_cuda) must fail closed for --tier VXQ_T2 --gpus 0,1:
+            fake_lib = Path(td) / "libvtq_only.so"
+            fake_lib.write_bytes(b"stub")
+            class _VtqOnlyStub:
+                class _Fn:
+                    argtypes = None
+                    restype = None
+                vtq128_encode_f32 = _Fn()
+                vtq128_encode_bf16 = _Fn()
+                vtq128_encode_f16 = _Fn()
+            with _patch.object(_ctypes, "CDLL", return_value=_VtqOnlyStub()):
+                with self.assertRaises(RuntimeError):
+                    quantize_hf_moe_streaming(
+                        hf_dir, Path(td) / "bad_moe_api", tier="VXQ_T2",
+                        lib_path=fake_lib, gpus=(0, 1), gpus_explicit=True, verbose=False,
+                    )
+            # 7) Fail-closed on HF snapshot symlink targeting an external blob (even with force=True):
+            from xq.forge.pipeline import _validate_dense_output_paths
+            blobs_dir = Path(td) / "blobs"
+            blobs_dir.mkdir()
+            ext_blob = blobs_dir / "sha256_weights"
+            ext_blob.write_bytes(b"IMMUTABLE_BLOB")
+            snap_dir = Path(td) / "snapshot"
+            snap_dir.mkdir()
+            snap_link = snap_dir / "model.safetensors"
+            try:
+                snap_link.symlink_to(ext_blob)
+                has_sym = True
+            except OSError:
+                has_sym = False
+            if has_sym:
+                for bad_out in (snap_link, ext_blob):
+                    with self.assertRaises(ValueError):
+                        _validate_dense_output_paths(
+                            snap_dir, bad_out, bad_out.with_suffix(".gguf.xq_manifest.json"), None, (), force=True,
+                        )
+            else:
+                # Even without OS symlink privilege, lexical inside-hf_dir check must refuse even with force=True:
+                with self.assertRaises(ValueError):
+                    _validate_dense_output_paths(
+                        hf_dir, hf_dir / "model.safetensors", Path(td) / "m.json", None, (), force=True,
+                    )
 
     def test_quantize_moe_stream_native_vxq_and_atxq(self) -> None:
         import json

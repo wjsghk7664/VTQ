@@ -1066,7 +1066,13 @@ def load_hf_tokenizer_kvs(
 class VTQEncoderBackend:
     """Encodes FP32/BF16/FP16/MXFP4 weight matrices into canonical VTQ 1.1 or XQ v4.0 (VXQ/ATXQ) bytes."""
 
-    def __init__(self, lib_path: str | Path | None = None, gpu_ids: Sequence[int] = (0,)) -> None:
+    def __init__(
+        self,
+        lib_path: str | Path | None = None,
+        gpu_ids: Sequence[int] = (0,),
+        *,
+        required_api: str | None = None,
+    ) -> None:
         self.lib_path = Path(lib_path).resolve(strict=True) if lib_path else None
         self.gpu_ids = list(gpu_ids) if gpu_ids else [0]
         self._rr = 0
@@ -1109,6 +1115,16 @@ class VTQEncoderBackend:
             if not (self._has_vtq_api or self._has_xq_api):
                 raise RuntimeError(f"Loaded library {self.lib_path} exports neither vtq128_encode_f32 nor xq_encode_trellis_cuda")
             self._lib = lib
+        if required_api == "xq" and not self._has_xq_api:
+            raise RuntimeError(
+                f"Requested CUDA XQ encoding (--gpus), but '{self.lib_path}' does not export "
+                "'xq_encode_trellis_cuda' (build libxq_enc.so or omit --gpus for CPU fallback)."
+            )
+        if required_api == "vtq" and not self._has_vtq_api:
+            raise RuntimeError(
+                f"Requested CUDA VTQ encoding (--gpus), but '{self.lib_path}' does not export "
+                "'vtq128_encode_f32' (build libvtq_enc.so or omit --gpus for CPU fallback)."
+            )
 
     @staticmethod
     def _resolve_cuda_set_device(lib: ctypes.CDLL) -> Callable[[int], None] | None:

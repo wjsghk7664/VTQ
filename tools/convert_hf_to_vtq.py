@@ -1591,6 +1591,7 @@ def convert_hf_checkpoint_to_vtq(
     sensitivity_json: str | Path | None = None,
     lib_path: str | Path | None = None,
     gpu_ids: Sequence[int] = (0,),
+    required_gpu_api: str | None = None,
     max_shard_gb: float = 32.0,
     model_prefix: str = "",
     force: bool = False,
@@ -1618,7 +1619,7 @@ def convert_hf_checkpoint_to_vtq(
             )
 
     cfg, cfg_kind = _load_model_config(hf_root)
-    backend = VTQEncoderBackend(lib_path=lib_path, gpu_ids=gpu_ids)
+    backend = VTQEncoderBackend(lib_path=lib_path, gpu_ids=gpu_ids, required_api=required_gpu_api)
 
     with SafetensorsIndex(hf_root) as st:
         resolved_arch = detect_architecture(cfg, cfg_kind, st) if arch == "auto" else arch
