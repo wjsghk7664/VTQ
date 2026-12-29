@@ -1,15 +1,65 @@
-VTQ — Tensor-Core Lattice Quantization
-Copyright 2026 VTQ Contributors
+XQ / VTQ — Multi-Architecture Extreme Quantization Suite
+Copyright 2026 XQ / VTQ Contributors
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-Clean-Room Provenance & Algorithmic Acknowledgments:
-- VTQ 1.0/1.1 binary layouts, R_64 Walsh-Hadamard basis, 4-state Coupled
-  Companded-E8 (CCE8) codebooks, 0x6000 half-ULP direct-HMMA reconstruction,
-  multi-architecture CUDA encoder, and direct HuggingFace safetensors-to-GGUF
-  converters are original clean-room implementations.
-- Sensitivity-aware mixed-precision rate-distortion bit-budget allocation
-  (`python/vtq_mixed_alloc.py`) draws conceptual inspiration from classical
-  Lagrangian rate-distortion optimization and sensitivity-guided mixed-tier
-  allocation workflows in Morrowmake/fitq (Apache-2.0). All code in this
-  repository is written from scratch under Apache-2.0.
+Clean-Room Provenance & Third-Party Acknowledgments
+===================================================
+
+All C++, CUDA, PTX, and Python source code in this repository is an original
+clean-room implementation authored from scratch under Apache-2.0. No source code
+from GPL, LGPL, AGPL, non-commercial, or unlicensed external repositories is
+included or derived.
+
+1. Open Standards & Binary Wire-Format Interoperability
+-------------------------------------------------------
+- OCP Microscaling Formats (MX) Specification v1.0 (Open Compute Project,
+  OWF CLA 1.0): `BXQ-MXFP4` (`E2M1` + `UE8M0`), `BXQ-MXFP6-E2M3` (`E2M3` +
+  `UE8M0`), and `BXQ-MXFP8` (`E4M3FN` + `UE8M0`) implement bit-compatible
+  OCP MX storage layouts and dequantization semantics.
+- NVIDIA `NVFP4` (`E2M1` + `UE4M3` + FP32 tensor scale): `BXQ-FP4` implements
+  standard `E2M1`/`UE4M3` storage layouts interoperable with Blackwell
+  `mxf4nvf4` Tensor Core instructions.
+- GGUF v3 Container Format (llama.cpp specification, MIT): binary metadata and
+  tensor-header interoperability in standalone converters.
+
+2. Open-Source Conceptual Acknowledgments
+-----------------------------------------
+- Morrowmake/fitq (Apache-2.0; documentation CC BY 4.0):
+  Conceptual inspiration for sensitivity-guided mixed-tier bit-budget
+  allocation (`xq/forge/allocator.py`, `python/vtq_mixed_alloc.py`) and
+  block-128 rotated trellis-quantization workflows. All wire formats, algebraic
+  generators, encoders, decoders, and Python/C++/CUDA code in this repository
+  are independent clean-room implementations under Apache-2.0.
+
+3. Published Academic Research Acknowledgments (Clean-Room Math Only)
+---------------------------------------------------------------------
+The following published mathematical techniques informed the clean-room
+algorithms in `XQ v4.0` and `XQ-Forge v4.0`; every algorithm was formulated and
+implemented independently from the published mathematical equations:
+- GPTQ / Optimal Brain Quantization (Frantar et al., ICLR 2023) & QuIP / QuIP#
+  LDLQ + randomized Hadamard incoherence processing (Chee et al., NeurIPS 2023;
+  Tseng et al., ICML 2024): Reverse-Cholesky LDLQ error diffusion and
+  orthonormal Walsh-Hadamard block rotations (`R_64`, `R_128`, `R_256`).
+- Trellis-Coded Quantization for LLMs (QTIP, Tseng et al., NeurIPS 2024):
+  Conceptual inspiration for shift-register trellis coding; XQ's hardware-native
+  0-rotr `Q2`/`Q4` algebraic generators, Quadpair / AdaPair-S8 warp-chained
+  rings, and edge-indexed `W=16` pure-INT8 `IH4` `TXQ` rings are independent
+  clean-room designs (zero source code from GPL-3.0 `Cornell-RelaxML/qtip`).
+- SmoothQuant (Xiao et al., ICML 2023), AWQ (Lin et al., MLSys 2024), &
+  DuQuant (Lin et al., NeurIPS 2024): Clean-room SwiGLU equivariant outlier
+  scaling and serpentine channel balancing (`xq/forge/transforms.py`).
+- GPTAQ (Li et al., 2025) & QEP (Arai et al., 2025): Asymmetric cross-layer
+  teacher-student error compensation (`xq/forge/gptaq.py`).
+- PV-Tuning (Malinovskii et al., NeurIPS 2024) & Second-Order Gauss-Newton
+  Discrete Trust-Region Refinement (G2PTQ concepts, 2025-2026): Clean-room
+  frozen-code E2E Forward-KL healing (`xq/forge/e2e_heal.py`), exact full-Hessian
+  Block-Coordinate-Descent (`xq/forge/bcd.py`), and 2nd-order Gauss-Newton
+  trust-region discrete Re-Viterbi (`xq/forge/pv_xq.py`).
+- Adaptive Multi-Scale Block FP4 Quantization ("Four Over Six", Cook et al.,
+  2025): Conceptual inspiration for curvature-weighted multi-scale `NVFP4` /
+  `MXFP4` scale selection (`include/xq/bxq.h`).
+- TurboQuant & QJL (Zandieh et al., 2024-2025): Beta-distribution spherical
+  Lloyd-Max quantization and unbiased 1-bit Rademacher Johnson-Lindenstrauss
+  residual inner-product sketches (`include/xq/xq_kv.h`), extended clean-room
+  with online per-head mean centering (`XQ-KV v2`).

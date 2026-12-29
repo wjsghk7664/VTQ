@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(xq VERSION 3.0.0 LANGUAGES CXX)
+project(xq VERSION 4.0.0 LANGUAGES CXX)
 
 # Legacy VTQ 1.0/1.1 option defaults (only apply when explicit XQ_* option is unset):
 set(_xq_default_enable_cuda ON)
@@ -199,7 +199,7 @@ if(XQ_BUILD_TESTS)
       add_test(
         NAME xq_shared_lib_symbols
         COMMAND ${Python3_EXECUTABLE} -c
-          "import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); syms = ['xq_encode_trellis_cuda','xq_encode_trellis_cuda_device','xq_encode_bxq_nvfp4_cuda','xq_encode_bxq_mxfp6_cuda','xq_forge_v2_block128_cuda_device','xq_forge_v2_block128_cuda','xq_encode_txq_w16_cuda_device','xq_encode_txq_w16_cuda','xq_encode_txq_w16_fisher_cuda_device','xq_encode_txq_w16_fisher_cuda','xq_txq_release_workspace']; [getattr(lib, s) for s in syms]; print('[PASS] Exported', len(syms), 'XQ C ABI symbols')"
+          "import ctypes, sys; lib = ctypes.CDLL(sys.argv[1]); syms = ['xq_encode_trellis_cuda','xq_encode_trellis_cuda_device','xq_encode_bxq_mxfp4_cuda','xq_encode_bxq_nvfp4_cuda','xq_encode_bxq_mxfp6_cuda','xq_forge_v2_block128_cuda_device','xq_forge_v2_block128_cuda','xq_forge_v4_block128_cuda_device','xq_forge_v4_block128_cuda','xq_encode_txq_w16_cuda_device','xq_encode_txq_w16_cuda','xq_encode_txq_w16_fisher_cuda_device','xq_encode_txq_w16_fisher_cuda','xq_txq_release_workspace']; [getattr(lib, s) for s in syms]; print('[PASS] Exported', len(syms), 'XQ C ABI symbols')"
           $<TARGET_FILE:xq_enc>
       )
     endif()

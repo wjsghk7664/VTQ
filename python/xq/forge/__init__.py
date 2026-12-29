@@ -7,7 +7,24 @@ from .allocator import (
     LayerCandidate,
     allocate_fused_group_budget,
     allocate_mixed_precision_budget,
+    build_144_engine_fused_groups,
     make_fisher_row_weights,
+)
+from .transforms import (
+    apply_swiglu_equivariant_scale,
+    compute_swiglu_equivariant_scale,
+    compute_zigzag_channel_permutation,
+)
+from .bcd import (
+    bcd_refine_blocks,
+    block_quad_error_per_row,
+    compute_bcd_block_target,
+)
+from .pv_xq import (
+    TrustRegionConfig,
+    compute_natural_newton_target,
+    gauss_newton_diag_curvature,
+    trust_region_gate_blocks,
 )
 from .healing import (
     heal_block_scales_joint_hessian,
@@ -34,7 +51,18 @@ __all__ = [
     "LayerCandidate",
     "allocate_mixed_precision_budget",
     "allocate_fused_group_budget",
+    "build_144_engine_fused_groups",
     "make_fisher_row_weights",
+    "compute_swiglu_equivariant_scale",
+    "apply_swiglu_equivariant_scale",
+    "compute_zigzag_channel_permutation",
+    "compute_bcd_block_target",
+    "block_quad_error_per_row",
+    "bcd_refine_blocks",
+    "TrustRegionConfig",
+    "gauss_newton_diag_curvature",
+    "compute_natural_newton_target",
+    "trust_region_gate_blocks",
     "heal_row_scales_mse",
     "heal_row_scales_hessian",
     "heal_row_scales_kl_logits",

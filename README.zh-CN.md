@@ -1,16 +1,16 @@
-# XQ (Xceed Quantization) v3.0
+# XQ (Xceed Quantization) v4.0
 
 [English](README.md) | [한국어](README.ko.md) | **简体中文** | [日本語](README.ja.md)
 
 **面向 NVIDIA GPU（`sm_70` – `sm_120a` / `sm_103a`）与 AVX2 / AVX-VNNI / AVX-512 CPU 的架构特化量化套件。**
 
-规范二进制与数学规格说明（与 v2.2 100% 线格式兼容）：[`FORMAT.zh-CN.md`](FORMAT.zh-CN.md)（[English](FORMAT.md) · [한국어](FORMAT.ko.md) · [日本語](FORMAT.ja.md)）
+规范二进制与数学规格说明（与 v2.2 / v3.0 100% 线格式兼容）：[`FORMAT.zh-CN.md`](FORMAT.zh-CN.md)（[English](FORMAT.md) · [한국어](FORMAT.ko.md) · [日本語](FORMAT.ja.md)）
 
 ---
 
 ## 1. 设计理念
 
-每代 GPU 微架构在 HBM/GDDR 带宽、INT32 与 FP32 ALU 发射比例、Tensor Core 输入格式（`FP16`、`INT8`、`FP8`、`NVFP4`、`MXFP4`、`MXFP6`、`MXFP8`）、SMEM 上限（`64–227 KiB`）以及消费级 `accF32` 熔断限速方面都有截然不同的物理瓶颈。**XQ v3.0**（与 v2.2 100% 线格式兼容）在 **0-LUT 代数格状核心**、**`XQ-Forge v3.0`**、**40-GPU 真实芯片图谱调度器**与可移植 **`xq_manifest.json`** 描述符之上，划分了**架构特化的线格式与内核家族**：
+每代 GPU 微架构在 HBM/GDDR 带宽、INT32 与 FP32 ALU 发射比例、Tensor Core 输入格式（`FP16`、`INT8`、`FP8`、`NVFP4`、`MXFP4`、`MXFP6`、`MXFP8`）、SMEM 上限（`64–227 KiB`）以及消费级 `accF32` 熔断限速方面都有截然不同的物理瓶颈。**XQ v4.0**（与 v2.2 / v3.0 100% 线格式兼容）在 **0-LUT 代数格状核心**、**`XQ-Forge v4.0`**、**原生 `BXQ-MXFP4`（`id=39`）**、**均值中心球面 `XQ-KV v2`**、**40-GPU 真实芯片图谱调度器**与可移植 **`xq_manifest.json`** 描述符之上，划分了**架构特化的线格式与内核家族**：
 
 - **超精简 0-`rotr` 代数格状核心（`VXQ v2.1` 与 `ATXQ v2`，`3.5–6.0 bpw` 主力）**：
   - `Q2`（`1-IMAD`）：`A = x * K0(phase); cv = A - 15 * ((A >> 4) & 0x0F0F0F0F)` → `[0..30]`，精确整数中点 `15`，**`1.25 op/wt`**（`0.75 INT32 op/wt`）。
@@ -28,12 +28,16 @@
   - **Blackwell Ultra `sm_103a`（`B300`）**：调度原生 `Ultra K=96` `NVFP4`/`MXFP4`（`1.50×` 吞吐）与 `2×` `MUFU.EX2`（`227 KiB` SMEM vs. `sm_120a` `99 KiB`）。
   - **四代消费级 `accF32` `0.50×` 熔断感知（`sm_75`/`86`/`89`/`120a`）**：将 Sub-4 / 4-bit 解码路由至满速 `1.00×` `INT8 IMMA`（`ATXQ`/`TXQ`），将 Ada 消费级 `FP8` 预填充路由至 `accF16`（`2.00×`）。
   - **Hopper `sm_90a`（`H100` `50 MiB` L2 / `H200` `60 MiB` L2）**：调度 `WGMMA_FP8` 与寄存器驻留 `WGMMA_FP16_accF32_RS`（针对 `H200` `4.8 TB/s` ALU 上限启用 `T4.0-Fast` `Q2`）。
-- **无偏 KV-Cache 量化（`XQ-KV`）**：
-  - `head_dim = 128`：流式旋转 Group-32 INT4 Key（`R_128`，**`80 B`** 对比 `256 B` FP16 = **`-68.8%` KV VRAM**，推荐）以及无偏 `H_128` + `NVFP4` + `1-bit` Rademacher QJL Key（`92 B`）。
+- **无偏与均值中心球面 KV-Cache 量化（`XQ-KV` / `XQ-KV v2`）**：
+  - `head_dim = 128`：流式旋转 Group-32 INT4 Key（`R_128`，**`80 B`** 对比 `256 B` FP16 = **`-68.8%` KV VRAM**）与 **`XQ-KV v2`** 在线逐头均值中心球面 Lloyd-Max `2/3/4-bit` Key/Value（`RunningHeadMean128`、`k4_rot_centered` `80 B`、`tq_qjl_centered` `52/68/84 B`、`val_centered` `34/50/66 B`、FlashAttention 单次最终逆变换恒等式），以及无偏 `H_128` + `NVFP4` + `1-bit` Rademacher QJL Key（`92 B`）。
   - `head_dim = 256`：正交 `H_256` Hadamard 旋转 + `NVFP4`（`16` 元素 `UE4M3`）+ `1-bit` Rademacher QJL 残差（`180 B`），Query 始终保持精确 `FP32`/`FP16`。
-- **共享校准与修复引擎（`XQ-Forge v3.0`，`+0 B` 线格式开销）**：
-  - **Fisher 加权 `W=16` Viterbi CUDA 编码器**（`xq_encode_txq_w16_fisher_cuda`、`make_fisher_row_weights`）：逐行 Fisher 加权瓦片 DP（`+0 B` 线开销）、精确逆 Cholesky LDLQ（`reverse_cholesky_ldlq_factors`）与 **72 块引擎融合混合比特分配器**（`allocate_fused_group_budget`，在 `{Q,K,V,O}` 与 `{Gate,Up,Down}` 组内共享档位以完整保留打包 QKV/GateUp CUDA Graph 速度）。
-  - **块内 128 列因果 Step-4 滑动窗口 Lookahead-4 LDLQ-Viterbi**（`xq_forge_v2_block128_cuda`：精确 `4×4` 二次海森块 `M4` + 多尺度网格搜索 `n_scales=3`）、**`+0 B` 全块尺度联合海森重解**（`heal_block_scales_joint_hessian`）以及 **Proximal 锚定端到端 Forward-KL 修复**（`prox_lambda=5e-3`、`compute_ear_and_top1`），在代码/英文/韩文跨域评测上消除 OOD 漂移（相对 v2.2 OOD-AVG KL 降低 `-59.4%` 至 `-65.8%`）。
+- **原生 Blackwell 微缩放格式（`BXQ v1.3`，`GGUF 39/40/70/71`）**：
+  - 新增原生 **`BXQ-MXFP4`（`id=39`，`17 B/32 = 4.250 bpw`）**，采用规范半拆分半字节打包（`i = 0..15` 时 `byte[1+i] = lo(elem[i]) | (hi(elem[i+16]) << 4)`）、`[8×32]=136 B` SP 瓦片、`H-MultiScale de ∈ {0,-1,-2}` 与 2 项残差编码，与 `BXQ-NVFP4`（`id=40`）、`BXQ-MXFP8`（`id=70`，消费级 `sm_120a` `2.00×`）和 `BXQ-MXFP6-E2M3`（`id=71`）协同工作。
+- **共享校准与修复引擎（`XQ-Forge v4.0`，`+0 B` 线格式开销）**：
+  - **Beam-32 / Lookahead-6 线程束双调 CUDA 编码器**（`xq_forge_v4_block128_cuda`，全部 13 档位 `0 B` 溢出）：将活动束宽翻倍（`16 → 32`），支持每 lane Top-3 双调归并与可选 `d_init_sc` 尺度热启动。
+  - **精确单调全海森块坐标下降（`bcd.py`）**：通过精确舒尔补残差追踪 `RH = (W_star - Q_cur) @ H` 在 `VXQ`（`Blk128F16`）与 `TXQ`（`[16×16]` 瓦片）上保证单调误差下降。
+  - **144 块引擎融合混合比特分配器（`build_144_engine_fused_groups`）**：将 `wo` 与 `ffn_down` 从 `{QKV}` 和 `{Gate+Up}` 打包组解耦，在全显存常驻层上以 `0` 额外内核启动开销实现 `144` 个独立精度组（`min_tier=T2.0`，零 `T1.5`）。
+  - **Fisher 加权 `W=16` Viterbi CUDA 编码器**（`xq_encode_txq_w16_fisher_cuda`）、**Proximal 锚定端到端 Forward-KL 修复**（`240` 步，`prox_lambda=5e-3`，相对 v2.2 将零重叠 OOD-AVG KL 降低 **`-60.7%` 至 `-66.1%`**）、具备 True-Fisher 曲率引导与全局接受上限的 **`PV-XQ v4` 二阶信赖域门控（`pv_xq.py`）**，以及 **SwiGLU 等变 `TopOut` 变换（`transforms.py`）**（推荐用于无块尺度/FP4 格式）。
 - **100% 历史兼容（`VXQ v1` / `VTQ 1.0`）**：
   - `include/vtq/vtq.h`、`python/vtq_codec.py` 与 `libvtq_enc.so` 对既有 `VTQ 1.0`（`GGUF 64..69`）资产保持逐比特完全兼容。
 
@@ -49,8 +53,8 @@
 | **`TXQ v1`** | 全 GPU（`sm_70`–`sm_120a`）与 CPU（`1.5..3.0 bpw` 主力） | `112..117` | `[16×16]` 1D `R_128`（`0` OutHad）→ `[16×32]` 纯 `INT8` `IH4`（`0` FP16 ALU，`1.00×` `dp4a`/`mma.s8`） | `RowF32`（`+0.008 bpw`） |
 | **`AXQ v1`** | Ada Lovelace（`sm_89`：RTX 4090 / 6000 Ada / L40S） | `ATXQ`/`TXQ` + `FP8` 策略 | 双 8：`ATXQ`/`TXQ` 解码 + 消费级 `FP8 accF16`（`2.00×`）/ DC-WS `FP8 accF32` 预填充 | `RowF32` / `Blk128F16` |
 | **`HXQ v2`** | Hopper（`sm_90a`：H100 `50 MiB` L2 / H200 `60 MiB` L2） | `ATXQ` + `FP8` 策略 | `WGMMA_FP8` 与 `WGMMA_FP16_accF32_RS`；面向 H200 `4.8 TB/s` 自动选用 `T4.0-Fast`（`Q2`） | `RowF32` / `Blk128F16` |
-| **`BXQ v1.2`** | Blackwell（`sm_100a` B200、`sm_103a` B300 Ultra、`sm_120a` PRO/50xx） | `39`（`MXFP4`）、`40`（`NVFP4`）、`70`（`MXFP8`）、`71`（`MXFP6`） | 原生 `NVFP4`/`MXFP4`（`sm_103a` `K=96`）、`MXFP6-E2M3`（DC/WS `1.00×`）、`MXFP8`（消费级 `2.00×` `accF32`） | `UE4M3` / `UE8M0` |
-| **`XQ-KV`** | 全 GPU 与 CPU 目标 | `80 B` / `92 B`（`128-dim`）、`180 B`（`256-dim`） | `R_128` + `4×32` `k4_rot`（`80 B`，推荐）；`H_128`/`H_256` + `NVFP4` + `1-bit` QJL（`92`/`180 B`） | `FP16` / `UE4M3` + `FP32` |
+| **`BXQ v1.3`** | Blackwell（`sm_100a` B200、`sm_103a` B300 Ultra、`sm_120a` PRO/50xx） | `39`（`MXFP4`）、`40`（`NVFP4`）、`70`（`MXFP8`）、`71`（`MXFP6`） | 原生 `MXFP4`（`id=39` 半拆分，`17 B/32`）、`NVFP4`（`sm_103a` `K=96`）、`MXFP6-E2M3`（DC/WS `1.00×`）、`MXFP8`（消费级 `2.00×` `accF32`） | `UE4M3` / `UE8M0` |
+| **`XQ-KV v2`** | 全 GPU 与 CPU 目标 | `34..84 B`（`128-dim`）、`180 B`（`256-dim`） | 均值中心球面 Lloyd-Max `2/3/4-bit`（`k4_rot_centered` `80 B`、`tq_qjl_centered` `52/68/84 B`、`val_centered` `34/50/66 B`）；`H_256` + `NVFP4` + QJL（`180 B`） | `FP16` / `UE4M3` + `FP32` |
 
 ---
 
@@ -160,9 +164,9 @@
 | **`TXQ_T2.0`**（`PRMT` `W=8/SK=3`） | `2.86 GiB` | **`141.96`** / `141.76`（`1.77×`） | **`191.36 tok/s`**（`1.60×`） | `3,610.2 / 2,495.2 / 1,812.1 tok/s` | `535.92 tok/s`（`429.64`，`54.9 ms`，`2.56×`） |
 | **`VXQ_T4F` Full**（`VXQ_T4F` 头） | `4.00 GiB` | **`141.92 tok/s`**（HBM2 `>95%`） | — | — | **`1,024.80 tok/s`**（`759.28`） |
 
-#### D. `XQ v3.0` + `XQ-Forge v3.0`：零重叠 4 分割 OOD 质量与单卡 V100 运行时突破（`Qwen3-8B`）
+#### D. `XQ v4.0` 对比 `XQ v3.0`：零重叠 4 分割 OOD 质量与单卡 V100 运行时突破（`Qwen3-8B`）
 
-严格在 `wt_test`、`ood_code`、`ood_en`、`ood_ko` 四个测试分割零重叠的均衡多域校准块上完成校准与 `200` 步 Proximal Forward-KL 修复（`prox_lambda=5e-3`；教师 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`，`Q8_0` LMH 主体同口径对比；`KL` 与 `EAR` 基于稀疏教师 `Top-64 + 聚合残余尾` 计算，其中 `EAR` 为 Top-64 + 聚合尾上界）：
+严格在 `wt_test`、`ood_code`、`ood_en`、`ood_ko` 四个测试分割零重叠的均衡多域校准块上完成校准与 Proximal Forward-KL 修复（v3 `200` 步，v4 `240` 步，`prox_lambda=5e-3`；教师 `Q8_0` PPL `9.740 / 3.115 / 8.124 / 6.235`，`Q8_0` LMH 主体同口径对比；`KL` 与 `EAR` 基于稀疏教师 `Top-64 + 聚合残余尾` 计算，其中 `EAR` 为 Top-64 + 聚合尾上界）：
 
 | 配置（`Qwen3-8B`） | 有效 `bpw` | `wt_test` PPL / KL | `ood_code` PPL / KL / EAR | `ood_en` PPL / KL / EAR | `ood_ko` PPL / KL / EAR | **OOD-AVG KL（相对 v2.2）** | **OOD-AVG EAR** |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -170,21 +174,28 @@
 | Wave 4 v2.2 `TXQ_T2.0`（基准） | `2.008` | `10.635 / 0.1955` | — | — | — | `0.4690` | `0.7827` |
 | Wave 4 v2.2 `TXQ_T2.5`（基准） | `2.508` | `10.071 / 0.1050` | — | — | — | `0.2469` | `0.8514` |
 | Wave 4 v2.2 `TXQ_T3.0`（基准） | `3.008` | `9.835 / 0.0602` | — | — | — | `0.1382` | `0.8931` |
-| **`B8` `VXQ_T2.0` v3**（均匀） | `2.125` | `11.399 / 0.2775` | `3.717 / 0.2774 / 0.8619` | `8.899 / 0.2071 / 0.8625` | `6.342 / 0.0905 / 0.9095` | **`0.1917`**（`-59.4%`） | **`0.8780`** |
-| **`B1` `TXQ_2.0` v3**（均匀） | `2.008` | `11.223 / 0.2616` | `3.681 / 0.2633 / 0.8673` | `8.899 / 0.2002 / 0.8636` | `6.309 / 0.0883 / 0.9113` | **`0.1839`**（`-60.8%`） | **`0.8807`** |
-| **`B7` `TXQ_2.0` v3 混合**（`min_ks=3`） | `2.008` | `11.230 / 0.2570` | `3.669 / 0.2582 / 0.8701` | `8.898 / 0.1966 / 0.8669` | `6.352 / 0.0851 / 0.9131` | **`0.1800`**（`-61.6%`） | **`0.8834`** |
-| **`B10` 72 块融合 Mixed-`VXQ` v3** | **`2.250`** | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | **`6.359 / 0.0778 / 0.9166`** | **`0.1737`**（`-63.2%`） | **`0.8856`** |
-| **`B9` `TXQ_2.125` v3 混合**（`min_ks=4`） | **`2.125`** | **`10.994 / 0.2259`** | **`3.618 / 0.2367 / 0.8769`** | **`8.730 / 0.1741 / 0.8748`** | **`6.315 / 0.0734 / 0.9194`** | **`0.1614`**（`-65.8%`） | **`0.8904`** |
+| `B8` `VXQ_T2.0` v3（均匀） | `2.125` | `11.399 / 0.2775` | `3.717 / 0.2774 / 0.8619` | `8.899 / 0.2071 / 0.8625` | `6.342 / 0.0905 / 0.9095` | `0.1917`（`-59.4%`） | `0.8780` |
+| **`V4_A2` `VXQ_T2.0` v4.0**（均匀，`+0 B`） | `2.125` | **`11.359 / 0.2662`** | **`3.727 / 0.2696 / 0.8653`** | **`8.966 / 0.2011 / 0.8652`** | **`6.347 / 0.0859 / 0.9121`** | **`0.1855`**（`-60.7%`） | **`0.8809`** |
+| `B1` `TXQ_2.0` v3（均匀） | `2.008` | `11.223 / 0.2616` | `3.681 / 0.2633 / 0.8673` | `8.899 / 0.2002 / 0.8636` | `6.309 / 0.0883 / 0.9113` | `0.1839`（`-60.8%`） | `0.8807` |
+| `B7` `TXQ_2.0` v3 混合（`min_ks=3`） | `2.008` | `11.230 / 0.2570` | `3.669 / 0.2582 / 0.8701` | `8.898 / 0.1966 / 0.8669` | `6.352 / 0.0851 / 0.9131` | `0.1800`（`-61.6%`） | `0.8834` |
+| `B10` 72 块融合 Mixed-`VXQ` v3 | `2.250` | `11.255 / 0.2527` | `3.654 / 0.2567 / 0.8688` | `8.864 / 0.1866 / 0.8714` | `6.359 / 0.0778 / 0.9166` | `0.1737`（`-63.2%`） | `0.8856` |
+| **`V4_B2` 144 块融合 Mixed-`VXQ` v4.0** | **`2.250`** | **`11.219 / 0.2456`** | **`3.663 / 0.2519 / 0.8701`** | **`8.865 / 0.1848 / 0.8724`** | **`6.311 / 0.0770 / 0.9178`** | **`0.1712`**（`-63.7%`） | **`0.8868`** |
+| `B9` `TXQ_2.125` v3 混合（`min_ks=4`） | `2.125` | `10.994 / 0.2259` | `3.618 / 0.2367 / 0.8769` | `8.730 / 0.1741 / 0.8748` | `6.315 / 0.0734 / 0.9194` | `0.1614`（`-65.8%`） | `0.8904` |
+| **`V4_C2` `TXQ_2.125` v4.0 混合**（`min_ks=4`，`+0 B`） | **`2.125`** | **`11.043 / 0.2251`** | **`3.606 / 0.2338 / 0.8777`** | **`8.817 / 0.1727 / 0.8775`** | **`6.286 / 0.0699 / 0.9211`** | **`0.1588`**（`-66.1%`） | **`0.8921`** |
 
-**单卡 V100 实机运行时（`CUDAXceed`，`Tesla V100-SXM2-16GB`，100% 全显存，`sparkDash` `code_c1` & `code_c16`，纯自回归 `T=0.0`，`lossless=yes`，3 次取最佳）**：
+**单卡 V100 实机运行时（`CUDAXceed v4.0`，`Tesla V100-SXM2-16GB`，100% 全显存，`sparkDash` / `sparkDash-KO` `code_c1` & `code_c16`，纯自回归 `T=0.0`，`lossless=yes`，3 次取最佳）**：
 
-| 配置（`Qwen3-8B` + 除另注外均为 `VXQ_T4F` LMHead） | GGUF 体积 | `M=1` 解码 | `C=16` 并发服务（`agg / pure_dec`，`TTFT`） | `4K / 16K / 32K` 纯预填充 |
+| 配置（`Qwen3-8B` + 除另注外均为 `VXQ_T4F` LMHead） | GGUF 体积 | `M=1` 解码（EN / KO） | `C=16` 并发服务（`agg / pure_dec`，`TTFT`） | `4K / 16K / 32K` 纯预填充 |
 |---|---:|---:|---:|---:|
-| **`B8` `VXQ_T2.0` v3 + `VXQ_T4F` LMH**（均匀融合） | `2.640 GiB` | **`202.18 tok/s`** | **`1,012.76 / 1,161.38 tok/s`**（`20.7 ms`） | `3,594.2 / 2,509.2 / 1,823.4 tok/s` |
-| **`B10` 72 块融合 Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | **`2.740 GiB`** | **`196.48 tok/s`** | **`964.12 / 1,130.07 tok/s`**（`20.0 ms`） | **`3,737.7 / 2,634.9 / 1,892.1 tok/s`** |
-| **`B10` 72 块融合 Mixed-`VXQ` `2.25` + `Q8_0` LMH** | `3.057 GiB` | **`182.96 tok/s`** | **`842.44 / 964.48 tok/s`**（`20.3 ms`） | — |
-| **`B9` Mixed-`TXQ` `2.125`（5 档位）+ `VXQ_T4F` LMH** | `2.639 GiB` | **`145.49 tok/s`** | **`799.63 / 850.68 tok/s`** | `3,607.5 / 2,563.2 tok/s`（`4K / 16K`） |
-| **`B7` Mixed-`TXQ` `2.0`（6 档位）+ `VXQ_T4F` LMH** | `2.544 GiB` | **`141.54 tok/s`** | **`791.11 / 841.90 tok/s`** | `3,510.5 tok/s`（`4K`） |
+| **`V4_A2` `VXQ_T2.0` v4.0 + `VXQ_T4F` LMH**（均匀融合） | `2.640 GiB` | **`232.83 / 231.24 tok/s`**（较 v3 `+15.2%`） | **`1,002.01 / 1,180.77 tok/s`**（`20.2 ms`） | **`3,760.5 / 2,642.2 / 1,896.7 tok/s`** |
+| **`V4_A2` `VXQ_T2.0` v4.0 + `Q8_0` LMH** | `2.957 GiB` | **`214.45 / 212.36 tok/s`** | **`857.81 / 983.56 tok/s`**（`20.1 ms`） | — |
+| **`V4_B2` 144 块融合 Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH** | **`2.741 GiB`** | **`222.61 / 221.23 tok/s`**（较 v3 `+13.3%`） | **`977.51 / 1,149.39 tok/s`**（`20.4 ms`） | **`3,711.7 / 2,583.9 / 1,881.6 tok/s`** |
+| **`V4_B2` 144 块融合 Mixed-`VXQ` `2.25` + `Q8_0` LMH** | `3.058 GiB` | **`204.41 / 203.22 tok/s`**（较 v3 `+11.7%`） | **`843.67 / 967.31 tok/s`**（`20.4 ms`） | — |
+| **`V4_C2` Mixed-`TXQ` `2.125`（5 档位）+ `VXQ_T4F` LMH** | `2.639 GiB` | **`155.10 / 154.71 tok/s`**（较 v3 `+6.6%`） | **`796.47 / 900.58 tok/s`**（`19.7 ms`） | **`3,628.0 / 2,581.7 / 1,862.1 tok/s`** |
+| **`V4_C2` Mixed-`TXQ` `2.125`（5 档位）+ `Q8_0` LMH** | `2.956 GiB` | **`147.77 / 146.89 tok/s`** | **`703.41 / 783.17 tok/s`**（`19.8 ms`） | — |
+| `B8` `VXQ_T2.0` v3 + `VXQ_T4F` LMH（v3 基准） | `2.640 GiB` | `202.18 tok/s` | `1,012.76 / 1,161.38 tok/s`（`20.7 ms`） | `3,594.2 / 2,509.2 / 1,823.4 tok/s` |
+| `B10` 72 块融合 Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH（v3） | `2.740 GiB` | `196.48 tok/s` | `964.12 / 1,130.07 tok/s`（`20.0 ms`） | `3,737.7 / 2,634.9 / 1,892.1 tok/s` |
+| `B9` Mixed-`TXQ` `2.125` + `VXQ_T4F` LMH（v3） | `2.639 GiB` | `145.49 tok/s` | `799.63 / 850.68 tok/s` | `3,607.5 / 2,563.2 tok/s`（`4K / 16K`） |
 
 ---
 
@@ -200,19 +211,20 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
-在 CUDA 设备上运行真实 GPU 验证（含 `VXQ`/`ATXQ` 13 档位、`TXQ v1` 6 档位环+`dp4a`+`IMMA`、`XQ-Forge v2`、`BXQ-FP4`/`BXQ-FP6`、边界异常与历史 `VTQ 1.0`）：
+在 CUDA 设备上运行真实 GPU 验证（含 `VXQ`/`ATXQ` 13 档位、`TXQ v1` 6 档位环+`dp4a`+`IMMA`、`XQ-Forge v2/v4` Beam-32/LA-6、`BXQ-MXFP4`/`BXQ-NVFP4`/`BXQ-FP6`、边界异常与历史 `VTQ 1.0`）：
 
 ```bash
 ./build/xq_enc_test
 ./build/vtq_enc_test 0
 ```
 
-### Python CLI 与 `XQ-Forge v3.0`
+### Python CLI 与 `XQ-Forge v4.0`
 
 ```bash
-# 运行完整编解码器 + TXQ v1 + XQ-Forge v3.0（Fisher-Viterbi、72 块融合分配器、LDLQ、Proximal KL）自测
+# 运行完整编解码器 + TXQ v1 + XQ-Forge v3.0 / v4.0（Beam-32/LA-6、BCD、144 块融合分配器、BXQ-MXFP4、XQ-KV v2、PV-XQ v4）测试
 PYTHONPATH=python python3 -m xq --self-test
 PYTHONPATH=python python3 tests/test_xq_v3.py -v
+PYTHONPATH=python python3 tests/test_xq_v4.py -v
 
 # 查看 40-GPU 真实芯片图谱调度策略
 PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
@@ -267,7 +279,7 @@ python3 tools/convert_qwen4_vtq.py --exec-serving /path/to/output-VTQ-5.1bpw -- 
 xq/
 ├── include/
 │   ├── xq/
-│   │   ├── xq.h             # v3.0 主总控头文件与 40-GPU 芯片图谱调度
+│   │   ├── xq.h             # v4.0 主总控头文件与 40-GPU 芯片图谱调度
 │   │   ├── xq_common.h      # 0-rotr Q2/Q4、13 档位表、0x6000/0x4C00、Warp-Chained、FWHT R_64/128/256
 │   │   ├── vxq.h            # VXQ v2.1（Volta sm_70 Quadpair，ID 80..92）
 │   │   ├── vxq_kernels.cuh  # 生产级 Volta sm_70 R=1 dp4a 与 R=8/16 0x6000 HMMA CUDA 内核
@@ -277,18 +289,18 @@ xq/
 │   │   ├── txq.h            # TXQ v1（超低比特 W=16 纯 INT8 IH4，ID 112..117，0 OutHad）
 │   │   ├── txq_kernels.cuh  # 生产级 sm_70..sm_120a TXQ R=1 dp4a 与 K64 直连 IMMA 内核
 │   │   ├── axq.h            # AXQ v1（Ada sm_89）与 HXQ v2（Hopper sm_90a H100/H200 策略）
-│   │   ├── bxq.h            # BXQ v1.2（Blackwell sm_100a/103a/120a NVFP4/MXFP4/MXFP6/MXFP8）
-│   │   └── xq_kv.h          # XQ-KV（128 维 k4_rot 80 B 与 128/256 维 NVFP4 + 1-bit QJL KV 缓存）
+│   │   ├── bxq.h            # BXQ v1.3（Blackwell sm_100a/103a/120a MXFP4 id=39/NVFP4/MXFP6/MXFP8）
+│   │   └── xq_kv.h          # XQ-KV v2（均值中心球面 2/3/4-bit 与 128/256 维 NVFP4 + QJL KV 缓存）
 │   └── vtq/vtq.h            # 独立单头文件 VTQ 1.0/1.1（`VXQ v1`，GGUF 64..69）编解码器
 ├── src/
-│   ├── xq_encoder_cuda.cu   # 多架构 CUDA 编码器（VXQ/ATXQ/TXQ/ForgeV2/BXQ）与 `xq_enc_test`
+│   ├── xq_encoder_cuda.cu   # 多架构 CUDA 编码器（VXQ/ATXQ/TXQ/ForgeV2/ForgeV4/BXQ-MXFP4）与 `xq_enc_test`
 │   └── vtq_encoder_sm70.cu  # 历史 VTQ 1.0 CUDA 编码器（`libvtq_enc.so`、`vtq_enc_test`）
 ├── python/
 │   ├── xq/
-│   │   ├── codecs.py        # 逐比特一致 Python/NumPy 参考编解码器（VXQ/ATXQ/TXQ/BXQ/XQ-KV）
+│   │   ├── codecs.py        # 逐比特一致 Python/NumPy 参考编解码器（VXQ/ATXQ/TXQ/BXQ-MXFP4/XQ-KV v2）
 │   │   ├── manifest.py      # 可移植 `xq_manifest.json` 架构与读写
 │   │   ├── cli.py           # 支持 40-GPU 芯片图谱 `--tier` 查询的 `python -m xq` CLI
-│   │   └── forge/           # 曲率、GPTAQ、分配器、+0 B 联合海森 / MSE / KL 修复
+│   │   └── forge/           # 曲率、GPTAQ、BCD、PV-XQ v4、SwiGLU 变换、144 组分配器、修复
 │   ├── vtq_codec.py         # 历史 VTQ 1.0/1.1 Python 参考编解码器
 │   └── vtq_mixed_alloc.py   # VTQ 1.1 敏感度感知混合精度自动分配器（`--auto-mixed-bpw`）
 ├── tools/
@@ -296,10 +308,11 @@ xq/
 │   ├── convert_hf_to_vtq.py # 直接 HF safetensors -> VTQ GGUF v3 转换器（5 大模型家族）
 │   └── convert_qwen4_vtq.py # 低内存流式 GGUF -> 版本化分片 VTQ GGUF v3 转换器
 ├── tests/
-│   ├── xq_host_test.cpp     # C++17 主机端与跨语言逐比特验证器（含 TXQ v1 与图谱）
+│   ├── xq_host_test.cpp     # C++17 主机端与跨语言逐比特验证器（含 TXQ v1、BXQ-MXFP4 与图谱）
 │   ├── vtq_host_test.cpp    # 历史 VTQ 1.0/1.1 C++17 主机端验证器
 │   ├── test_vtq_v11.py      # VTQ 1.1 直接 HF 转换器与 --auto-mixed-bpw 验证套件
-│   └── test_xq_v3.py        # XQ-Forge v3.0 Fisher-Viterbi、融合分配器、LDLQ 与 EAR 单元测试
+│   ├── test_xq_v3.py        # XQ-Forge v3.0 Fisher-Viterbi、融合分配器、LDLQ 与 EAR 单元测试
+│   └── test_xq_v4.py        # XQ v4.0 BXQ-MXFP4、XQ-KV v2、BCD、144 组分配器与 PV-XQ v4 单元测试
 ├── FORMAT{,.ko,.zh-CN,.ja}.md
 ├── README{,.ko,.zh-CN,.ja}.md
 └── NOTICE / LICENSE

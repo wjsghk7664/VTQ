@@ -1,5 +1,5 @@
 # xq/python/xq/__init__.py
-"""XQ (Xceed Quantization) v3.0 — Architecture-Specialized Quantization Suite & XQ-Forge v3.0."""
+"""XQ (Xceed Quantization) v4.0 — Architecture-Specialized Quantization Suite & XQ-Forge v4.0."""
 
 from .codecs import (
     TRELLIS_TIERS,
@@ -7,6 +7,7 @@ from .codecs import (
     SCALE_BLK128_F16,
     VXQ_BASE_ID,
     ATXQ_BASE_ID,
+    BXQ_MXFP4_ID,
     BXQ_NVFP4_ID,
     BXQ_MXFP6_ID,
     BXQ_MXFP8_ID,
@@ -18,6 +19,11 @@ from .codecs import (
     unpack_vxq_row_qp,
     pack_atxq_matrix_adapair,
     unpack_atxq_row_adapair,
+    encode_bxq_mxfp4_block,
+    decode_bxq_mxfp4_block,
+    quant_bxq_mxfp4_twoterm,
+    pack_bxq_mxfp4_sp,
+    unpack_bxq_mxfp4_row_sp,
     encode_bxq_nvfp4_block,
     decode_bxq_nvfp4_block,
     quant_bxq_nvfp4_twoterm,
@@ -29,6 +35,14 @@ from .codecs import (
     unpack_bxq_mxfp6_row_sp,
     encode_xq_kv_key256,
     dot_xq_kv_key256,
+    RunningHeadMean128,
+    encode_xq_kv_key128_k4_rot_centered,
+    dot_xq_kv_key128_k4_rot_centered,
+    encode_xq_kv_key128_tq_qjl_centered,
+    dot_xq_kv_key128_tq_qjl_centered,
+    encode_xq_kv_val128_centered,
+    decode_xq_kv_val128_centered_rot,
+    decode_xq_kv_val128_centered,
     rot128_2x64_fwd,
     rot128_2x64_inv,
     rot128_fwd,
@@ -39,7 +53,7 @@ from .codecs import (
 from .manifest import XQManifest, XQTensorEntry
 from . import forge
 
-__version__ = "3.0.0"
+__version__ = "4.0.0"
 
 __all__ = [
     "__version__",
@@ -48,6 +62,7 @@ __all__ = [
     "SCALE_BLK128_F16",
     "VXQ_BASE_ID",
     "ATXQ_BASE_ID",
+    "BXQ_MXFP4_ID",
     "BXQ_NVFP4_ID",
     "BXQ_MXFP6_ID",
     "BXQ_MXFP8_ID",
@@ -59,6 +74,11 @@ __all__ = [
     "unpack_vxq_row_qp",
     "pack_atxq_matrix_adapair",
     "unpack_atxq_row_adapair",
+    "encode_bxq_mxfp4_block",
+    "decode_bxq_mxfp4_block",
+    "quant_bxq_mxfp4_twoterm",
+    "pack_bxq_mxfp4_sp",
+    "unpack_bxq_mxfp4_row_sp",
     "encode_bxq_nvfp4_block",
     "decode_bxq_nvfp4_block",
     "quant_bxq_nvfp4_twoterm",
@@ -70,6 +90,14 @@ __all__ = [
     "unpack_bxq_mxfp6_row_sp",
     "encode_xq_kv_key256",
     "dot_xq_kv_key256",
+    "RunningHeadMean128",
+    "encode_xq_kv_key128_k4_rot_centered",
+    "dot_xq_kv_key128_k4_rot_centered",
+    "encode_xq_kv_key128_tq_qjl_centered",
+    "dot_xq_kv_key128_tq_qjl_centered",
+    "encode_xq_kv_val128_centered",
+    "decode_xq_kv_val128_centered_rot",
+    "decode_xq_kv_val128_centered",
     "rot128_2x64_fwd",
     "rot128_2x64_inv",
     "rot128_fwd",

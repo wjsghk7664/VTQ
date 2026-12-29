@@ -321,6 +321,115 @@ int verify_cross_lang_vectors(const char* bin_path) {
     }
   }
   std::printf("  [PASS] Cross-lang Python<->C++ bit-exact parity: TXQ v1 (all 6 tiers, kS=3..8)!\n");
+
+  // 7. Verify BXQ-MXFP4 bit-exact encode AND decode parity!
+  int32_t m4_len = 0;
+  in.read(reinterpret_cast<char*>(&m4_len), 4);
+  if (!in || m4_len != M * nb32 * bxq::kMxfp4BlockBytes) {
+    std::fprintf(stderr, "FAIL: malformed BXQ-MXFP4 vector record\n");
+    return 1;
+  }
+  std::vector<uint8_t> m4_blob(static_cast<size_t>(m4_len));
+  std::vector<float> m4_py(static_cast<size_t>(M) * K);
+  in.read(reinterpret_cast<char*>(m4_blob.data()), m4_len);
+  in.read(reinterpret_cast<char*>(m4_py.data()), static_cast<std::streamsize>(m4_py.size() * sizeof(float)));
+  if (!in) {
+    std::fprintf(stderr, "FAIL: truncated BXQ-MXFP4 section in cross-lang vector file!\n");
+    return 1;
+  }
+  size_t m4_mis = 0, m4_enc_mis = 0;
+  for (int r = 0; r < M; ++r) {
+    for (int b = 0; b < nb32; ++b) {
+      const float* wp = raw_W.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 32;
+      const float* cp = raw_curv.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 32;
+      const uint8_t* py_blk = m4_blob.data() + static_cast<size_t>(r * nb32 + b) * 17;
+      uint8_t cpp_blk[17];
+      bxq::encode_block_mxfp4_hmultiscale(wp, cp, cpp_blk);
+      if (std::memcmp(cpp_blk, py_blk, 17) != 0) ++m4_enc_mis;
+      float dec[32];
+      bxq::decode_block_mxfp4(py_blk, dec);
+      const float* ref = m4_py.data() + static_cast<size_t>(r) * K + static_cast<size_t>(b) * 32;
+      for (int i = 0; i < 32; ++i)
+        if (!check_f32_bits(dec[i], ref[i])) ++m4_mis;
+    }
+  }
+  if (m4_mis != 0 || m4_enc_mis != 0) {
+    std::fprintf(stderr, "FAIL: BXQ-MXFP4 Python<->C++ dec_mismatch=%zu enc_mismatch=%zu\n", m4_mis, m4_enc_mis);
+    return 1;
+  }
+  std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch encode & decode parity: BXQ-MXFP4!\n");
+
+  // 8. Verify XQ-KV v2 Online Mean-Centered (K4-Rot, TQ2/3/4+QJL, V2/3/4) bit-exact parity!
+  float mu_k[128], k_raw[128], q_raw[128], mu_v[128], v_raw[128];
+  in.read(reinterpret_cast<char*>(mu_k), sizeof(mu_k));
+  in.read(reinterpret_cast<char*>(k_raw), sizeof(k_raw));
+  in.read(reinterpret_cast<char*>(q_raw), sizeof(q_raw));
+  in.read(reinterpret_cast<char*>(mu_v), sizeof(mu_v));
+  in.read(reinterpret_cast<char*>(v_raw), sizeof(v_raw));
+  uint8_t py_k4cc[64], cpp_k4cc[64];
+  uint16_t py_k4cm[8], cpp_k4cm[8];
+  float py_dot_k4c = 0.0f;
+  in.read(reinterpret_cast<char*>(py_k4cc), 64);
+  in.read(reinterpret_cast<char*>(py_k4cm), 16);
+  in.read(reinterpret_cast<char*>(&py_dot_k4c), 4);
+  if (!in) {
+    std::fprintf(stderr, "FAIL: truncated XQ-KV v2 K4 section in cross-lang vector file!\n");
+    return 1;
+  }
+  kv::encode_key_head128_k4_rot_centered(k_raw, mu_k, cpp_k4cc, cpp_k4cm);
+  const float cpp_dot_k4c = kv::dot_q_key_head128_k4_rot_centered(q_raw, mu_k, cpp_k4cc, cpp_k4cm);
+  if (std::memcmp(cpp_k4cc, py_k4cc, 64) != 0 || std::memcmp(cpp_k4cm, py_k4cm, 16) != 0 ||
+      std::fabs(cpp_dot_k4c - py_dot_k4c) > 1e-5f) {
+    std::fprintf(stderr, "FAIL: XQ-KV v2 K4-Rot-Centered mismatch between Python and C++!\n");
+    return 1;
+  }
+  for (int kb = 2; kb <= 4; ++kb) {
+    const int cb = kv::sphere_lloyd_bytes_128(kb);
+    std::vector<uint8_t> py_c(static_cast<size_t>(cb)), cpp_c(static_cast<size_t>(cb));
+    uint32_t py_qjl_v2[5], cpp_qjl_v2[5];
+    float py_td = 0.0f;
+    in.read(reinterpret_cast<char*>(py_c.data()), cb);
+    in.read(reinterpret_cast<char*>(py_qjl_v2), sizeof(py_qjl_v2));
+    in.read(reinterpret_cast<char*>(&py_td), 4);
+    if (!in) {
+      std::fprintf(stderr, "FAIL: truncated XQ-KV v2 TQ%d+QJL section in cross-lang vector file!\n", kb);
+      return 1;
+    }
+    kv::encode_key_head128_tq_qjl_centered(k_raw, mu_k, kb, cpp_c.data(), cpp_qjl_v2);
+    const float cpp_td = kv::dot_q_key_head128_tq_qjl_centered(q_raw, mu_k, kb, cpp_c.data(), cpp_qjl_v2);
+    if (cpp_c != py_c || std::memcmp(cpp_qjl_v2, py_qjl_v2, sizeof(py_qjl_v2)) != 0 ||
+        std::fabs(cpp_td - py_td) > 1e-5f) {
+      std::fprintf(stderr, "FAIL: XQ-KV v2 TQ%d+QJL-Centered mismatch between Python and C++ (cpp=%.6f py=%.6f)!\n",
+                   kb, cpp_td, py_td);
+      return 1;
+    }
+  }
+  for (int vb = 2; vb <= 4; ++vb) {
+    const int cb = kv::sphere_lloyd_bytes_128(vb);
+    std::vector<uint8_t> py_vc(static_cast<size_t>(cb)), cpp_vc(static_cast<size_t>(cb));
+    uint16_t py_vu = 0u, cpp_vu = 0u;
+    float py_vdec[128], cpp_vdec[128];
+    in.read(reinterpret_cast<char*>(py_vc.data()), cb);
+    in.read(reinterpret_cast<char*>(&py_vu), 2);
+    in.read(reinterpret_cast<char*>(py_vdec), sizeof(py_vdec));
+    if (!in) {
+      std::fprintf(stderr, "FAIL: truncated XQ-KV v2 V%d section in cross-lang vector file!\n", vb);
+      return 1;
+    }
+    kv::encode_val_head128_centered(v_raw, mu_v, vb, cpp_vc.data(), cpp_vu);
+    kv::decode_val_head128_centered(cpp_vc.data(), cpp_vu, mu_v, vb, cpp_vdec);
+    if (cpp_vc != py_vc || cpp_vu != py_vu) {
+      std::fprintf(stderr, "FAIL: XQ-KV v2 V%d-Centered encode mismatch between Python and C++!\n", vb);
+      return 1;
+    }
+    for (int i = 0; i < 128; ++i) {
+      if (!check_f32_bits(cpp_vdec[i], py_vdec[i])) {
+        std::fprintf(stderr, "FAIL: XQ-KV v2 V%d-Centered decode bit mismatch at i=%d!\n", vb, i);
+        return 1;
+      }
+    }
+  }
+  std::printf("  [PASS] Cross-lang Python<->C++ 0-bit-mismatch parity: XQ-KV v2 (K4c, TQ2/3/4+QJL, V2/3/4c)!\n");
   return 0;
 }
 
@@ -449,8 +558,31 @@ int main(int argc, char** argv) {
       bxq::unpack_bxq_mxfp6_row_sp(sw6.data(), M, nb32, r, t6.data());
       if (std::memcmp(t6.data(), s6.data() + static_cast<size_t>(r) * rb6, static_cast<size_t>(rb6)) != 0) return 1;
     }
+    const int rbm4 = nb32 * 17;
+    std::vector<uint8_t> sm4(static_cast<size_t>(M) * rbm4), swm4(sm4.size()), tm4(static_cast<size_t>(rbm4));
+    for (size_t i = 0; i < sm4.size(); ++i) sm4[i] = static_cast<uint8_t>(byte_dist(rng));
+    bxq::pack_bxq_mxfp4_sp(sm4.data(), rbm4, swm4.data(), M, nb32);
+    for (int r = 0; r < M; ++r) {
+      bxq::unpack_bxq_mxfp4_row_sp(swm4.data(), M, nb32, r, tm4.data());
+      if (std::memcmp(tm4.data(), sm4.data() + static_cast<size_t>(r) * rbm4, static_cast<size_t>(rbm4)) != 0) return 1;
+    }
   }
-  std::printf("[PASS] Layer-2 Quadpair, AdaPair-S8, NVFP4-SP, and MXFP6-SP swizzle round-trips verified!\n");
+  // Verify canonical GGML_TYPE_MXFP4 (id=39) split-half nibble placement (lo=elem[i], hi=elem[i+16]):
+  {
+    float asym[32] = {};
+    asym[0] = 0.5f;   // E2M1 code 1 at scale=1.0 (UE8M0=127)
+    asym[16] = 6.0f;  // E2M1 code 7 at scale=1.0
+    uint8_t blk17[17];
+    bxq::encode_block_mxfp4_hmultiscale(asym, nullptr, blk17);
+    if (blk17[0] != 127u || blk17[1] != 0x71u) {
+      std::fprintf(stderr, "FAIL: BXQ-MXFP4 split-half layout mismatch (e=%u b1=0x%02x)\n", blk17[0], blk17[1]);
+      return 1;
+    }
+    float dec32[32];
+    bxq::decode_block_mxfp4(blk17, dec32);
+    if (dec32[0] != 0.5f || dec32[16] != 6.0f || dec32[1] != 0.0f) return 1;
+  }
+  std::printf("[PASS] Layer-2 Quadpair, AdaPair-S8, MXFP4-SP, NVFP4-SP, and MXFP6-SP swizzle round-trips verified!\n");
 
   // 4. Verify FWHT R_64, R_128, R_256 orthonormality!
   float v128[128], c128[128], v256[256], c256[256];
@@ -553,6 +685,6 @@ int main(int argc, char** argv) {
   }
   std::printf("[PASS] Edge cases (all-zero, extreme outliers, aligned tail rows, XQ-KV 128d) verified!\n");
   std::printf("[PASS] BXQ-FP4 (1-Term %.2f dB, 2-Term %.2f dB) & AXQ/HXQ/BXQ roofline policies verified!\n", sq1, sq2);
-  std::printf("ALL XQ v2.2 HOST VERIFICATION CHECKS PASSED!\n");
+  std::printf("ALL XQ v4.0 HOST VERIFICATION CHECKS PASSED!\n");
   return 0;
 }
