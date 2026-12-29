@@ -86,6 +86,7 @@ def bcd_refine_blocks(
     n_sweeps: int = 1,
     damp_rel: float = 0.01,
     monotonic: bool = True,
+    block_rows: int = 1,
 ) -> Tuple[np.ndarray, float, float]:
     """
     Run `n_sweeps` passes of exact incremental Block-Coordinate-Descent over `K // block_size` blocks.
@@ -98,8 +99,11 @@ def bcd_refine_blocks(
     quant_block_fn:
         Callable `(W_target_b [M, bs], H_bb [bs, bs], block_idx) -> Q_new_b [M, bs]`.
     monotonic:
-        If True (default), accepts `Q_new_b[m]` on row `m` ONLY when its exact conditional
-        quadratic loss strictly decreases (guarantees `loss_after <= loss_before`!).
+        If True (default), accepts `Q_new_b` on each `[block_rows, block_size]` tile ONLY when its
+        exact conditional quadratic loss strictly decreases (guarantees `loss_after <= loss_before`!).
+    block_rows:
+        Atomic row-group granularity for monotonic acceptance (`1` for `VXQ`/`ATXQ` `Blk128F16`,
+        `16` for `TXQ` `[16x16]` circular-trellis tiles so 16-row tile validity is always preserved!).
 
     Returns
     -------
@@ -113,6 +117,8 @@ def bcd_refine_blocks(
         raise ValueError(f"Shape mismatch: W_ref={Wr.shape}, Q_init={Qc.shape}, H={H64.shape}")
     if block_size <= 0 or (K % block_size) != 0:
         raise ValueError(f"K={K} must be a positive multiple of block_size={block_size}")
+    if block_rows <= 0 or (M % block_rows) != 0:
+        raise ValueError(f"M={M} must be a positive multiple of block_rows={block_rows}")
 
     mean_d = float(np.mean(np.diag(H64)))
     if damp_rel > 0.0:
@@ -137,7 +143,12 @@ def bcd_refine_blocks(
             if monotonic:
                 err_old = block_quad_error_per_row(W_tgt, Q_old, H_bb)
                 err_new = block_quad_error_per_row(W_tgt, Q_cand, H_bb)
-                imp = err_new < err_old
+                if block_rows == 1:
+                    imp = err_new < err_old
+                else:
+                    tile_old = err_old.reshape(M // block_rows, block_rows).sum(axis=1)
+                    tile_new = err_new.reshape(M // block_rows, block_rows).sum(axis=1)
+                    imp = np.repeat(tile_new < tile_old, block_rows)
                 if not np.any(imp):
                     continue
                 Q_new = np.where(imp[:, None], Q_cand, Q_old)

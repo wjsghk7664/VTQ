@@ -930,8 +930,8 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq(
         for (int j = (t + 1) * 4 + lane; j < 128; j += 32) {
           sm_W[w_loc][j] -= fmaf(e0, g0[j], fmaf(e1, g1[j], fmaf(e2, g2[j], e3 * g3[j])));
         }
-        __syncwarp();
       }
+      __syncwarp();
     }
 
     trial_loss = __shfl_sync(0xFFFFFFFFu, trial_loss, 0);
@@ -1220,8 +1220,8 @@ __global__ void __launch_bounds__(128, 4) k_xq_block128_causal_ldlq_v4(
         for (int j = (t + 1) * 4 + lane; j < 128; j += 32) {
           sm_W[w_loc][j] -= fmaf(e0, g0[j], fmaf(e1, g1[j], fmaf(e2, g2[j], e3 * g3[j])));
         }
-        __syncwarp();
       }
+      __syncwarp();
     }
 
     trial_loss = __shfl_sync(0xFFFFFFFFu, trial_loss, 0);
@@ -1652,10 +1652,12 @@ __global__ void k_encode_bxq_mxfp4(const float* __restrict__ W, const float* __r
     float herr = 0.0f;
     uint8_t qtmp[32];
     for (int i = 0; i < 32; ++i) {
-      const uint8_t q = bxq::f32_to_e2m1(src32[i] * inv_sc);
+      const uint8_t q = bxq::f32_to_e2m1(__fmul_rn(src32[i], inv_sc));
       qtmp[i] = q;
-      const float diff = src32[i] - bxq::e2m1_to_f32(q) * sc;
-      herr += (d32 ? d32[i] : 1.0f) * diff * diff;
+      const float dq = __fmul_rn(bxq::e2m1_to_f32(q), sc);
+      const float diff = __fsub_rn(src32[i], dq);
+      const float wt = d32 ? d32[i] : 1.0f;
+      herr = __fadd_rn(herr, __fmul_rn(__fmul_rn(wt, diff), diff));
     }
     if (isfinite(herr) && (!found || herr < best_err)) {
       found = true;
@@ -2440,10 +2442,51 @@ static bool test_gpu_forge_v4_parity() {
   return pass;
 }
 
+__global__ void k_test_xq_kv_v2_device_val(const uint8_t* codes, uint16_t unit_f16, int v_bits, float* out128) {
+  if (threadIdx.x == 0 && blockIdx.x == 0) {
+    xq::kv::decode_val_head128_centered_rot(codes, unit_f16, v_bits, out128);
+  }
+}
+
+static bool test_gpu_xq_kv_v2_device() {
+  float v_in[128], mu_v[128];
+  for (int i = 0; i < 128; ++i) {
+    mu_v[i] = 0.25f * static_cast<float>((i % 7) - 3);
+    v_in[i] = mu_v[i] + 0.1f * static_cast<float>(((i * 13) % 17) - 8);
+  }
+  uint8_t* d_codes = nullptr;
+  float* d_out = nullptr;
+  if (cudaMalloc(&d_codes, 64) != cudaSuccess || cudaMalloc(&d_out, 128 * sizeof(float)) != cudaSuccess) {
+    if (d_codes) cudaFree(d_codes);
+    if (d_out) cudaFree(d_out);
+    return false;
+  }
+  float max_diff = 0.0f;
+  bool ok = true;
+  for (int bits : {2, 3, 4}) {
+    uint8_t h_codes[64] = {};
+    uint16_t h_unit = 0u;
+    xq::kv::encode_val_head128_centered(v_in, mu_v, bits, h_codes, h_unit);
+    float h_ref[128] = {}, h_gpu[128] = {};
+    xq::kv::decode_val_head128_centered_rot(h_codes, h_unit, bits, h_ref);
+    cudaMemcpy(d_codes, h_codes, 64, cudaMemcpyHostToDevice);
+    k_test_xq_kv_v2_device_val<<<1, 1>>>(d_codes, h_unit, bits, d_out);
+    if (cudaDeviceSynchronize() != cudaSuccess) ok = false;
+    cudaMemcpy(h_gpu, d_out, 128 * sizeof(float), cudaMemcpyDeviceToHost);
+    for (int i = 0; i < 128; ++i) max_diff = std::max(max_diff, std::fabs(h_ref[i] - h_gpu[i]));
+  }
+  cudaFree(d_codes);
+  cudaFree(d_out);
+  const bool pass = ok && (max_diff == 0.0f);
+  std::printf("  [%s] XQ-KV v2 device decode_val_head128_centered_rot (2/3/4-bit) GPU==CPU parity (diff=%.1e)\n",
+              pass ? "PASS" : "FAIL", max_diff);
+  return pass;
+}
+
 int main() {
   cudaDeviceProp prop;
   cudaGetDeviceProperties(&prop, 0);
-  std::printf("=== XQ v2.2 Turbo GPU Verification (%s, sm_%d%d) ===\n",
+  std::printf("=== XQ v4.0 Turbo GPU Verification (%s, sm_%d%d) ===\n",
               prop.name, prop.major, prop.minor);
 
   const int M = 64, K = 512;
@@ -2475,12 +2518,23 @@ int main() {
   ok &= test_gpu_txq_parity<8>(W, M, K);
   ok &= test_gpu_forge_v2_parity();
   ok &= test_gpu_forge_v4_parity();
+  ok &= test_gpu_xq_kv_v2_device();
 
   std::vector<uint8_t> gpu_m4(static_cast<size_t>(M) * (K / 32) * 17), cpu_m4(gpu_m4.size());
   xq_encode_bxq_mxfp4_cuda(W.data(), nullptr, M, K, gpu_m4.data());
   for (int b = 0; b < M * (K / 32); ++b)
     xq::bxq::encode_block_mxfp4_hmultiscale(W.data() + b * 32, nullptr, cpu_m4.data() + b * 17);
-  const bool m4_exact = (gpu_m4 == cpu_m4);
+  bool m4_exact = (gpu_m4 == cpu_m4);
+  // Regression: IEEE-754 FMA-free tie-break parity on [0.205f, 3.52f, 0, ...] (must select exp=127 on both GPU & CPU)
+  {
+    std::vector<float> w_fma(32, 0.0f);
+    w_fma[0] = 0.205f;
+    w_fma[1] = 3.52f;
+    std::vector<uint8_t> g_fma(17, 0u), c_fma(17, 0u);
+    xq_encode_bxq_mxfp4_cuda(w_fma.data(), nullptr, 1, 32, g_fma.data());
+    xq::bxq::encode_block_mxfp4_hmultiscale(w_fma.data(), nullptr, c_fma.data());
+    if (g_fma != c_fma || g_fma[0] != 127u) m4_exact = false;
+  }
 
   std::vector<uint8_t> gpu_fp4(static_cast<size_t>(M) * (K / 64) * 36), cpu_fp4(gpu_fp4.size());
   xq_encode_bxq_nvfp4_cuda(W.data(), nullptr, M, K, 0.25f, gpu_fp4.data());

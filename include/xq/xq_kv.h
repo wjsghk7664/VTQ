@@ -264,7 +264,51 @@ inline constexpr float kSphereLloyd4[16] = {
     +1.2484086f, +1.6050255f, +2.0465935f, +2.6894436f,
 };
 
-// Lightweight online running per-head mean accumulator (~1 KiB/head, zero heap allocations):
+// Device-safe spherical Lloyd-Max centroid lookup (avoids taking addresses of host constexpr arrays in CUDA kernels):
+XQ_HD inline float sphere_lloyd_centroid(int bits, uint8_t idx) {
+  if (bits == 2) {
+    switch (idx & 3u) {
+      case 0u: return -1.5052462f;
+      case 1u: return -0.4524794f;
+      case 2u: return +0.4524794f;
+      default: return +1.5052462f;
+    }
+  }
+  if (bits == 3) {
+    switch (idx & 7u) {
+      case 0u: return -2.1315586f;
+      case 1u: return -1.3367026f;
+      case 2u: return -0.7534242f;
+      case 3u: return -0.2444649f;
+      case 4u: return +0.2444649f;
+      case 5u: return +0.7534242f;
+      case 6u: return +1.3367026f;
+      default: return +2.1315586f;
+    }
+  }
+  switch (idx & 15u) {
+    case 0u:  return -2.6894436f;
+    case 1u:  return -2.0465935f;
+    case 2u:  return -1.6050255f;
+    case 3u:  return -1.2484086f;
+    case 4u:  return -0.9376617f;
+    case 5u:  return -0.6540799f;
+    case 6u:  return -0.3866932f;
+    case 7u:  return -0.1279871f;
+    case 8u:  return +0.1279871f;
+    case 9u:  return +0.3866932f;
+    case 10u: return +0.6540799f;
+    case 11u: return +0.9376617f;
+    case 12u: return +1.2484086f;
+    case 13u: return +1.6050255f;
+    case 14u: return +2.0465935f;
+    default:  return +2.6894436f;
+  }
+}
+
+// Lightweight online running per-head mean accumulator (~1 KiB/head, zero heap allocations).
+// Note: freeze `mu_k` / `mu_v` (e.g., after prefill warmup or per fixed segment) before encoding cached
+// KV entries so every token in a cache segment shares the exact same reconstruction center.
 struct RunningHeadMean128 {
   double sum[128] = {};
   uint64_t count = 0u;
@@ -513,10 +557,9 @@ XQ_HD inline void decode_val_head128_centered_rot(const uint8_t* codes, uint16_t
     for (int i = 0; i < 128; ++i) v_rot_out[i] = 0.0f;
     return;
   }
-  const float* tbl = (v_bits == 2) ? kSphereLloyd2 : ((v_bits == 3) ? kSphereLloyd3 : kSphereLloyd4);
   uint8_t q[128];
   unpack_sphere_codes_128(codes, v_bits, q);
-  for (int i = 0; i < 128; ++i) v_rot_out[i] = tbl[q[i]] * eff_unit;
+  for (int i = 0; i < 128; ++i) v_rot_out[i] = sphere_lloyd_centroid(v_bits, q[i]) * eff_unit;
 }
 
 inline void decode_val_head128_centered(const uint8_t* codes, uint16_t unit_f16, const float mu_v[128],

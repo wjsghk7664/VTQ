@@ -65,6 +65,12 @@ class TestXqV4(unittest.TestCase):
         self.assertEqual(float(adec[16]), 6.0)
         self.assertEqual(float(adec[1]), 0.0)
 
+        # IEEE-754 FMA-free tie-break regression vector ([0.205, 3.52, 0, ...] -> exp=127):
+        fma_vec = np.zeros(32, dtype=np.float32)
+        fma_vec[0] = np.float32(0.205)
+        fma_vec[1] = np.float32(3.52)
+        self.assertEqual(encode_bxq_mxfp4_block(fma_vec)[0], 127)
+
         # Fail-closed zeros / NaN / Inf:
         for bad in (np.zeros(32, dtype=np.float32), np.array([np.nan] + [1.0] * 31, dtype=np.float32)):
             b = encode_bxq_mxfp4_block(bad)
@@ -172,6 +178,20 @@ class TestXqV4(unittest.TestCase):
         Q_ref, l0, l1 = bcd_refine_blocks(W, Q_init, H, q_fn, block_size=16, n_sweeps=2, damp_rel=0.0, monotonic=True)
         self.assertLessEqual(l1, l0)
         self.assertLess(l1, l0 * 0.99)
+
+        # Atomic 16-row tile acceptance (`block_rows=16`, required for TXQ 16x16 circular-trellis tiles):
+        W_t = np.zeros((16, 16), dtype=np.float32)
+        Q0_t = np.ones((16, 16), dtype=np.float32)
+        # Candidate improves rows 0..8 (error 1 -> 0) but worsens rows 9..15 (error 1 -> 4), increasing total tile loss!
+        cand_bad = np.zeros((16, 16), dtype=np.float32)
+        cand_bad[9:, :] = 2.0
+        Q_atom, lt0, lt1 = bcd_refine_blocks(
+            W_t, Q0_t, np.eye(16), lambda _w, _h, _b: cand_bad,
+            block_size=16, n_sweeps=1, damp_rel=0.0, monotonic=True, block_rows=16,
+        )
+        # Must reject the ENTIRE 16-row tile atomically (zero partial-row corruption!):
+        self.assertTrue(np.array_equal(Q_atom, Q0_t))
+        self.assertAlmostEqual(lt1, lt0, places=6)
 
     def test_pv_xq_trust_region_rejects_overstep(self) -> None:
         rng = np.random.default_rng(4005)

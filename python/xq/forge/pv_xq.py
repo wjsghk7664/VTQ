@@ -37,7 +37,10 @@ def gauss_newton_diag_curvature(
     act_in_sq_mean: np.ndarray,
 ) -> np.ndarray:
     """
-    Outer-product empirical Gauss-Newton diagonal curvature `H[M, K] = E[g_y^2][:, None] * E[x^2][None, :]`.
+    Outer-product Gauss-Newton diagonal curvature for a per-token mean loss `L = (1/N_tok) sum_t l_t`:
+        `H[M, K] = E[u_i^2][:, None] * E[x_j^2][None, :] = (sum_t g_{y,t,i}^2) * (sum_t x_{t,j}^2)`,
+    where `u_t = dl_t / dy_t` is the per-token output gradient and `g_{y,t} = (1/N_tok) * u_t = dL / dy_t`
+    is the mean-loss backward gradient (so `N_tok` cancels identically, matching `g_W = (1/N_tok) sum_t u_t x_t^T`).
     Both inputs are 1D non-negative arrays of shapes `[M]` and `[K]`.
     """
     gy2 = np.asarray(grad_out_sq_mean, dtype=np.float64).reshape(-1)
@@ -137,7 +140,7 @@ def trust_region_gate_blocks(
             if max_accept_frac <= 0.0:
                 order = order[:0]
             else:
-                cap_n = max(1, int(np.floor(float(max_accept_frac) * flat_q.size)))
+                cap_n = int(np.floor(float(max_accept_frac) * flat_q.size))
                 order = order[:cap_n]
         if max_total_pred_drop is not None:
             if max_total_pred_drop <= 0.0:
