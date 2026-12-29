@@ -332,6 +332,7 @@ def _cmd_quantize(argv: list[str]) -> int:
         embd_dtype=qa.embd_dtype,
         lib_path=qa.lib or None,
         gpus=gpu_ids,
+        gpus_explicit=gpus_explicit,
         data_free=bool(qa.data_free),
         calib_tokens_npz=qa.calib_tokens_npz or None,
         calib_npz_key=qa.calib_npz_key,

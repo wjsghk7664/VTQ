@@ -347,6 +347,29 @@ def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
     max_pos = int(cfg.get("max_position_embeddings", 32768))
     rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
     rope_theta = float(cfg.get("rope_theta", 1000000.0 if arch_gguf.startswith("qwen") else 10000.0))
+    for rk_name in ("rope_scaling", "rope_parameters"):
+        rs_val = cfg.get(rk_name)
+        if isinstance(rs_val, Mapping) and len(rs_val) > 0:
+            rtype = str(rs_val.get("rope_type", rs_val.get("type", ""))).strip().lower()
+            rfactor = rs_val.get("factor", None)
+            is_trivial_default = (rtype in ("", "default")) and (rfactor is None or float(rfactor) == 1.0)
+            if not is_trivial_default:
+                raise ValueError(
+                    f"Unsupported active '{rk_name}'={dict(rs_val)!r} in {hf_dir}; "
+                    "`--mode dense` currently supports standard unscaled RoPE only."
+                )
+    sw_val = cfg.get("sliding_window")
+    if sw_val is not None and int(sw_val) > 0 and cfg.get("use_sliding_window", True) is not False:
+        raise ValueError(
+            f"Unsupported active sliding_window={sw_val} in {hf_dir}; "
+            "`--mode dense` currently supports full causal attention only."
+        )
+    ltypes = cfg.get("layer_types")
+    if isinstance(ltypes, (list, tuple)) and any("sliding" in str(lt).lower() for lt in ltypes):
+        raise ValueError(
+            f"Unsupported sliding-window layer_types in {hf_dir}; "
+            "`--mode dense` currently supports full causal attention only."
+        )
     tie_emb = bool(cfg.get("tie_word_embeddings", "lm_head.weight" not in st))
     has_qk_norm = ("model.layers.0.self_attn.q_norm.weight" in st) and ("model.layers.0.self_attn.k_norm.weight" in st)
     has_qkv_bias = "model.layers.0.self_attn.q_proj.bias" in st
@@ -546,6 +569,9 @@ def _quantize_hf_dense_data_free(
     lmhead_mode: str,
     embd_dtype: int,
     libxq: Optional[ctypes.CDLL],
+    gpu_ids: Sequence[int] = (0,),
+    gpus_explicit: bool = False,
+    lib_path: Optional[str | Path] = None,
     beam: int = 32,
     verbose: bool = True,
 ) -> Dict[str, Any]:
@@ -568,17 +594,64 @@ def _quantize_hf_dense_data_free(
     else:
         raise ValueError(f"Unsupported lmhead mode '{lmhead_mode}' in --data-free mode (use vxq4f|atxq4f|q8_0|none).")
 
+    gpu_backend: Optional[Any] = None
+    if lib_path is not None:
+        from vtq_hf_common import VTQEncoderBackend  # noqa: E402
+        gpu_backend = VTQEncoderBackend(
+            lib_path=lib_path,
+            gpu_ids=gpu_ids,
+            required_api=("xq" if gpus_explicit else None),
+        )
+        if gpu_backend._lib is not None and not gpu_backend._has_xq_api and gpus_explicit:
+            raise RuntimeError(
+                f"Requested --gpus {','.join(str(g) for g in gpu_ids)} in --data-free mode, "
+                f"but '{lib_path}' does not export 'xq_encode_trellis_cuda'."
+            )
+    elif gpus_explicit:
+        if libxq is None or not hasattr(libxq, "xq_encode_trellis_cuda"):
+            raise RuntimeError(
+                f"--gpus {','.join(str(g) for g in gpu_ids)} was explicitly requested in --data-free mode, "
+                "but no compiled libxq_enc library exporting 'xq_encode_trellis_cuda' was found. "
+                "Pass --lib <path> (or omit --gpus to use pure-NumPy CPU streaming)."
+            )
+
+    rr_idx = [0]
+    set_cuda_dev = None
+    if gpu_backend is None and libxq is not None and hasattr(libxq, "xq_encode_trellis_cuda"):
+        from vtq_hf_common import VTQEncoderBackend  # noqa: E402
+        set_cuda_dev = VTQEncoderBackend._resolve_cuda_set_device(libxq)
+        if set_cuda_dev is None and (len(gpu_ids) > 1 or any(int(g) != 0 for g in gpu_ids)):
+            raise RuntimeError(
+                f"Requested CUDA --gpus {list(gpu_ids)} in --data-free mode, "
+                "but cudaSetDevice could not be resolved from cudart or torch.cuda."
+            )
+
     def encode_xq_2d(w_f32: np.ndarray, t_idx: int, f_name: str, f_id: int) -> bytes:
         w2 = np.ascontiguousarray(w_f32, dtype=np.float32)
         M, K = w2.shape
         bb = xq_codecs.TRELLIS_TIERS[t_idx].block_bytes_128(xq_codecs.SCALE_BLK128_F16)
+        if gpu_backend is not None and gpu_backend._has_xq_api:
+            gguf_id = (xq_codecs.VXQ_BASE_ID if f_id == 0 else xq_codecs.ATXQ_BASE_ID) + t_idx
+            blob, _ = gpu_backend.encode_xq_trellis_f32(w2, gguf_id, beam=beam)
+            return bytes(blob)
         if libxq is not None and hasattr(libxq, "xq_encode_trellis_cuda"):
+            gid = int(gpu_ids[rr_idx[0] % len(gpu_ids)])
+            rr_idx[0] += 1
+            if set_cuda_dev is not None:
+                set_cuda_dev(gid)
             out = np.empty(M * (K // 128) * bb, dtype=np.uint8)
             rc = libxq.xq_encode_trellis_cuda(
                 w2.ctypes.data, M, K, t_idx, f_id, xq_codecs.SCALE_BLK128_F16, None, 128, out.ctypes.data
             )
             if rc == 0:
                 return out.tobytes()
+            if gpus_explicit:
+                raise RuntimeError(f"xq_encode_trellis_cuda failed on GPU {gid} with rc={rc}")
+        elif gpus_explicit:
+            raise RuntimeError(
+                f"--gpus {','.join(str(g) for g in gpu_ids)} was explicitly requested in --data-free mode, "
+                "but CUDA XQ encoder API is unavailable."
+            )
         blob, _ = xq_codecs.encode_trellis_matrix(
             w2, t_idx, family=f_name, scale_mode=xq_codecs.SCALE_BLK128_F16, rot_in=128, beam=beam
         )
@@ -1233,12 +1306,33 @@ def _quantize_hf_dense_gpu_v4(
         "ffn_down": (meta.hidden_size, meta.intermediate_size),
     }
 
+    fisher_source = "none"
     if recipe.mixed:
         fprof = None
-        if fisher_profile_path and Path(fisher_profile_path).is_file():
-            fprof = torch.load(str(fisher_profile_path), map_location="cpu", weights_only=False)
+        if fisher_profile_path:
+            fp_path = Path(fisher_profile_path).expanduser()
+            if not fp_path.is_file():
+                raise FileNotFoundError(f"Specified --fisher-profile does not exist: {fisher_profile_path}")
+            fprof = torch.load(str(fp_path), map_location="cpu", weights_only=False)
+            if not isinstance(fprof, Mapping) or not isinstance(fprof.get("txq_curve"), Mapping):
+                raise ValueError(
+                    f"Invalid --fisher-profile '{fisher_profile_path}': expected a dict containing 'txq_curve'."
+                )
+            missing_keys = [
+                f"blk.{l}.{pn}"
+                for l in range(meta.n_layers)
+                for pn, _ in PROJ_SPECS
+                if f"blk.{l}.{pn}" not in fprof["txq_curve"]
+            ]
+            if missing_keys:
+                raise ValueError(
+                    f"Invalid --fisher-profile '{fisher_profile_path}': missing {len(missing_keys)} tensor curve keys "
+                    f"(first: {missing_keys[0]})."
+                )
             F_out = fprof.get("F_out")
-        if fprof is None or "txq_curve" not in fprof:
+            fisher_source = str(fp_path)
+        else:
+            fisher_source = "builtin_empirical"
             # Built-in exact two-sided Fisher + activation-weighted empirical distortion profiler!
             t_pf = time.time()
             if verbose:
@@ -2011,6 +2105,7 @@ def _quantize_hf_dense_gpu_v4(
         "body_effective_bpw": round(eff_bpw, 4),
         "n_tensors": len(records),
         "tier_counts": tier_counts,
+        "fisher_source": fisher_source,
         "bcd_sweeps": bcd_sweeps,
         "e2e_heal_steps": e2e_heal_steps,
         "elapsed_sec": round(time.time() - t0, 2),
@@ -2122,6 +2217,7 @@ def quantize_hf_dense_model(
     embd_dtype: str = "q8_0",
     lib_path: Optional[str | Path] = None,
     gpus: Sequence[int] = (0,),
+    gpus_explicit: bool = False,
     data_free: bool = False,
     calib_tokens_npz: Optional[str | Path] = None,
     calib_npz_key: str = "calib_multi",
@@ -2187,6 +2283,10 @@ def quantize_hf_dense_model(
             raise ValueError("--lmhead txq4 requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
         if calib_tokens_npz or calib_text_file or fisher_profile_path:
             raise ValueError("Calibration/Fisher arguments cannot be combined with --data-free.")
+    elif fisher_profile_path:
+        fp_chk = Path(fisher_profile_path).expanduser()
+        if not fp_chk.is_file():
+            raise FileNotFoundError(f"Specified --fisher-profile does not exist: {fisher_profile_path}")
 
     with SafetensorsIndex(hf_root) as st:
         meta = parse_hf_dense_config(hf_root, st)
@@ -2226,10 +2326,20 @@ def quantize_hf_dense_model(
                 fisher_profile_path=fisher_profile_path, save_ckpt_path=ckpt_path, verbose=verbose,
             )
         else:
-            libxq = resolve_or_build_libxq(lib_path, auto_build=False, verbose=verbose) if lib_path else None
+            resolved_df_lib: Optional[str | Path] = lib_path
+            if resolved_df_lib is None and gpus_explicit:
+                resolved_df_lib = _find_existing_libxq_path(None)
+            if resolved_df_lib is None and gpus_explicit:
+                raise RuntimeError(
+                    f"--gpus {','.join(str(g) for g in gpus)} was explicitly requested in --data-free mode, "
+                    "but no compiled native CUDA encoder library (libxq_enc.so / xq_enc.dll) was found. "
+                    "Pass --lib <path> (or omit --gpus to use pure-NumPy CPU streaming)."
+                )
             manifest = _quantize_hf_dense_data_free(
                 hf_root, out_path, meta, cfg_raw, st, rec,
-                lmhead_mode=lmh_mode, embd_dtype=emb_dt, libxq=libxq, beam=beam, verbose=verbose,
+                lmhead_mode=lmh_mode, embd_dtype=emb_dt, libxq=None,
+                gpu_ids=gpus, gpus_explicit=gpus_explicit, lib_path=resolved_df_lib,
+                beam=beam, verbose=verbose,
             )
 
     manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -2268,9 +2378,15 @@ def quantize_hf_moe_streaming(
     if (
         out_lex == hf_lex or hf_lex in out_lex.parents or out_lex in hf_lex.parents
         or out_root == hf_root or hf_root in out_root.parents or out_root in hf_root.parents
-        or out_lex in protected_hf or out_root in protected_hf
+        or any(
+            out_lex == p or out_lex in p.parents or p in out_lex.parents
+            or out_root == p or out_root in p.parents or p in out_root.parents
+            for p in protected_hf
+        )
     ):
-        raise ValueError(f"Output directory '{out_lex}' must not overlap source HF directory '{hf_root}'.")
+        raise ValueError(
+            f"Output directory '{out_lex}' overlaps or contains protected source HF files from '{hf_root}'."
+        )
 
     resolved_lib: Optional[str | Path] = lib_path
     uses_xq_native = (

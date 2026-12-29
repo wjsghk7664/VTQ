@@ -248,15 +248,28 @@ class TestXqV4(unittest.TestCase):
         from xq.forge import DENSE_RECIPES
 
         self.assertEqual(len(SILICON_ATLAS_40GPU), 40)
-        # Every one of the 40 real-silicon GPUs resolves cleanly and produces a valid recommendation:
+        # Every one of the 40 real-silicon GPUs resolves cleanly and produces a valid recommendation
+        # with matching output/run artifact paths across ALL 40 GPUs x 9 presets (360 combinations!):
+        import re as _re
         for g in SILICON_ATLAS_40GPU:
             self.assertEqual(resolve_gpu(g.name), g)
-            rec = recommend_recipe(g.name, model_preset="qwen3-8b", ctx=8192)
-            self.assertGreater(rec.total_vram_gib, 0.0)
-            self.assertIn("--kv-mode", rec.run_cmd)
-            if rec.quantize_cmd.startswith("python -m xq quantize") and "--recipe " in rec.quantize_cmd:
-                r_tok = rec.quantize_cmd.split("--recipe ")[1].split()[0]
-                self.assertIn(r_tok, DENSE_RECIPES)
+            for mp in MODEL_PRESETS:
+                rec = recommend_recipe(g.name, model_preset=mp, ctx=8192)
+                self.assertGreater(rec.total_vram_gib, 0.0)
+                if rec.model.is_moe:
+                    self.assertIn("vx serve", rec.run_cmd)
+                else:
+                    self.assertIn("--kv-mode", rec.run_cmd)
+                m_out = _re.search(r"-o\s+(\S+)", rec.quantize_cmd)
+                if m_out:
+                    out_tok = m_out.group(1)
+                    if out_tok.startswith("./out_"):
+                        self.assertIn(out_tok + "/", rec.run_cmd, f"MoE mismatch for {g.name}/{mp}: {rec.quantize_cmd} vs {rec.run_cmd}")
+                    else:
+                        self.assertIn(out_tok, rec.run_cmd, f"Dense mismatch for {g.name}/{mp}: {rec.quantize_cmd} vs {rec.run_cmd}")
+                if rec.quantize_cmd.startswith("python -m xq quantize") and "--recipe " in rec.quantize_cmd:
+                    r_tok = rec.quantize_cmd.split("--recipe ")[1].split()[0]
+                    self.assertIn(r_tok, DENSE_RECIPES)
 
         # Disambiguation checks (`3060` vs `3060 ti`, `5070` vs `5070 ti`):
         self.assertEqual(resolve_gpu("3060").name, "NVIDIA GeForce RTX 3060")
@@ -463,12 +476,80 @@ class TestXqV4(unittest.TestCase):
                         _validate_dense_output_paths(
                             snap_dir, bad_out, bad_out.with_suffix(".gguf.xq_manifest.json"), None, (), force=True,
                         )
+                # R3 P0-1: MoE --force targeting parent dir containing symlinked weights MUST refuse:
+                with self.assertRaises(ValueError):
+                    quantize_hf_moe_streaming(snap_dir, blobs_dir, tier="VXQ_T2", force=True, verbose=False)
             else:
                 # Even without OS symlink privilege, lexical inside-hf_dir check must refuse even with force=True:
                 with self.assertRaises(ValueError):
                     _validate_dense_output_paths(
                         hf_dir, hf_dir / "model.safetensors", Path(td) / "m.json", None, (), force=True,
                     )
+            # 8) R3 P1-2: Dense parser fails closed on active rope_scaling / sliding_window, allows use_sliding_window=False:
+            from xq.forge.pipeline import parse_hf_dense_config
+            from vtq_hf_common import SafetensorsIndex
+            for bad_cfg_patch in (
+                {"rope_scaling": {"rope_type": "llama3", "factor": 8.0}},
+                {"sliding_window": 4096},
+                {"layer_types": ["sliding_attention"]},
+            ):
+                bad_hf = Path(td) / f"bad_cfg_{next(iter(bad_cfg_patch))}"
+                bad_hf.mkdir()
+                c2 = dict(cfg)
+                c2.update(bad_cfg_patch)
+                (bad_hf / "config.json").write_text(json.dumps(c2), encoding="utf-8")
+                write_safetensors(bad_hf / "model.safetensors", tensors)
+                with SafetensorsIndex(bad_hf) as st_bad:
+                    with self.assertRaises(ValueError):
+                        parse_hf_dense_config(bad_hf, st_bad)
+            # Qwen3-style inactive sliding_window (use_sliding_window=False) must remain accepted:
+            ok_sw_hf = Path(td) / "ok_qwen3_sw_false"
+            ok_sw_hf.mkdir()
+            c_ok = dict(cfg)
+            c_ok.update({"use_sliding_window": False, "sliding_window": 4096})
+            (ok_sw_hf / "config.json").write_text(json.dumps(c_ok), encoding="utf-8")
+            write_safetensors(ok_sw_hf / "model.safetensors", tensors)
+            with SafetensorsIndex(ok_sw_hf) as st_ok:
+                m_ok = parse_hf_dense_config(ok_sw_hf, st_ok)
+                self.assertEqual(m_ok.arch_gguf, "qwen3")
+
+            # 9) R3 P1-4: Dense --data-free with explicit --gpus fails closed without lib & switches CUDA device via VTQEncoderBackend:
+            with _patch("xq.forge.pipeline._find_existing_libxq_path", return_value=None):
+                with self.assertRaises(RuntimeError):
+                    quantize_hf_dense_model(
+                        hf_dir, Path(td) / "bad_df_gpu.gguf", recipe="v4_a2", data_free=True,
+                        gpus=(1,), gpus_explicit=True, beam=4, verbose=False,
+                    )
+            seen_gids: list[int] = []
+            class _XqCudaStub:
+                class _DevFn:
+                    argtypes = None
+                    restype = None
+                    def __call__(self, gid: int) -> int:
+                        seen_gids.append(int(gid))
+                        return 0
+                class _EncFn:
+                    argtypes = None
+                    restype = None
+                    def __call__(self, *args) -> int:
+                        return 0
+                cudaSetDevice = _DevFn()
+                xq_encode_trellis_cuda = _EncFn()
+            fake_xq_lib = Path(td) / "libxq_stub.so"
+            fake_xq_lib.write_bytes(b"stub")
+            with _patch.object(_ctypes, "CDLL", return_value=_XqCudaStub()):
+                quantize_hf_dense_model(
+                    hf_dir, Path(td) / "ok_df_gpu1.gguf", recipe="v4_a2", data_free=True,
+                    lib_path=fake_xq_lib, gpus=(1,), gpus_explicit=True, beam=4, verbose=False,
+                )
+            self.assertTrue(seen_gids and all(g == 1 for g in seen_gids), f"expected GPU 1 selection, got {seen_gids}")
+
+            # 10) R3 P1-5: Explicit missing --fisher-profile fails closed before loading weights:
+            with self.assertRaises(FileNotFoundError):
+                quantize_hf_dense_model(
+                    hf_dir, Path(td) / "bad_fp.gguf", recipe="v4_b2",
+                    fisher_profile_path=Path(td) / "typo_missing_profile.pt", verbose=False,
+                )
 
     def test_quantize_moe_stream_native_vxq_and_atxq(self) -> None:
         import json

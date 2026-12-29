@@ -490,13 +490,16 @@ def recommend_recipe(
             else ("--recipe atxq_t4f" if recipe_id == "hxq_t4f" else "")
         )
         if mode_arg:
-            q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o model_{recipe_id}.gguf {mode_arg}"
+            out_file = f"model_{recipe_id}.gguf"
+            q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o {out_file} {mode_arg}"
+            r_cmd = f"vx dense run {out_file} {dev_flag} --ctx {ctx} {kv_flag}"
         else:
+            out_file = f"model_{recipe_id}_atxq_t4f.gguf"
             q_cmd = (
                 f"# Hardware-native {recipe_id.upper()} checkpoint "
-                f"(or sub-4b fallback: python -m xq quantize <HF_MODEL_DIR> -o model_atxq_t4f.gguf --recipe atxq_t4f)"
+                f"(or sub-4b fallback: python -m xq quantize <HF_MODEL_DIR> -o {out_file} --recipe atxq_t4f)"
             )
-        r_cmd = f"vx dense run model_{recipe_id}.gguf {dev_flag} --ctx {ctx} {kv_flag}"
+            r_cmd = f"vx dense run {out_file} {dev_flag} --ctx {ctx} {kv_flag}"
 
     return Recommendation(
         gpu=gpu,
