@@ -40,6 +40,14 @@ from .e2e_heal import (
     heal_e2e_forward_kl,
     sparse_topk_forward_kl,
 )
+from .pipeline import (
+    DENSE_RECIPES,
+    DenseModelMeta,
+    DenseRecipe,
+    quantize_hf_dense_model,
+    quantize_hf_moe_streaming,
+    resolve_or_build_libxq,
+)
 
 __all__ = [
     "compute_input_hessian",
@@ -73,4 +81,10 @@ __all__ = [
     "sparse_topk_forward_kl",
     "compute_ear_and_top1",
     "heal_e2e_forward_kl",
+    "DENSE_RECIPES",
+    "DenseRecipe",
+    "DenseModelMeta",
+    "resolve_or_build_libxq",
+    "quantize_hf_dense_model",
+    "quantize_hf_moe_streaming",
 ]

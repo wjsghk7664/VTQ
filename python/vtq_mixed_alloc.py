@@ -63,6 +63,42 @@ GGML_TYPE_VTQ_T3P5 = 67
 GGML_TYPE_VTQ_T4 = 68
 GGML_TYPE_VTQ_T5 = 69
 
+# XQ v4.0 native GGUF custom tensor type IDs (`include/xq/xq_common.h` & CUDAXceed `ggml_types.h`):
+GGML_TYPE_VXQ_T0P5 = 80
+GGML_TYPE_VXQ_T1 = 81
+GGML_TYPE_VXQ_T1P5 = 82
+GGML_TYPE_VXQ_T2 = 83
+GGML_TYPE_VXQ_T2P5 = 84
+GGML_TYPE_VXQ_T3 = 85
+GGML_TYPE_VXQ_T3P5 = 86
+GGML_TYPE_VXQ_T4 = 87
+GGML_TYPE_VXQ_T4P5 = 88
+GGML_TYPE_VXQ_T5 = 89
+GGML_TYPE_VXQ_T5P5 = 90
+GGML_TYPE_VXQ_T6 = 91
+GGML_TYPE_VXQ_T4F = 92
+
+GGML_TYPE_ATXQ_T0P5 = 96
+GGML_TYPE_ATXQ_T1 = 97
+GGML_TYPE_ATXQ_T1P5 = 98
+GGML_TYPE_ATXQ_T2 = 99
+GGML_TYPE_ATXQ_T2P5 = 100
+GGML_TYPE_ATXQ_T3 = 101
+GGML_TYPE_ATXQ_T3P5 = 102
+GGML_TYPE_ATXQ_T4 = 103
+GGML_TYPE_ATXQ_T4P5 = 104
+GGML_TYPE_ATXQ_T5 = 105
+GGML_TYPE_ATXQ_T5P5 = 106
+GGML_TYPE_ATXQ_T6 = 107
+GGML_TYPE_ATXQ_T4F = 108
+
+GGML_TYPE_TXQ_T1P5 = 112
+GGML_TYPE_TXQ_T2 = 113
+GGML_TYPE_TXQ_T2P5 = 114
+GGML_TYPE_TXQ_T3 = 115
+GGML_TYPE_TXQ_T3P5 = 116
+GGML_TYPE_TXQ_T4 = 117
+
 VTQ_TIER_IDS: tuple[int, ...] = (
     GGML_TYPE_VTQ_T2,
     GGML_TYPE_VTQ_T2P5,
@@ -72,23 +108,79 @@ VTQ_TIER_IDS: tuple[int, ...] = (
     GGML_TYPE_VTQ_T5,
 )
 
+VXQ_STREAM_TIER_IDS: tuple[int, ...] = (
+    GGML_TYPE_VXQ_T2,
+    GGML_TYPE_VXQ_T2P5,
+    GGML_TYPE_VXQ_T3,
+    GGML_TYPE_VXQ_T3P5,
+    GGML_TYPE_VXQ_T4F,
+    GGML_TYPE_VXQ_T5,
+)
+
+ATXQ_STREAM_TIER_IDS: tuple[int, ...] = (
+    GGML_TYPE_ATXQ_T2,
+    GGML_TYPE_ATXQ_T2P5,
+    GGML_TYPE_ATXQ_T3,
+    GGML_TYPE_ATXQ_T3P5,
+    GGML_TYPE_ATXQ_T4F,
+    GGML_TYPE_ATXQ_T5,
+)
+
+VXQ_ALL_TIER_IDS: tuple[int, ...] = tuple(range(GGML_TYPE_VXQ_T0P5, GGML_TYPE_VXQ_T4F + 1))
+ATXQ_ALL_TIER_IDS: tuple[int, ...] = tuple(range(GGML_TYPE_ATXQ_T0P5, GGML_TYPE_ATXQ_T4F + 1))
+TXQ_ALL_TIER_IDS: tuple[int, ...] = tuple(range(GGML_TYPE_TXQ_T1P5, GGML_TYPE_TXQ_T4 + 1))
+STREAM_TRELLIS_TIER_IDS: tuple[int, ...] = VTQ_TIER_IDS + VXQ_ALL_TIER_IDS + ATXQ_ALL_TIER_IDS
+
 # (name, block_elems, block_bytes, bpw, empirical_wx_sqnr_db)
 # Empirical WX SQNR matches README/FORMAT heavy-tailed LLM MoE reference curve.
 TIER_META: dict[int, tuple[str, int, int, float, float]] = {
-    GGML_TYPE_VTQ_T2:   ("VTQ_T2",   128, 34,  2.125,  10.53),
-    GGML_TYPE_VTQ_T2P5: ("VTQ_T2P5", 128, 42,  2.625,  13.15),
-    GGML_TYPE_VTQ_T3:   ("VTQ_T3",   128, 50,  3.125,  16.56),
-    GGML_TYPE_VTQ_T3P5: ("VTQ_T3P5", 128, 58,  3.625,  19.25),
-    GGML_TYPE_VTQ_T4:   ("VTQ_T4",   128, 66,  4.125,  22.41),
-    GGML_TYPE_VTQ_T5:   ("VTQ_T5",   128, 82,  5.125,  28.47),
-    GGML_TYPE_Q8_0:     ("Q8_0",      32, 34,  8.500,  40.19),
-    GGML_TYPE_BF16:     ("BF16",       1,  2, 16.000,  55.00),
-    GGML_TYPE_F16:      ("F16",        1,  2, 16.000,  68.00),
-    GGML_TYPE_F32:      ("F32",        1,  4, 32.000, 140.00),
-    GGML_TYPE_I32:      ("I32",        1,  4, 32.000, 140.00),
+    GGML_TYPE_VTQ_T2:    ("VTQ_T2",    128, 34,  2.125,  10.53),
+    GGML_TYPE_VTQ_T2P5:  ("VTQ_T2P5",  128, 42,  2.625,  13.15),
+    GGML_TYPE_VTQ_T3:    ("VTQ_T3",    128, 50,  3.125,  16.56),
+    GGML_TYPE_VTQ_T3P5:  ("VTQ_T3P5",  128, 58,  3.625,  19.25),
+    GGML_TYPE_VTQ_T4:    ("VTQ_T4",    128, 66,  4.125,  22.41),
+    GGML_TYPE_VTQ_T5:    ("VTQ_T5",    128, 82,  5.125,  28.47),
+    GGML_TYPE_VXQ_T0P5:  ("VXQ_T0P5",  128, 10,  0.625,   3.00),
+    GGML_TYPE_VXQ_T1:    ("VXQ_T1",    128, 18,  1.125,   5.60),
+    GGML_TYPE_VXQ_T1P5:  ("VXQ_T1P5",  128, 26,  1.625,   8.20),
+    GGML_TYPE_VXQ_T2:    ("VXQ_T2",    128, 34,  2.125,  11.10),
+    GGML_TYPE_VXQ_T2P5:  ("VXQ_T2P5",  128, 42,  2.625,  13.80),
+    GGML_TYPE_VXQ_T3:    ("VXQ_T3",    128, 50,  3.125,  17.10),
+    GGML_TYPE_VXQ_T3P5:  ("VXQ_T3P5",  128, 58,  3.625,  19.85),
+    GGML_TYPE_VXQ_T4:    ("VXQ_T4",    128, 66,  4.125,  22.90),
+    GGML_TYPE_VXQ_T4P5:  ("VXQ_T4P5",  128, 74,  4.625,  25.80),
+    GGML_TYPE_VXQ_T5:    ("VXQ_T5",    128, 82,  5.125,  28.80),
+    GGML_TYPE_VXQ_T5P5:  ("VXQ_T5P5",  128, 90,  5.625,  31.50),
+    GGML_TYPE_VXQ_T6:    ("VXQ_T6",    128, 98,  6.125,  34.20),
+    GGML_TYPE_VXQ_T4F:   ("VXQ_T4F",   128, 66,  4.125,  22.75),
+    GGML_TYPE_ATXQ_T0P5: ("ATXQ_T0P5", 128, 10,  0.625,   3.00),
+    GGML_TYPE_ATXQ_T1:   ("ATXQ_T1",   128, 18,  1.125,   5.60),
+    GGML_TYPE_ATXQ_T1P5: ("ATXQ_T1P5", 128, 26,  1.625,   8.20),
+    GGML_TYPE_ATXQ_T2:   ("ATXQ_T2",   128, 34,  2.125,  11.10),
+    GGML_TYPE_ATXQ_T2P5: ("ATXQ_T2P5", 128, 42,  2.625,  13.80),
+    GGML_TYPE_ATXQ_T3:   ("ATXQ_T3",   128, 50,  3.125,  17.10),
+    GGML_TYPE_ATXQ_T3P5: ("ATXQ_T3P5", 128, 58,  3.625,  19.85),
+    GGML_TYPE_ATXQ_T4:   ("ATXQ_T4",   128, 66,  4.125,  22.90),
+    GGML_TYPE_ATXQ_T4P5: ("ATXQ_T4P5", 128, 74,  4.625,  25.80),
+    GGML_TYPE_ATXQ_T5:   ("ATXQ_T5",   128, 82,  5.125,  28.80),
+    GGML_TYPE_ATXQ_T5P5: ("ATXQ_T5P5", 128, 90,  5.625,  31.50),
+    GGML_TYPE_ATXQ_T6:   ("ATXQ_T6",   128, 98,  6.125,  34.20),
+    GGML_TYPE_ATXQ_T4F:  ("ATXQ_T4F",  128, 66,  4.125,  22.75),
+    GGML_TYPE_TXQ_T1P5:  ("TXQ_T1P5",  256, 48,  1.508,   8.40),
+    GGML_TYPE_TXQ_T2:    ("TXQ_T2",    256, 64,  2.008,  11.40),
+    GGML_TYPE_TXQ_T2P5:  ("TXQ_T2P5",  256, 80,  2.508,  14.40),
+    GGML_TYPE_TXQ_T3:    ("TXQ_T3",    256, 96,  3.008,  17.40),
+    GGML_TYPE_TXQ_T3P5:  ("TXQ_T3P5",  256, 112, 3.508,  20.40),
+    GGML_TYPE_TXQ_T4:    ("TXQ_T4",    256, 128, 4.008,  23.40),
+    GGML_TYPE_Q8_0:      ("Q8_0",       32, 34,  8.500,  40.19),
+    GGML_TYPE_BF16:      ("BF16",        1,  2, 16.000,  55.00),
+    GGML_TYPE_F16:       ("F16",         1,  2, 16.000,  68.00),
+    GGML_TYPE_F32:       ("F32",         1,  4, 32.000, 140.00),
+    GGML_TYPE_I32:       ("I32",         1,  4, 32.000, 140.00),
 }
 
 TIER_NAME_TO_ID: dict[str, int] = {meta[0]: tid for tid, meta in TIER_META.items()}
+TIER_NAME_TO_ID.update({meta[0].lower(): tid for tid, meta in TIER_META.items()})
 TIER_NAME_TO_ID.update({
     "t2": GGML_TYPE_VTQ_T2,
     "2.1bpw": GGML_TYPE_VTQ_T2,
@@ -102,6 +194,26 @@ TIER_NAME_TO_ID.update({
     "4.1bpw": GGML_TYPE_VTQ_T4,
     "t5": GGML_TYPE_VTQ_T5,
     "5.1bpw": GGML_TYPE_VTQ_T5,
+    "vxq_t2.0": GGML_TYPE_VXQ_T2,
+    "vxq_t2.5": GGML_TYPE_VXQ_T2P5,
+    "vxq_t3.0": GGML_TYPE_VXQ_T3,
+    "vxq_t3.5": GGML_TYPE_VXQ_T3P5,
+    "vxq_t4.0": GGML_TYPE_VXQ_T4,
+    "vxq_t4.0-fast": GGML_TYPE_VXQ_T4F,
+    "vxq_t5.0": GGML_TYPE_VXQ_T5,
+    "atxq_t2.0": GGML_TYPE_ATXQ_T2,
+    "atxq_t2.5": GGML_TYPE_ATXQ_T2P5,
+    "atxq_t3.0": GGML_TYPE_ATXQ_T3,
+    "atxq_t3.5": GGML_TYPE_ATXQ_T3P5,
+    "atxq_t4.0": GGML_TYPE_ATXQ_T4,
+    "atxq_t4.0-fast": GGML_TYPE_ATXQ_T4F,
+    "atxq_t5.0": GGML_TYPE_ATXQ_T5,
+    "txq_t1.5": GGML_TYPE_TXQ_T1P5,
+    "txq_t2.0": GGML_TYPE_TXQ_T2,
+    "txq_t2.5": GGML_TYPE_TXQ_T2P5,
+    "txq_t3.0": GGML_TYPE_TXQ_T3,
+    "txq_t3.5": GGML_TYPE_TXQ_T3P5,
+    "txq_t4.0": GGML_TYPE_TXQ_T4,
     "q8_0": GGML_TYPE_Q8_0,
     "bf16": GGML_TYPE_BF16,
     "f16": GGML_TYPE_F16,
@@ -584,18 +696,28 @@ def default_allowed_tiers_for_role(
     role: str,
     *,
     allow_q8_upgrade: bool = False,
-    min_tier: int = GGML_TYPE_VTQ_T2,
-    max_tier: int = GGML_TYPE_VTQ_T5,
+    min_tier: int | None = None,
+    max_tier: int | None = None,
+    family: str = "vtq",
 ) -> tuple[int, ...]:
     """Return sorted allowed GGUF tier IDs for a quantizable role."""
-    ladder: list[int] = list(VTQ_TIER_IDS)
-    if allow_q8_upgrade or max_tier == GGML_TYPE_Q8_0:
+    fam = family.strip().lower()
+    if fam == "vxq":
+        base_ladder = VXQ_STREAM_TIER_IDS
+    elif fam == "atxq":
+        base_ladder = ATXQ_STREAM_TIER_IDS
+    else:
+        base_ladder = VTQ_TIER_IDS
+    lo_t = base_ladder[0] if min_tier is None else min_tier
+    hi_t = (GGML_TYPE_Q8_0 if allow_q8_upgrade else base_ladder[-1]) if max_tier is None else max_tier
+    ladder: list[int] = list(base_ladder)
+    if allow_q8_upgrade or hi_t == GGML_TYPE_Q8_0:
         ladder.append(GGML_TYPE_Q8_0)
-    min_bpw = ggml_type_bpw(min_tier)
-    max_bpw = ggml_type_bpw(max_tier)
+    min_bpw = ggml_type_bpw(lo_t)
+    max_bpw = ggml_type_bpw(hi_t)
     tiers = [t for t in ladder if min_bpw - 1e-9 <= ggml_type_bpw(t) <= max_bpw + 1e-9]
     if not tiers:
-        tiers = [min_tier]
+        tiers = [lo_t]
     # Sort strictly by ascending BPW:
     tiers.sort(key=ggml_type_bpw)
     return tuple(tiers)

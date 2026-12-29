@@ -39,6 +39,7 @@ if str(_PY_DIR) not in sys.path:
 
 import vtq_codec  # noqa: E402
 from vtq_mixed_alloc import (  # noqa: E402
+    ATXQ_ALL_TIER_IDS,
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -50,8 +51,10 @@ from vtq_mixed_alloc import (  # noqa: E402
     GGML_TYPE_VTQ_T3P5,
     GGML_TYPE_VTQ_T4,
     GGML_TYPE_VTQ_T5,
+    STREAM_TRELLIS_TIER_IDS,
     TIER_META,
     VTQ_TIER_IDS,
+    VXQ_ALL_TIER_IDS,
     calc_tensor_nbytes,
     ggml_type_name,
 )
@@ -1061,29 +1064,43 @@ def load_hf_tokenizer_kvs(
 # =============================================================================
 
 class VTQEncoderBackend:
-    """Encodes FP32/BF16/FP16/MXFP4 weight matrices into canonical VTQ 1.0/1.1 bytes."""
+    """Encodes FP32/BF16/FP16/MXFP4 weight matrices into canonical VTQ 1.1 or XQ v4.0 (VXQ/ATXQ) bytes."""
 
     def __init__(self, lib_path: str | Path | None = None, gpu_ids: Sequence[int] = (0,)) -> None:
         self.lib_path = Path(lib_path).resolve(strict=True) if lib_path else None
         self.gpu_ids = list(gpu_ids) if gpu_ids else [0]
         self._rr = 0
         self._lib: ctypes.CDLL | None = None
+        self._has_vtq_api = False
+        self._has_xq_api = False
         if self.lib_path is not None:
             lib = ctypes.CDLL(str(self.lib_path))
-            for fn_name in ("vtq128_encode_f32", "vtq128_encode_bf16", "vtq128_encode_f16"):
-                fn = getattr(lib, fn_name)
-                fn.argtypes = [
-                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64,
-                    ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+            if hasattr(lib, "vtq128_encode_f32"):
+                for fn_name in ("vtq128_encode_f32", "vtq128_encode_bf16", "vtq128_encode_f16"):
+                    fn = getattr(lib, fn_name)
+                    fn.argtypes = [
+                        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int64,
+                        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+                    ]
+                    fn.restype = ctypes.c_int
+                if hasattr(lib, "vtq128_encode_mxfp4"):
+                    fn_mx = getattr(lib, "vtq128_encode_mxfp4")
+                    fn_mx.argtypes = [
+                        ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                        ctypes.c_int64, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
+                    ]
+                    fn_mx.restype = ctypes.c_int
+                self._has_vtq_api = True
+            if hasattr(lib, "xq_encode_trellis_cuda"):
+                fn_xq = lib.xq_encode_trellis_cuda
+                fn_xq.argtypes = [
+                    ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
                 ]
-                fn.restype = ctypes.c_int
-            if hasattr(lib, "vtq128_encode_mxfp4"):
-                fn_mx = getattr(lib, "vtq128_encode_mxfp4")
-                fn_mx.argtypes = [
-                    ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
-                    ctypes.c_int64, ctypes.c_void_p, ctypes.POINTER(ctypes.c_double),
-                ]
-                fn_mx.restype = ctypes.c_int
+                fn_xq.restype = ctypes.c_int
+                self._has_xq_api = True
+            if not (self._has_vtq_api or self._has_xq_api):
+                raise RuntimeError(f"Loaded library {self.lib_path} exports neither vtq128_encode_f32 nor xq_encode_trellis_cuda")
             self._lib = lib
 
     @property
@@ -1095,9 +1112,62 @@ class VTQEncoderBackend:
         self._rr += 1
         return gid
 
+    def encode_xq_trellis_f32(self, arr_f32: np.ndarray, ggml_type: int, *, beam: int | None = None) -> tuple[bytes, float]:
+        from xq import codecs as xq_codecs  # lazy import avoids cycle with xq.forge.pipeline
+
+        if beam is None:
+            beam = int(os.environ.get("XQ_CPU_BEAM", "32"))
+        if ggml_type in VXQ_ALL_TIER_IDS:
+            family_id, family_name, tier_idx = 0, "VXQ", int(ggml_type) - 80
+        elif ggml_type in ATXQ_ALL_TIER_IDS:
+            family_id, family_name, tier_idx = 1, "ATXQ", int(ggml_type) - 96
+        else:
+            raise ValueError(f"Expected VXQ (80..92) or ATXQ (96..108) type, got {ggml_type}")
+        x = np.ascontiguousarray(arr_f32, dtype=np.float32)
+        if x.ndim < 2 or (x.shape[-1] % 128) != 0:
+            raise ValueError(f"XQ {family_name} requires ndim>=2 and K%128==0, got shape {x.shape}")
+        m_rows = int(math.prod(x.shape[:-1]))
+        k_cols = int(x.shape[-1])
+        x2d = x.reshape(m_rows, k_cols)
+        n_blocks = m_rows * (k_cols // 128)
+        bb = TIER_META[ggml_type][2]
+
+        if self._lib is not None and self._has_xq_api:
+            out = np.empty(n_blocks * bb, dtype=np.uint8)
+            rc = self._lib.xq_encode_trellis_cuda(
+                x2d.ctypes.data, m_rows, k_cols, tier_idx, family_id,
+                xq_codecs.SCALE_BLK128_F16, None, 128, out.ctypes.data,
+            )
+            if rc != 0:
+                raise RuntimeError(f"xq_encode_trellis_cuda failed with rc={rc}")
+            # Estimate SQNR cleanly on a small row sample (or exact for small tensors):
+            sample_m = min(m_rows, 8)
+            sample_blob = out[: sample_m * (k_cols // 128) * bb].tobytes()
+            rec = xq_codecs.decode_trellis_matrix(
+                sample_blob, sample_m, k_cols, tier_idx,
+                family=family_name, scale_mode=xq_codecs.SCALE_BLK128_F16, rot_in=128,
+            )
+            sig = float(np.sum(x2d[:sample_m].astype(np.float64) ** 2))
+            err = float(np.sum((x2d[:sample_m].astype(np.float64) - rec.astype(np.float64)) ** 2))
+            sqnr_db = (10.0 * math.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+            return out.tobytes(), float(sqnr_db)
+
+        blob, _ = xq_codecs.encode_trellis_matrix(
+            x2d, tier_idx, family=family_name, scale_mode=xq_codecs.SCALE_BLK128_F16, rot_in=128, beam=beam
+        )
+        rec = xq_codecs.decode_trellis_matrix(
+            blob, m_rows, k_cols, tier_idx, family=family_name, scale_mode=xq_codecs.SCALE_BLK128_F16, rot_in=128
+        )
+        sig = float(np.sum(x2d.astype(np.float64) ** 2))
+        err = float(np.sum((x2d.astype(np.float64) - rec.astype(np.float64)) ** 2))
+        sqnr_db = (10.0 * math.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+        return bytes(blob), float(sqnr_db)
+
     def encode_vtq_f32(self, arr_f32: np.ndarray, vtq_type: int) -> tuple[bytes, float]:
+        if vtq_type in VXQ_ALL_TIER_IDS or vtq_type in ATXQ_ALL_TIER_IDS:
+            return self.encode_xq_trellis_f32(arr_f32, vtq_type)
         if vtq_type not in VTQ_TIER_IDS:
-            raise ValueError(f"Expected VTQ type in 64..69, got {vtq_type}")
+            raise ValueError(f"Expected VTQ (64..69), VXQ (80..92), or ATXQ (96..108) type, got {vtq_type}")
         x = np.ascontiguousarray(arr_f32, dtype=np.float32)
         if x.ndim < 2 or (x.shape[-1] % 128) != 0:
             raise ValueError(f"VTQ requires ndim>=2 and K%128==0, got shape {x.shape}")
@@ -1107,7 +1177,7 @@ class VTQEncoderBackend:
         n_blocks = m_rows * (k_cols // 128)
         bb = TIER_META[vtq_type][2]
 
-        if self._lib is not None:
+        if self._lib is not None and self._has_vtq_api:
             out = np.empty(n_blocks * bb, dtype=np.uint8)
             sqnr = ctypes.c_double(0.0)
             rc = self._lib.vtq128_encode_f32(
@@ -1127,8 +1197,8 @@ class VTQEncoderBackend:
     def encode_vtq_mxfp4(
         self, packed_u8: np.ndarray, scales_u8: np.ndarray, vtq_type: int
     ) -> tuple[bytes, float]:
-        if vtq_type not in VTQ_TIER_IDS:
-            raise ValueError(f"Expected VTQ type in 64..69, got {vtq_type}")
+        if vtq_type not in STREAM_TRELLIS_TIER_IDS:
+            raise ValueError(f"Expected VTQ/VXQ/ATXQ tier id, got {vtq_type}")
         p = np.ascontiguousarray(
             packed_u8.view(np.uint8) if packed_u8.dtype == np.int8 else packed_u8,
             dtype=np.uint8,
@@ -1144,7 +1214,7 @@ class VTQEncoderBackend:
             raise ValueError(
                 f"MXFP4 scales shape {s.shape} != expected {expected_sc_shape} for packed shape {p.shape}"
             )
-        if self._lib is not None and hasattr(self._lib, "vtq128_encode_mxfp4"):
+        if vtq_type in VTQ_TIER_IDS and self._lib is not None and self._has_vtq_api and hasattr(self._lib, "vtq128_encode_mxfp4"):
             n_blocks = int(math.prod(p.shape[:-1])) * (k_cols // 128)
             bb = TIER_META[vtq_type][2]
             out = np.empty(n_blocks * bb, dtype=np.uint8)
@@ -1159,7 +1229,7 @@ class VTQEncoderBackend:
         return self.encode_vtq_f32(dequant_mxfp4_to_f32(p, s), vtq_type)
 
     def encode_tensor(self, arr: np.ndarray, ggml_type: int) -> tuple[bytes, float]:
-        """Encode array into target GGUF dtype (`F32`, `F16`, `BF16`, `I32`, `Q8_0`, `VTQ_T2..T5`)."""
+        """Encode array into target GGUF dtype (`F32`, `F16`, `BF16`, `I32`, `Q8_0`, `VTQ`, `VXQ`, `ATXQ`)."""
         if ggml_type == GGML_TYPE_I32:
             return np.ascontiguousarray(arr, dtype="<i4").tobytes(), 99.0
         if ggml_type == GGML_TYPE_F32:
@@ -1170,6 +1240,6 @@ class VTQEncoderBackend:
             return f32_to_bf16_u16(arr).astype("<u2").tobytes(), 55.0
         if ggml_type == GGML_TYPE_Q8_0:
             return quantize_q8_0(arr)
-        if ggml_type in VTQ_TIER_IDS:
+        if ggml_type in STREAM_TRELLIS_TIER_IDS:
             return self.encode_vtq_f32(arr, ggml_type)
         raise ValueError(f"Unsupported target ggml_type={ggml_type} ({ggml_type_name(ggml_type)})")

@@ -13,6 +13,7 @@ import numpy as np
 from .codecs import TRELLIS_TIERS, TXQ_TIERS, dump_cross_lang_vectors, run_self_test
 from .manifest import XQManifest, XQTensorEntry
 from .forge import (
+    DENSE_RECIPES,
     E2EHealConfig,
     LayerCandidate,
     allocate_mixed_precision_budget,
@@ -24,6 +25,14 @@ from .forge import (
     heal_row_scales_hessian,
     heal_row_scales_kl_logits,
     heal_row_scales_mse,
+    quantize_hf_dense_model,
+    quantize_hf_moe_streaming,
+)
+from .recommend import (
+    MODEL_PRESETS,
+    SILICON_ATLAS_40GPU,
+    format_recommendation,
+    recommend_recipe,
 )
 
 
@@ -193,17 +202,169 @@ def _inspect_arch(arch: str, hbm_bw_gbps: int, tier: str = "datacenter") -> int:
     return 0
 
 
+def _cmd_recommend(argv: list[str]) -> int:
+    import json
+    rp = argparse.ArgumentParser(
+        prog="xq recommend",
+        description="XQ v4.0 40-GPU Real-Silicon Atlas Auto-Recipe & XQ-KV Recommender",
+    )
+    rp.add_argument("--gpu", default="", help="GPU name or SM arch (e.g. 'v100', '3060', '4090', '5090', 'pro 6000', 'h100', 'b200', 'b300')")
+    rp.add_argument("--model-preset", default="", help=f"Built-in model preset ({', '.join(sorted(MODEL_PRESETS))})")
+    rp.add_argument("--params-b", type=float, default=None, help="Custom model size in billions of parameters (if --model-preset omitted)")
+    rp.add_argument("--n-layers", type=int, default=36, help="Custom transformer layer count")
+    rp.add_argument("--n-head-kv", type=int, default=8, help="Custom KV head count")
+    rp.add_argument("--head-dim", type=int, default=128, help="Custom attention head_dim")
+    rp.add_argument("--moe", action="store_true", help="Custom model is Mixture-of-Experts")
+    rp.add_argument("--ctx", type=int, default=8192, help="Target sequence context length (default: 8192)")
+    rp.add_argument("--num-gpus", type=int, default=1, help="Number of identical GPUs (default: 1)")
+    rp.add_argument("--workload", choices=("balanced", "longctx", "ultra-compact"), default="balanced", help="Optimization target")
+    rp.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    rp.add_argument("--list-gpus", action="store_true", help="List all 40 measured GPUs in the Silicon Atlas")
+    rp.add_argument("--list-presets", action="store_true", help="List all built-in model presets")
+    ra = rp.parse_args(argv)
+
+    if ra.list_gpus:
+        print(f"{'GPU Name':46s} {'SM':7s} {'Seg':8s} {'SMs':>4s} {'VRAM':>6s} {'L2':>7s} {'ReadGB/s':>8s}")
+        for g in SILICON_ATLAS_40GPU:
+            print(f"{g.name:46s} {g.sm_arch:7s} {g.segment:8s} {g.sm_count:4d} {g.vram_gb:5.1f}G {g.l2_mib:6.2f}M {g.dram_read_gbs:8.1f}")
+        return 0
+    if ra.list_presets:
+        for k, mp in sorted(MODEL_PRESETS.items()):
+            print(f"{k:18s} | {mp.label:48s} | {mp.params_b:6.2f}B | {mp.n_layers:2d}L | D={mp.head_dim}")
+        return 0
+    if not ra.gpu:
+        rp.error("--gpu is required (or pass --list-gpus / --list-presets)")
+
+    rec = recommend_recipe(
+        ra.gpu,
+        model_preset=ra.model_preset or None,
+        params_b=ra.params_b,
+        n_layers=ra.n_layers,
+        n_head_kv=ra.n_head_kv,
+        head_dim=ra.head_dim,
+        is_moe=bool(ra.moe),
+        ctx=ra.ctx,
+        num_gpus=ra.num_gpus,
+        workload=ra.workload,
+    )
+    if ra.json:
+        print(json.dumps(rec.to_dict(), indent=2))
+    else:
+        print(format_recommendation(rec))
+    return 0
+
+
+def _cmd_quantize(argv: list[str]) -> int:
+    qp = argparse.ArgumentParser(
+        prog="xq quantize",
+        description="XQ-Forge v4.0 One-Click HF Safetensors -> Production CUDAXceed GGUF v3 Quantizer",
+    )
+    qp.add_argument("hf_dir", nargs="?", default="", help="HuggingFace checkpoint directory (config.json + *.safetensors)")
+    qp.add_argument("-o", "--output", default="", help="Output GGUF file (dense) or output directory (moe-stream)")
+    qp.add_argument("--mode", choices=("dense", "moe-stream"), default="dense", help="Quantization pipeline mode")
+    qp.add_argument("--recipe", default="v4_b2", choices=sorted(DENSE_RECIPES.keys()), help="Dense XQ-Forge v4.0 recipe (default: v4_b2)")
+    qp.add_argument("--target-bpw", type=float, default=None, help="Target body BPW for mixed recipes (e.g. 2.25 for v4_b2, 2.125 for v4_c2)")
+    qp.add_argument("--lmhead", default="auto", choices=("auto", "vxq4f", "atxq4f", "txq4", "q8_0", "none"), help="LMHead quantization mode")
+    qp.add_argument("--embd-dtype", default="q8_0", choices=("q8_0", "f16", "bf16", "f32"), help="Token embedding GGUF dtype (default: q8_0)")
+    qp.add_argument("--lib", default="", help="Path to libxq_enc.so / xq_enc.dll (or libvtq_enc.so in moe-stream)")
+    qp.add_argument("--gpus", default="0", help="Comma-separated CUDA GPU IDs (e.g. '0' or '0,1' for dual-GPU)")
+    qp.add_argument("--data-free", action="store_true", help="Run zero-PyTorch streaming data-free dense encoder")
+    qp.add_argument("--calib-tokens-npz", default="", help="Optional pre-tokenized multi-domain calibration .npz")
+    qp.add_argument("--calib-npz-key", default="calib_multi", help="Array key inside --calib-tokens-npz")
+    qp.add_argument("--calib-text-file", default="", help="Optional UTF-8 text file for calibration")
+    qp.add_argument("--calib-chunks", type=int, default=64, help="Calibration chunks (default: 64)")
+    qp.add_argument("--calib-seq-len", type=int, default=512, help="Calibration sequence length (default: 512)")
+    qp.add_argument("--asym-alpha", type=float, default=0.25, help="Asymmetric GPTAQ teacher-student damping alpha (default: 0.25)")
+    qp.add_argument("--bcd-sweeps", type=int, default=1, help="Fixed-RH monotonic BCD sweeps (default: 1)")
+    qp.add_argument("--lookahead", type=int, default=6, choices=(4, 6), help="XQ-Forge v4 causal Viterbi lookahead (default: 6)")
+    qp.add_argument("--e2e-heal-steps", type=int, default=0, help="Optional Proximal E2E Forward-KL healing steps (default: 0)")
+    qp.add_argument("--prox-lambda", type=float, default=5e-3, help="E2E healing proximal L2 anchor (default: 5e-3)")
+    qp.add_argument("--fisher-profile", default="", help="Optional precomputed Fisher profile .pt")
+    qp.add_argument("--save-ckpt", default="", help="Optional path to save quantized PyTorch checkpoint")
+    qp.add_argument("--no-auto-build-lib", action="store_true", help="Disable auto-compiling libxq_enc.so when --lib is omitted")
+    qp.add_argument("--beam", type=int, default=32, help="Beam width for CPU pure-NumPy data-free fallback")
+    # MoE streaming flags:
+    qp.add_argument("--arch", default="auto", help="MoE architecture adapter (moe-stream mode)")
+    qp.add_argument("--tier", default="VXQ_T2", help="Fixed tier in moe-stream mode (e.g. VXQ_T2, ATXQ_T4F, VTQ_T4)")
+    qp.add_argument("--family", default="vxq", choices=("vxq", "atxq", "vtq"), help="Trellis family for --auto-mixed-bpw in moe-stream mode")
+    qp.add_argument("--auto-mixed-bpw", action="store_true", help="Enable sensitivity-aware mixed allocator in moe-stream mode")
+    qp.add_argument("--target-gb", type=float, default=None, help="Target total GB in moe-stream --auto-mixed-bpw mode")
+    qp.add_argument("--dense-q8", action="store_true", help="Keep non-MoE dense layers at Q8_0 in moe-stream mode")
+    qp.add_argument("--force", action="store_true", help="Overwrite existing output directory in moe-stream mode")
+    qp.add_argument("--list-recipes", action="store_true", help="Print all built-in dense XQ-Forge v4.0 recipes")
+    qa = qp.parse_args(argv)
+
+    if qa.list_recipes:
+        for k, r in sorted(DENSE_RECIPES.items()):
+            print(f"{k:12s} | fam={r.family:4s} | bpw={r.default_bpw:5.3f} | lmh={r.default_lmhead:6s} | {r.description}")
+        return 0
+    if not qa.hf_dir or not qa.output:
+        qp.error("Both hf_dir and -o/--output are required (or pass --list-recipes)")
+
+    gpu_ids = [int(x.strip()) for x in qa.gpus.split(",") if x.strip()]
+    if qa.mode == "moe-stream":
+        quantize_hf_moe_streaming(
+            qa.hf_dir,
+            qa.output,
+            arch=qa.arch,
+            tier=qa.tier,
+            family=qa.family,
+            auto_mixed_bpw=bool(qa.auto_mixed_bpw),
+            target_bpw=qa.target_bpw,
+            target_gb=qa.target_gb,
+            dense_q8=bool(qa.dense_q8),
+            lib_path=qa.lib or None,
+            gpus=gpu_ids,
+            force=bool(qa.force),
+        )
+        return 0
+
+    quantize_hf_dense_model(
+        qa.hf_dir,
+        qa.output,
+        recipe=qa.recipe,
+        target_bpw=qa.target_bpw,
+        lmhead=qa.lmhead,
+        embd_dtype=qa.embd_dtype,
+        lib_path=qa.lib or None,
+        gpus=gpu_ids,
+        data_free=bool(qa.data_free),
+        calib_tokens_npz=qa.calib_tokens_npz or None,
+        calib_npz_key=qa.calib_npz_key,
+        calib_text_file=qa.calib_text_file or None,
+        calib_chunks=qa.calib_chunks,
+        calib_seq_len=qa.calib_seq_len,
+        asym_alpha=qa.asym_alpha,
+        bcd_sweeps=qa.bcd_sweeps,
+        lookahead=qa.lookahead,
+        e2e_heal_steps=qa.e2e_heal_steps,
+        prox_lambda=qa.prox_lambda,
+        fisher_profile_path=qa.fisher_profile or None,
+        save_ckpt_path=qa.save_ckpt or None,
+        auto_build_lib=not bool(qa.no_auto_build_lib),
+        beam=qa.beam,
+    )
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args_in = sys.argv[1:] if argv is None else list(argv)
+    if args_in and args_in[0] == "recommend":
+        return _cmd_recommend(args_in[1:])
+    if args_in and args_in[0] == "quantize":
+        return _cmd_quantize(args_in[1:])
     if args_in and args_in[0] == "inspect":
-        ip = argparse.ArgumentParser(prog="xq inspect", description="Inspect XQ v2.2 40-GPU Silicon Atlas dispatch & roofline policy")
+        ip = argparse.ArgumentParser(prog="xq inspect", description="Inspect XQ v4.0 40-GPU Silicon Atlas dispatch & roofline policy")
         ip.add_argument("--arch", required=True, help="CUDA SM target (e.g. sm_70, sm_86, sm_89, sm_90a, sm_100a, sm_103a, sm_120a)")
         ip.add_argument("--hbm-bw-gbps", type=int, default=0, help="HBM bandwidth in GB/s (e.g. 4679 for H200)")
         ip.add_argument("--tier", choices=("datacenter", "workstation", "consumer"), default="datacenter", help="Silicon product tier")
         ia = ip.parse_args(args_in[1:])
         return _inspect_arch(ia.arch, ia.hbm_bw_gbps, ia.tier)
 
-    ap = argparse.ArgumentParser(prog="xq", description="XQ v2.2 Architecture-Specialized Quantization Toolkit")
+    ap = argparse.ArgumentParser(
+        prog="xq",
+        description="XQ v4.0 Architecture-Specialized Quantization Toolkit (subcommands: recommend, quantize, inspect)",
+    )
     ap.add_argument("--self-test", action="store_true", help="Run full XQ codecs + TXQ + XQ-Forge v2 self-test")
     ap.add_argument("--dump-test-vectors", metavar="PATH", help="Dump cross-language binary vectors for C++ verification")
     ap.add_argument("--list-tiers", action="store_true", help="Print normative 13-tier VXQ/ATXQ + 6-tier TXQ tables")

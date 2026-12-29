@@ -197,6 +197,15 @@ Calibrated and healed (`200` steps for v3, `240` steps for v4; Proximal Forward-
 | `B10` 72-Block Fused Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH (v3) | `2.740 GiB` | `196.48 tok/s` | `964.12 / 1,130.07 tok/s` (`20.0 ms`) | `3,737.7 / 2,634.9 / 1,892.1 tok/s` |
 | `B9` Mixed-`TXQ` `2.125` + `VXQ_T4F` LMH (v3) | `2.639 GiB` | `145.49 tok/s` | `799.63 / 850.68 tok/s` | `3,607.5 / 2,563.2 tok/s` (`4K / 16K`) |
 
+#### E. Multi-Model Generalization (`Qwen3-14B` `2.250 bpw`, `4.611 GiB`) & Real Downstream / `300/300` `4K–32K` NIAH
+
+- **`Qwen3-14B` `V4_B2 HEAL-1` (`160` decoupled groups, `2.250 bpw`, `4.611 GiB`, `VXQ_T4F` LMHead, `160`-step Proximal E2E Forward-KL `+0 B`)**:
+  - **0%-Overlap 4-Split Full-Vocab OOD (`8,176` scored tok/split vs. `BF16`)**: `wt_test` `12.8172 → 12.0372` (`KL -16.6%`), `ood_code` `4.7203 → 4.2964` (`KL -14.1%`), `ood_en` `9.4365 → 9.0986` (`KL -11.0%`), `ood_ko` `9.5687 → 9.5322` (`+0.218` vs. `BF16 9.3144`, `KL -9.0%`); 3-split OOD-AVG `KL 0.21718 → 0.19054` (`-12.3%`), `Top-1 84.70% → 85.34%`.
+  - **Live Runtime (`CUDAXceed`, `T=0.0`, Best-of-3)**: `1× V100` `M=1` **`125.81 / 125.27 tok/s`** (EN/KO), `32K` prefill **`1,184.3`** (`XQ-KV3`) / **`1,184.4`** (`XQ-KV2`, `99.4%` of `FP16 1,191.7`), `C=16 ctx=4096` `XQ-KV2` **`460.91 / 644.37 tok/s`** (`5.88 GiB` vs. `FP16 14.28 GiB`); `2× V100 NV2 TP=2` `M=1` **`176.59 / 175.43 tok/s`**, `32K` prefill **`2,232.9`** (`XQ-KV3`, `99.5%` FP16), `13.7K / 27.5K` decode `XQ-KV3` **`80.43 / 52.83`** & `XQ-KV2` **`85.41 / 57.35 tok/s`** (`5.40× / 6.91×` vs. TP=2 FP16); consumer `1× RTX 3060 12GB` (`5.16 GiB` Win11 WDDM guard) runs **`32K` context 100% Full-VRAM (`4.90 / 5.16 GiB`) under `XQ-KV2` at `1,072.2 / 851.6 / 656.9 tok/s`** (`FP16` OOM, `INT8` spills `60.5%` FFN).
+- **Real Downstream & `4K–32K` NIAH (`T=0.0`, `/no_think`, `1× V100`, `15` `Qwen3-8B`/`14B` weight × KV configs = `300 / 300 = 100.0%` NIAH)**:
+  - `Qwen3-14B V4_B2 HEAL-1` (`4.611 GiB`): `FP16` **HumanEval `121/164 (73.78%)`** · **GSM8K `172/200 (86.0%)`** · **ARC-C `209/250 (83.6%)`** · **NIAH `20/20`**; **`XQ-KV3`** (`4.34×`↓) **HumanEval `116/164 (70.73%)`** · **GSM8K `172/200 (86.0%)`** · **ARC-C `213/250 (85.2%)`** · **NIAH `20/20`**; **`XQ-KV2`** (`5.95×`↓) **NIAH `20/20`**.
+  - `Qwen3-8B` (`Q8_0` Teacher `73.2% / 90.5% / 88.4%`): `TXQ 2.125 bpw` (`2.70 GiB`) `65.9% / 87.0% / 79.2%` (`NIAH 20/20`); `VXQ 2.25 bpw` (`2.80 GiB`) `65.2% / 80.0% / 77.6%` (`65.9%` HumanEval under `XQ-KV3`; `NIAH 20/20` across `FP16/XQ-KV4/XQ-KV3/XQ-KV2`).
+
 ---
 
 ## 4. Build & Quick Start
@@ -231,6 +240,22 @@ PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
 PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier workstation
 PYTHONPATH=python python3 -m xq inspect --arch sm_103a
 PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
+
+# 40-GPU Silicon Atlas auto-recipe & XQ-KV v2 recommender
+PYTHONPATH=python python3 -m xq recommend --gpu "RTX 3060" --model-preset qwen3-14b --ctx 32768
+PYTHONPATH=python python3 -m xq recommend --gpu "V100" --model-preset qwen3-8b --ctx 16384 --num-gpus 2
+PYTHONPATH=python python3 -m xq recommend --list-gpus
+
+# One-click XQ-Forge v4.0 HF safetensors -> CUDAXceed GGUF v3 quantizer (Dense & 1-layer streaming MoE)
+PYTHONPATH=python python3 -m xq quantize --list-recipes
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-dense -o model-v4b2.gguf \
+  --mode dense --recipe v4_b2 --target-bpw 2.25 --e2e-heal-steps 160 --gpus 0,1
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-dense -o model-df.gguf \
+  --mode dense --recipe v4_a2 --data-free
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-moe -o ./out-moe-vxq \
+  --mode moe-stream --tier VXQ_T2 --dense-q8 --gpus 0,1,2,3
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-moe -o ./out-moe-mixed \
+  --mode moe-stream --auto-mixed-bpw --family vxq --target-bpw 3.4 --gpus 0,1,2,3
 ```
 
 ### Legacy VTQ 1.1 Direct HF Converter, `--auto-mixed-bpw`, & Streaming GGUF Converter
@@ -299,8 +324,9 @@ xq/
 │   ├── xq/
 │   │   ├── codecs.py        # Bit-exact Python/NumPy reference codecs (VXQ/ATXQ/TXQ/BXQ-MXFP4/XQ-KV v2)
 │   │   ├── manifest.py      # Portable `xq_manifest.json` schema & I/O
-│   │   ├── cli.py           # `python -m xq` CLI with 40-GPU Silicon Atlas `--tier` inspection
-│   │   └── forge/           # Curvature, GPTAQ, BCD, PV-XQ v4, SwiGLU transforms, 144-group allocator, healing
+│   │   ├── recommend.py     # 40-GPU Real-Silicon Atlas auto-recipe & XQ-KV v2 recommender (`xq recommend`)
+│   │   ├── cli.py           # `python -m xq` CLI (`recommend`, `quantize`, `inspect`, `--self-test`)
+│   │   └── forge/           # Curvature, GPTAQ, BCD, PV-XQ v4, SwiGLU transforms, 144-group allocator, healing, & one-click `pipeline.py`
 │   ├── vtq_codec.py         # Legacy VTQ 1.0/1.1 Python reference codec
 │   └── vtq_mixed_alloc.py   # VTQ 1.1 sensitivity-aware mixed-precision auto-allocator (`--auto-mixed-bpw`)
 ├── tools/

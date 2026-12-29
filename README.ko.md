@@ -197,6 +197,15 @@
 | `B10` 72-블록 융합 Mixed-`VXQ` `2.25` + `VXQ_T4F` LMH (v3) | `2.740 GiB` | `196.48 tok/s` | `964.12 / 1,130.07 tok/s` (`20.0 ms`) | `3,737.7 / 2,634.9 / 1,892.1 tok/s` |
 | `B9` Mixed-`TXQ` `2.125` + `VXQ_T4F` LMH (v3) | `2.639 GiB` | `145.49 tok/s` | `799.63 / 850.68 tok/s` | `3,607.5 / 2,563.2 tok/s` (`4K / 16K`) |
 
+#### E. 멀티-모델 일반화 (`Qwen3-14B` `2.250 bpw`, `4.611 GiB`) 및 실전 Downstream / `300/300` `4K–32K` NIAH
+
+- **`Qwen3-14B` `V4_B2 HEAL-1` (`160` 디커플링 그룹, `2.250 bpw`, `4.611 GiB`, `VXQ_T4F` LMHead, `160`스텝 Proximal E2E Forward-KL `+0 B`)**:
+  - **0%-Overlap 4-Split 전 어휘 OOD (스플릿당 `8,176` 채점 토큰, `BF16` 대비)**: `wt_test` `12.8172 → 12.0372` (`KL -16.6%`), `ood_code` `4.7203 → 4.2964` (`KL -14.1%`), `ood_en` `9.4365 → 9.0986` (`KL -11.0%`), `ood_ko` `9.5687 → 9.5322` (`BF16 9.3144` 대비 `+0.218`, `KL -9.0%`); 3-Split OOD 평균 `KL 0.21718 → 0.19054` (`-12.3%`), `Top-1 84.70% → 85.34%`.
+  - **실물 런타임 (`CUDAXceed`, `T=0.0`, Best-of-3)**: `1× V100` `M=1` **`125.81 / 125.27 tok/s`** (EN/KO), `32K` 프리필 **`1,184.3`** (`XQ-KV3`) / **`1,184.4`** (`XQ-KV2`, `FP16 1,191.7`의 `99.4%`), `C=16 ctx=4096` `XQ-KV2` **`460.91 / 644.37 tok/s`** (`5.88 GiB` vs. `FP16 14.28 GiB`); `2× V100 NV2 TP=2` `M=1` **`176.59 / 175.43 tok/s`**, `32K` 프리필 **`2,232.9`** (`XQ-KV3`, FP16의 `99.5%`), `13.7K / 27.5K` 디코드 `XQ-KV3` **`80.43 / 52.83`** & `XQ-KV2` **`85.41 / 57.35 tok/s`** (`TP=2 FP16` 대비 `5.40× / 6.91×`); 소비자 `1× RTX 3060 12GB` (`5.16 GiB` Win11 WDDM 가드)에서 **`XQ-KV2`로 `32K` 컨텍스트 100% Full-VRAM (`4.90 / 5.16 GiB`, `1,072.2 / 851.6 / 656.9 tok/s`)** 실행(`FP16` OOM, `INT8` FFN `60.5%` CPU 스필).
+- **실전 Downstream 및 `4K–32K` NIAH (`T=0.0`, `/no_think`, `1× V100`, `15`개 `Qwen3-8B`/`14B` 가중치 × KV 조합 = `300 / 300 = 100.0%` NIAH)**:
+  - `Qwen3-14B V4_B2 HEAL-1` (`4.611 GiB`): `FP16` **HumanEval `121/164 (73.78%)`** · **GSM8K `172/200 (86.0%)`** · **ARC-C `209/250 (83.6%)`** · **NIAH `20/20`**; **`XQ-KV3`** (`4.34×`↓) **HumanEval `116/164 (70.73%)`** · **GSM8K `172/200 (86.0%)`** · **ARC-C `213/250 (85.2%)`** · **NIAH `20/20`**; **`XQ-KV2`** (`5.95×`↓) **NIAH `20/20`**.
+  - `Qwen3-8B` (`Q8_0` 교사 `73.2% / 90.5% / 88.4%`): `TXQ 2.125 bpw` (`2.70 GiB`) `65.9% / 87.0% / 79.2%` (`NIAH 20/20`); `VXQ 2.25 bpw` (`2.80 GiB`) `65.2% / 80.0% / 77.6%` (`XQ-KV3` HumanEval `65.9%`; `FP16/XQ-KV4/XQ-KV3/XQ-KV2` 전원 `NIAH 20/20`).
+
 ---
 
 ## 4. 빌드 및 빠른 시작
@@ -231,6 +240,22 @@ PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier consumer
 PYTHONPATH=python python3 -m xq inspect --arch sm_120a --tier workstation
 PYTHONPATH=python python3 -m xq inspect --arch sm_103a
 PYTHONPATH=python python3 -m xq inspect --arch sm_90a --hbm-bw-gbps 4800
+
+# 40-GPU 실리콘 아틀라스 자동 레시피 및 XQ-KV v2 추천기
+PYTHONPATH=python python3 -m xq recommend --gpu "RTX 3060" --model-preset qwen3-14b --ctx 32768
+PYTHONPATH=python python3 -m xq recommend --gpu "V100" --model-preset qwen3-8b --ctx 16384 --num-gpus 2
+PYTHONPATH=python python3 -m xq recommend --list-gpus
+
+# 원클릭 XQ-Forge v4.0 HF safetensors -> CUDAXceed GGUF v3 양자화 (Dense 및 1-레이어 스트리밍 MoE)
+PYTHONPATH=python python3 -m xq quantize --list-recipes
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-dense -o model-v4b2.gguf \
+  --mode dense --recipe v4_b2 --target-bpw 2.25 --e2e-heal-steps 160 --gpus 0,1
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-dense -o model-df.gguf \
+  --mode dense --recipe v4_a2 --data-free
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-moe -o ./out-moe-vxq \
+  --mode moe-stream --tier VXQ_T2 --dense-q8 --gpus 0,1,2,3
+PYTHONPATH=python python3 -m xq quantize /path/to/hf-moe -o ./out-moe-mixed \
+  --mode moe-stream --auto-mixed-bpw --family vxq --target-bpw 3.4 --gpus 0,1,2,3
 ```
 
 ### 레거시 VTQ 1.1 직접 HF 변환기, `--auto-mixed-bpw` 및 스트리밍 GGUF 변환기
@@ -299,8 +324,9 @@ xq/
 │   ├── xq/
 │   │   ├── codecs.py        # 비트 완전 일치 Python/NumPy 레퍼런스 코덱 (VXQ/ATXQ/TXQ/BXQ-MXFP4/XQ-KV v2)
 │   │   ├── manifest.py      # 이식형 `xq_manifest.json` 스키마 및 입출력
-│   │   ├── cli.py           # 40-GPU 실리콘 아틀라스 `--tier` 지원 `python -m xq` CLI
-│   │   └── forge/           # 곡률, GPTAQ, BCD, PV-XQ v4, SwiGLU 변환, 144-그룹 할당기, 힐링
+│   │   ├── recommend.py     # 40-GPU 실리콘 아틀라스 자동 레시피 및 XQ-KV v2 추천기 (`xq recommend`)
+│   │   ├── cli.py           # `python -m xq` CLI (`recommend`, `quantize`, `inspect`, `--self-test`)
+│   │   └── forge/           # 곡률, GPTAQ, BCD, PV-XQ v4, SwiGLU 변환, 144-그룹 할당기, 힐링, 원클릭 `pipeline.py`
 │   ├── vtq_codec.py         # 레거시 VTQ 1.0/1.1 Python 레퍼런스 코덱
 │   └── vtq_mixed_alloc.py   # VTQ 1.1 민감도 기반 혼합 정밀도 자동 할당기 (`--auto-mixed-bpw`)
 ├── tools/

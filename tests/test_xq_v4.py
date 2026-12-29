@@ -243,6 +243,204 @@ class TestXqV4(unittest.TestCase):
             self.assertEqual(sel[p + "attn_q"].tier_name, sel[p + "attn_v"].tier_name)
             self.assertEqual(sel[p + "ffn_gate"].tier_name, sel[p + "ffn_up"].tier_name)
 
+    def test_recommend_40gpu_silicon_atlas_and_laws(self) -> None:
+        from xq.recommend import MODEL_PRESETS, SILICON_ATLAS_40GPU, recommend_recipe, resolve_gpu
+        from xq.forge import DENSE_RECIPES
+
+        self.assertEqual(len(SILICON_ATLAS_40GPU), 40)
+        # Every one of the 40 real-silicon GPUs resolves cleanly and produces a valid recommendation:
+        for g in SILICON_ATLAS_40GPU:
+            self.assertEqual(resolve_gpu(g.name), g)
+            rec = recommend_recipe(g.name, model_preset="qwen3-8b", ctx=8192)
+            self.assertGreater(rec.total_vram_gib, 0.0)
+            self.assertIn("--kv-mode", rec.run_cmd)
+            if rec.quantize_cmd.startswith("python -m xq quantize") and "--recipe " in rec.quantize_cmd:
+                r_tok = rec.quantize_cmd.split("--recipe ")[1].split()[0]
+                self.assertIn(r_tok, DENSE_RECIPES)
+
+        # Disambiguation checks (`3060` vs `3060 ti`, `5070` vs `5070 ti`):
+        self.assertEqual(resolve_gpu("3060").name, "NVIDIA GeForce RTX 3060")
+        self.assertEqual(resolve_gpu("3060 ti").name, "NVIDIA GeForce RTX 3060 Ti")
+        self.assertEqual(resolve_gpu("5070").name, "NVIDIA GeForce RTX 5070")
+        self.assertEqual(resolve_gpu("5070 ti").name, "NVIDIA GeForce RTX 5070 Ti")
+
+        # GeForce Blackwell sm_120a law: MXFP8 2.00x hack & NEVER FP6; RTX PRO WS allows 1.00x FP6:
+        rec_5090 = recommend_recipe("rtx 5090", model_preset="gemma4-31b", ctx=32768)
+        self.assertEqual(rec_5090.recipe_id, "bxq_mxfp8")
+        self.assertIn("2.00x", rec_5090.silicon_law_note)
+        rec_5080 = recommend_recipe("rtx 5080", model_preset="gemma4-31b", ctx=32768)
+        self.assertNotEqual(rec_5080.recipe_id, "bxq_fp6")
+        rec_pro4000 = recommend_recipe("pro 4000", model_preset="gemma4-31b", ctx=32768)
+        self.assertEqual(rec_pro4000.recipe_id, "bxq_fp6")
+        self.assertTrue(rec_pro4000.fits_full_vram)
+
+        # Gemma-4-12B D=256/512 longctx selects XQ-KV3 cleanly:
+        rec_g4 = recommend_recipe("v100", model_preset="gemma4-12b", ctx=32768, workload="longctx")
+        self.assertEqual(rec_g4.kv_mode, "xq3")
+        self.assertTrue(rec_g4.fits_full_vram)
+        self.assertEqual(len(MODEL_PRESETS), 9)
+
+    def test_quantize_dense_data_free_gguf_roundtrip(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from xq.codecs import SCALE_BLK128_F16, decode_trellis_matrix
+        from xq.forge import quantize_hf_dense_model
+
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from vtq_hf_common import read_gguf_file, read_gguf_tensor_bytes, write_safetensors
+
+        rng = np.random.default_rng(4006)
+        H, FFN, V, L = 128, 128, 16, 1
+        with tempfile.TemporaryDirectory() as td:
+            hf_dir = Path(td) / "tiny_qwen3"
+            hf_dir.mkdir()
+            cfg = {
+                "architectures": ["Qwen3ForCausalLM"],
+                "model_type": "qwen3",
+                "hidden_size": H,
+                "intermediate_size": FFN,
+                "num_hidden_layers": L,
+                "num_attention_heads": 1,
+                "num_key_value_heads": 1,
+                "head_dim": 128,
+                "vocab_size": V,
+                "max_position_embeddings": 2048,
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 1000000.0,
+                "tie_word_embeddings": False,
+            }
+            (hf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            tensors = {
+                "model.embed_tokens.weight": rng.standard_normal((V, H)).astype(np.float32),
+                "model.norm.weight": np.ones((H,), dtype=np.float32),
+                "lm_head.weight": rng.standard_normal((V, H)).astype(np.float32),
+            }
+            for l in range(L):
+                p = f"model.layers.{l}."
+                tensors[p + "input_layernorm.weight"] = np.ones((H,), dtype=np.float32)
+                tensors[p + "post_attention_layernorm.weight"] = np.ones((H,), dtype=np.float32)
+                tensors[p + "self_attn.q_norm.weight"] = np.ones((128,), dtype=np.float32)
+                tensors[p + "self_attn.k_norm.weight"] = np.ones((128,), dtype=np.float32)
+                tensors[p + "self_attn.q_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.k_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.v_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.o_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "mlp.gate_proj.weight"] = rng.standard_normal((FFN, H)).astype(np.float32)
+                tensors[p + "mlp.up_proj.weight"] = rng.standard_normal((FFN, H)).astype(np.float32)
+                tensors[p + "mlp.down_proj.weight"] = rng.standard_normal((H, FFN)).astype(np.float32)
+            write_safetensors(hf_dir / "model.safetensors", tensors)
+
+            out_gguf = Path(td) / "tiny_vxq.gguf"
+            man = quantize_hf_dense_model(hf_dir, out_gguf, recipe="v4_a2", data_free=True, beam=4, verbose=False)
+            self.assertTrue(out_gguf.is_file())
+            self.assertGreater(man["file_bytes"], 0)
+
+            parsed = read_gguf_file(out_gguf)
+            self.assertEqual(parsed["kvs"]["general.architecture"], "qwen3")
+            self.assertEqual(parsed["kvs"]["qwen3.block_count"], L)
+            self.assertEqual(parsed["kvs"]["qwen3.rope.is_neox"], 1)
+            self.assertEqual(parsed["tensors"]["blk.0.attn_q.weight"]["ggml_type"], 83)   # VXQ_T2
+            self.assertEqual(parsed["tensors"]["output.weight"]["ggml_type"], 92)          # VXQ_T4F
+            self.assertEqual(parsed["tensors"]["token_embd.weight"]["ggml_type"], 8)       # Q8_0
+
+            # Decode VXQ_T2 tensor directly from GGUF payload and verify SQNR:
+            raw_q = read_gguf_tensor_bytes(parsed, "blk.0.attn_q.weight")
+            rec_q = decode_trellis_matrix(raw_q, H, H, 3, family="VXQ", scale_mode=SCALE_BLK128_F16, rot_in=128)
+            orig_q = tensors["model.layers.0.self_attn.q_proj.weight"]
+            sq = 10.0 * math.log10(float(np.sum(orig_q ** 2)) / (float(np.sum((orig_q - rec_q) ** 2)) + 1e-30))
+            self.assertGreater(sq, 8.5)
+
+            # Also verify ATXQ_T4F recipe (`atxq_t4f` -> ID 108):
+            out_atxq = Path(td) / "tiny_atxq.gguf"
+            quantize_hf_dense_model(hf_dir, out_atxq, recipe="atxq_t4f", data_free=True, beam=4, verbose=False)
+            p_atxq = read_gguf_file(out_atxq)
+            self.assertEqual(p_atxq["tensors"]["blk.0.attn_q.weight"]["ggml_type"], 108)  # ATXQ_T4F
+
+    def test_quantize_moe_stream_native_vxq_and_atxq(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from xq.forge import quantize_hf_moe_streaming
+
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from vtq_hf_common import read_gguf_file, write_safetensors
+
+        rng = np.random.default_rng(4007)
+        H, E, E_FF, V = 128, 2, 128, 16
+        with tempfile.TemporaryDirectory() as td:
+            hf_dir = Path(td) / "tiny_gemma4_moe"
+            hf_dir.mkdir()
+            cfg = {
+                "architectures": ["Gemma4ForConditionalGeneration"],
+                "model_type": "gemma4",
+                "text_config": {
+                    "model_type": "gemma4_text",
+                    "hidden_size": H,
+                    "intermediate_size": 128,
+                    "moe_intermediate_size": E_FF,
+                    "num_experts": E,
+                    "top_k_experts": 1,
+                    "enable_moe_block": True,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 1,
+                    "num_key_value_heads": 1,
+                    "head_dim": 128,
+                    "global_head_dim": 128,
+                    "vocab_size": V,
+                    "layer_types": ["full_attention"],
+                },
+            }
+            (hf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            p = "model.language_model.layers.0."
+            tensors = {
+                "model.language_model.embed_tokens.weight": rng.standard_normal((V, H)).astype(np.float32),
+                "model.language_model.norm.weight": np.ones((H,), dtype=np.float32),
+                p + "input_layernorm.weight": np.ones((H,), dtype=np.float32),
+                p + "post_attention_layernorm.weight": np.ones((H,), dtype=np.float32),
+                p + "pre_feedforward_layernorm.weight": np.ones((H,), dtype=np.float32),
+                p + "post_feedforward_layernorm.weight": np.ones((H,), dtype=np.float32),
+                p + "self_attn.q_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                p + "self_attn.k_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                p + "self_attn.v_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                p + "self_attn.o_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                p + "mlp.gate_proj.weight": rng.standard_normal((128, H)).astype(np.float32),
+                p + "mlp.up_proj.weight": rng.standard_normal((128, H)).astype(np.float32),
+                p + "mlp.down_proj.weight": rng.standard_normal((H, 128)).astype(np.float32),
+                p + "router.proj.weight": rng.standard_normal((E, H)).astype(np.float32),
+                p + "experts.gate_up_proj": rng.standard_normal((E, 2 * E_FF, H)).astype(np.float32),
+                p + "experts.down_proj": rng.standard_normal((E, H, E_FF)).astype(np.float32),
+            }
+            write_safetensors(hf_dir / "model.safetensors", tensors)
+
+            import os
+            old_beam = os.environ.get("XQ_CPU_BEAM")
+            os.environ["XQ_CPU_BEAM"] = "4"
+            try:
+                out_vxq = Path(td) / "out_moe_vxq"
+                man_v = quantize_hf_moe_streaming(hf_dir, out_vxq, arch="gemma4", tier="VXQ_T2", verbose=False)
+                p_v = read_gguf_file(out_vxq / man_v["shards"][0])
+                self.assertEqual(p_v["tensors"]["blk.0.ffn_down_exps.weight"]["ggml_type"], 83)  # VXQ_T2
+
+                out_atxq = Path(td) / "out_moe_atxq_mixed"
+                man_a = quantize_hf_moe_streaming(
+                    hf_dir, out_atxq, arch="gemma4", family="atxq",
+                    auto_mixed_bpw=True, target_bpw=3.2, verbose=False,
+                )
+                p_a = read_gguf_file(out_atxq / man_a["shards"][0])
+                self.assertIn(p_a["tensors"]["blk.0.ffn_down_exps.weight"]["ggml_type"], range(96, 109))
+            finally:
+                if old_beam is None:
+                    os.environ.pop("XQ_CPU_BEAM", None)
+                else:
+                    os.environ["XQ_CPU_BEAM"] = old_beam
+
 
 if __name__ == "__main__":
     unittest.main()

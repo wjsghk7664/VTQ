@@ -62,6 +62,7 @@ from vtq_hf_common import (  # noqa: E402
     write_sharded_gguf,
 )
 from vtq_mixed_alloc import (  # noqa: E402
+    ATXQ_STREAM_TIER_IDS,
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
@@ -69,7 +70,9 @@ from vtq_mixed_alloc import (  # noqa: E402
     GGML_TYPE_Q8_0,
     GGML_TYPE_VTQ_T2,
     GGML_TYPE_VTQ_T5,
+    STREAM_TRELLIS_TIER_IDS,
     VTQ_TIER_IDS,
+    VXQ_STREAM_TIER_IDS,
     AllocUnit,
     MixedAllocationPlan,
     aggregate_expert_sensitivity,
@@ -1579,6 +1582,7 @@ def convert_hf_checkpoint_to_vtq(
     *,
     arch: str = "auto",
     tier: str = "5.1bpw",
+    family: str = "vtq",
     dense_q8: bool = False,
     auto_mixed_bpw: bool = False,
     target_bpw: float | None = None,
@@ -1725,12 +1729,18 @@ def convert_hf_checkpoint_to_vtq(
                             external_score=ext_s,
                         ))
                     sens = sum(sens_vals) / len(sens_vals)
-                    u_min = max(min_tiers_m, key=ggml_type_bpw) if min_tiers_m else GGML_TYPE_VTQ_T2
+                    fam_norm = family.strip().lower()
+                    fam_ladder = (
+                        VXQ_STREAM_TIER_IDS if fam_norm == "vxq"
+                        else (ATXQ_STREAM_TIER_IDS if fam_norm == "atxq" else VTQ_TIER_IDS)
+                    )
+                    u_min = max(min_tiers_m, key=ggml_type_bpw) if min_tiers_m else fam_ladder[0]
                     allowed = default_allowed_tiers_for_role(
                         role,
                         allow_q8_upgrade=allow_q8_upgrade,
                         min_tier=u_min,
-                        max_tier=GGML_TYPE_Q8_0 if allow_q8_upgrade else GGML_TYPE_VTQ_T5,
+                        max_tier=GGML_TYPE_Q8_0 if allow_q8_upgrade else fam_ladder[-1],
+                        family=fam_norm,
                     )
                 units.append(AllocUnit(
                     name=p.name,
@@ -1812,8 +1822,8 @@ def convert_hf_checkpoint_to_vtq(
                     target_dtypes[pair_members[p.name][1]] = dt
         else:
             default_vtq = resolve_tier_id(tier)
-            if default_vtq not in VTQ_TIER_IDS:
-                raise ValueError(f"--tier must resolve to a VTQ tier (64..69), got {tier!r}")
+            if default_vtq not in STREAM_TRELLIS_TIER_IDS:
+                raise ValueError(f"--tier must resolve to a VTQ (64..69), VXQ (80..92), or ATXQ (96..108) tier, got {tier!r}")
             for p in plans:
                 role, is_prot, prot_dt = classify_tensor_role(p.name, p.dims_gguf, is_int_tensor=p.is_int)
                 if p.force_protected:
@@ -1854,7 +1864,7 @@ def convert_hf_checkpoint_to_vtq(
             dt = int(rec["ggml_type"])
             arr = p.loader()
             blob, sqnr = backend.encode_tensor(arr, dt)
-            if dt in VTQ_TIER_IDS:
+            if dt in STREAM_TRELLIS_TIER_IDS:
                 vtq_sqnrs.append(sqnr)
             return blob
 
@@ -1929,7 +1939,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("--hf-dir", required=True, help="Directory containing config.json/params.json + *.safetensors")
     ap.add_argument("--out-dir", required=True, help="Output directory for GGUF shard(s) and vtq_manifest.json")
     ap.add_argument("--arch", default="auto", choices=["auto", *sorted(ADAPTERS.keys())], help="Model family (default: auto)")
-    ap.add_argument("--tier", default="5.1bpw", help="Fixed VTQ tier when --auto-mixed-bpw is not set (e.g. 5.1bpw, VTQ_T4)")
+    ap.add_argument("--tier", default="5.1bpw", help="Fixed VTQ/VXQ/ATXQ tier when --auto-mixed-bpw is not set (e.g. 5.1bpw, VTQ_T4, VXQ_T2, ATXQ_T4F)")
+    ap.add_argument("--family", default="vtq", choices=["vtq", "vxq", "atxq"], help="Trellis codec family for --auto-mixed-bpw (default: vtq)")
     ap.add_argument("--dense-q8", action="store_true", help="Keep non-MoE dense projections (attn/shared_ffn) at Q8_0 in fixed-tier mode")
     ap.add_argument("--auto-mixed-bpw", action="store_true", help="Enable sensitivity-aware mixed-precision bit-budget allocator")
     ap.add_argument("--target-bpw", type=float, default=None, help="Target overall BPW (with --auto-mixed-bpw)")
@@ -1949,6 +1960,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.out_dir,
         arch=args.arch,
         tier=args.tier,
+        family=args.family,
         dense_q8=bool(args.dense_q8),
         auto_mixed_bpw=bool(args.auto_mixed_bpw),
         target_bpw=args.target_bpw,

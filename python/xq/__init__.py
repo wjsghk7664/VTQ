@@ -51,6 +51,16 @@ from .codecs import (
     rot256_inv,
 )
 from .manifest import XQManifest, XQTensorEntry
+from .recommend import (
+    GpuSpec,
+    ModelPreset,
+    Recommendation,
+    SILICON_ATLAS_40GPU,
+    MODEL_PRESETS,
+    resolve_gpu,
+    recommend_recipe,
+    format_recommendation,
+)
 from . import forge
 
 __version__ = "4.0.0"
@@ -106,5 +116,13 @@ __all__ = [
     "rot256_inv",
     "XQManifest",
     "XQTensorEntry",
+    "GpuSpec",
+    "ModelPreset",
+    "Recommendation",
+    "SILICON_ATLAS_40GPU",
+    "MODEL_PRESETS",
+    "resolve_gpu",
+    "recommend_recipe",
+    "format_recommendation",
     "forge",
 ]
