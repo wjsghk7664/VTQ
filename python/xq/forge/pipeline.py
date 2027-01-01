@@ -62,12 +62,15 @@ for _p in (str(_TOOLS_DIR), str(_PY_DIR)):
 
 from vtq_hf_common import (  # noqa: E402
     GGUF_DEFAULT_ALIGNMENT,
+    GGUF_TYPE_ARRAY,
     GGUF_TYPE_BOOL,
     GGUF_TYPE_FLOAT32,
+    GGUF_TYPE_INT32,
     GGUF_TYPE_STRING,
     GGUF_TYPE_UINT32,
     SafetensorsIndex,
     load_hf_tokenizer_kvs,
+    quantize_ggml_mxfp8,
     quantize_q8_0,
     write_gguf_shard_streaming,
     f32_to_bf16_u16,
@@ -76,6 +79,7 @@ from vtq_mixed_alloc import (  # noqa: E402
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
+    GGML_TYPE_MXFP8,
     GGML_TYPE_Q8_0,
     calc_tensor_nbytes,
     ggml_type_name,
@@ -132,6 +136,10 @@ DENSE_RECIPES: Dict[str, DenseRecipe] = {
         "txq_t2", "txq", False, 4, 2.008, 4, 4, "txq4",
         "Uniform TXQ_T2.0 (2.008 bpw, 0 OutHad) + TXQ_T4.0 LMHead",
     ),
+    "bxq_mxfp8": DenseRecipe(
+        "bxq_mxfp8", "mxfp8", False, GGML_TYPE_MXFP8, 8.250, GGML_TYPE_MXFP8, GGML_TYPE_MXFP8, "q8_0",
+        "Uniform BXQ-MXFP8 blk32 UE8M0 (8.250 bpw, 2.00x Consumer RTX 50xx & 1.00x WS/DC) + Q8_0 LMHead",
+    ),
 }
 
 VXQ_QTR_BYTES = [sp.qtr_bytes for sp in xq_codecs.TRELLIS_TIERS]
@@ -142,6 +150,17 @@ PROJ_SPECS = (
     ("attn_q", "self_attn.q_proj.weight"),
     ("attn_k", "self_attn.k_proj.weight"),
     ("attn_v", "self_attn.v_proj.weight"),
+    ("attn_output", "self_attn.o_proj.weight"),
+    ("ffn_gate", "mlp.gate_proj.weight"),
+    ("ffn_up", "mlp.up_proj.weight"),
+    ("ffn_down", "mlp.down_proj.weight"),
+)
+
+MUSE_PROJ_SPECS = (
+    ("attn_q", "self_attn.q_proj.weight"),
+    ("attn_k", "self_attn.k_proj.weight"),
+    ("attn_v", "self_attn.v_proj.weight"),
+    ("attn_gate", "self_attn.gate_proj.weight"),
     ("attn_output", "self_attn.o_proj.weight"),
     ("ffn_gate", "mlp.gate_proj.weight"),
     ("ffn_up", "mlp.up_proj.weight"),
@@ -310,6 +329,41 @@ class DenseModelMeta:
     has_qk_norm: bool
     has_qkv_bias: bool
     hidden_act: str
+    # Extended architecture descriptors (e.g. Muse-Glimmer-1.5-30B VLM text tower):
+    weight_prefix: str = "model."
+    has_attn_gate: bool = False
+    has_post_attn_norm: bool = False
+    has_post_ffn_norm: bool = False
+    centered_layer_norms: bool = False
+    synth_qk_scale: float = 0.0
+    post_rms_eps: float = 0.0
+    has_embed_norm: bool = False
+    output_multiplier: float = 1.0
+    final_logit_softcap: float = 0.0
+    sliding_window: int = 0
+    layer_rope_theta: Tuple[float, ...] = ()
+    swa_pattern: Tuple[int, ...] = ()
+
+    @property
+    def is_muse_glimmer(self) -> bool:
+        return self.arch_gguf == "muse_glimmer"
+
+    @property
+    def proj_specs(self) -> Tuple[Tuple[str, str], ...]:
+        return MUSE_PROJ_SPECS if self.has_attn_gate else PROJ_SPECS
+
+    @property
+    def effective_post_rms_eps(self) -> float:
+        return self.post_rms_eps if self.post_rms_eps > 0.0 else self.rms_eps
+
+
+def _resolve_lm_head_key(st: SafetensorsIndex, weight_prefix: str) -> Optional[str]:
+    if "lm_head.weight" in st:
+        return "lm_head.weight"
+    alt = f"{weight_prefix}lm_head.weight"
+    if alt in st:
+        return alt
+    return None
 
 
 def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
@@ -322,13 +376,20 @@ def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
         cfg.update(raw["text_config"])
 
     mtype = str(cfg.get("model_type", "llama")).lower()
+    raw_mtype = str(raw.get("model_type", "")).lower()
+    is_muse = (
+        mtype in ("muse_glimmer", "muse_glimmer_text", "muse-glimmer")
+        or raw_mtype in ("muse_glimmer", "muse-glimmer")
+    )
     if mtype.startswith("gemma"):
         raise ValueError(
             f"Model type '{mtype}' uses Gemma-specific layernorms / language_model tensor prefixes "
             "and is incompatible with `--mode dense`; use `--mode moe-stream --arch gemma4` instead "
             "(which supports both Gemma-4 Dense and MoE checkpoints)."
         )
-    if mtype in ("qwen3", "qwen3_text"):
+    if is_muse:
+        arch_gguf = "muse_glimmer"
+    elif mtype in ("qwen3", "qwen3_text"):
         arch_gguf = "qwen3"
     elif mtype in ("qwen2", "qwen2_5", "qwen"):
         arch_gguf = "qwen2"
@@ -344,48 +405,120 @@ def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
     n_head_kv = int(cfg.get("num_key_value_heads", n_head))
     head_dim = int(cfg.get("head_dim", hidden_size // n_head))
     vocab_size = int(cfg["vocab_size"])
-    max_pos = int(cfg.get("max_position_embeddings", 32768))
-    rms_eps = float(cfg.get("rms_norm_eps", 1e-6))
-    rope_theta = float(cfg.get("rope_theta", 1000000.0 if arch_gguf.startswith("qwen") else 10000.0))
-    for rk_name in ("rope_scaling", "rope_parameters"):
-        rs_val = cfg.get(rk_name)
-        if isinstance(rs_val, Mapping) and len(rs_val) > 0:
-            rtype = str(rs_val.get("rope_type", rs_val.get("type", ""))).strip().lower()
-            rfactor = rs_val.get("factor", None)
-            is_trivial_default = (rtype in ("", "default")) and (rfactor is None or float(rfactor) == 1.0)
-            if not is_trivial_default:
-                raise ValueError(
-                    f"Unsupported active '{rk_name}'={dict(rs_val)!r} in {hf_dir}; "
-                    "`--mode dense` currently supports standard unscaled RoPE only."
-                )
-    sw_val = cfg.get("sliding_window")
-    if sw_val is not None and int(sw_val) > 0 and cfg.get("use_sliding_window", True) is not False:
-        raise ValueError(
-            f"Unsupported active sliding_window={sw_val} in {hf_dir}; "
-            "`--mode dense` currently supports full causal attention only."
-        )
-    ltypes = cfg.get("layer_types")
-    if isinstance(ltypes, (list, tuple)) and any("sliding" in str(lt).lower() for lt in ltypes):
-        raise ValueError(
-            f"Unsupported sliding-window layer_types in {hf_dir}; "
-            "`--mode dense` currently supports full causal attention only."
-        )
-    tie_emb = bool(cfg.get("tie_word_embeddings", "lm_head.weight" not in st))
-    has_qk_norm = ("model.layers.0.self_attn.q_norm.weight" in st) and ("model.layers.0.self_attn.k_norm.weight" in st)
-    has_qkv_bias = "model.layers.0.self_attn.q_proj.bias" in st
-    hidden_act = str(cfg.get("hidden_act", "silu")).lower()
+    max_pos = int(cfg.get("max_position_embeddings", 1048576 if is_muse else 32768))
+    rms_eps = float(cfg.get("rms_norm_eps", 1e-5 if is_muse else 1e-6))
+    rp_cfg = cfg.get("rope_parameters") if isinstance(cfg.get("rope_parameters"), Mapping) else {}
+    default_theta = float(
+        rp_cfg.get("rope_theta", cfg.get("rope_theta", 500000.0 if is_muse else (1000000.0 if arch_gguf.startswith("qwen") else 10000.0)))
+    )
+    rope_theta = default_theta
 
-    if "model.embed_tokens.weight" not in st:
-        raise ValueError(f"Missing required tensor 'model.embed_tokens.weight' in {hf_dir}")
+    weight_prefix = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
+
+    layer_rope_theta: Tuple[float, ...] = ()
+    swa_pattern: Tuple[int, ...] = ()
+    sliding_window = 0
+    post_rms_eps = 0.0
+    synth_qk_scale = 0.0
+    has_embed_norm = False
+    output_multiplier = 1.0
+    final_logit_softcap = 0.0
+    centered_layer_norms = False
+    has_attn_gate = False
+    has_post_attn_norm = False
+    has_post_ffn_norm = False
+
+    if is_muse:
+        # Muse-Glimmer-1.5-30B: 3:1 SWA-2048 (RoPE 500k) + Full NoPE (rope_theta=0),
+        # attn_gate, 4 centered per-layer RMSNorms (1.0 + w), synthesized QK-norm,
+        # unit embed RMSNorm, output_multiplier, and final_logit_softcapping.
+        for rk_name in ("rope_scaling", "rope_parameters"):
+            rs_val = cfg.get(rk_name)
+            if isinstance(rs_val, Mapping) and len(rs_val) > 0:
+                rtype = str(rs_val.get("rope_type", rs_val.get("type", ""))).strip().lower()
+                rfactor = rs_val.get("factor", None)
+                if rtype not in ("", "default") or (rfactor is not None and float(rfactor) != 1.0):
+                    raise ValueError(
+                        f"Unsupported scaled '{rk_name}'={dict(rs_val)!r} on muse_glimmer in {hf_dir}."
+                    )
+        post_rms_eps = float(cfg.get("post_norm_eps", 1e-8))
+        synth_qk_scale = float(cfg.get("qk_scale_factor", 3.87))
+        has_embed_norm = True
+        output_multiplier = float(cfg.get("output_multiplier", 0.19611613513818404))
+        final_logit_softcap = float(cfg.get("final_logit_softcapping", 20.0))
+        sliding_window = int(cfg.get("sliding_window", 2048))
+        ltypes = cfg.get("layer_types")
+        if not (isinstance(ltypes, (list, tuple)) and len(ltypes) == n_layers):
+            ltypes = ["full_attention" if (l % 4 == 3) else "sliding_attention" for l in range(n_layers)]
+        raw_lrt = cfg.get("layer_rope_theta")
+        if isinstance(raw_lrt, (list, tuple)) and len(raw_lrt) == n_layers:
+            layer_rope_theta = tuple(float(x) for x in raw_lrt)
+        else:
+            layer_rope_theta = tuple(
+                0.0 if str(ltypes[l]).lower() == "full_attention" else default_theta for l in range(n_layers)
+            )
+        swa_pattern = tuple(
+            0 if str(ltypes[l]).lower() == "full_attention" else sliding_window for l in range(n_layers)
+        )
+        centered_layer_norms = True
+        has_attn_gate = f"{weight_prefix}layers.0.self_attn.gate_proj.weight" in st
+        has_post_attn_norm = f"{weight_prefix}layers.0.post_attention_layernorm.weight" in st
+        has_post_ffn_norm = f"{weight_prefix}layers.0.post_feedforward_layernorm.weight" in st
+        if not (has_attn_gate and has_post_attn_norm and has_post_ffn_norm):
+            raise ValueError(
+                f"Incomplete muse_glimmer checkpoint in {hf_dir}: expected gate_proj, post_attention_layernorm, "
+                f"and post_feedforward_layernorm under '{weight_prefix}layers.0.*'."
+            )
+    else:
+        for rk_name in ("rope_scaling", "rope_parameters"):
+            rs_val = cfg.get(rk_name)
+            if isinstance(rs_val, Mapping) and len(rs_val) > 0:
+                rtype = str(rs_val.get("rope_type", rs_val.get("type", ""))).strip().lower()
+                rfactor = rs_val.get("factor", None)
+                is_trivial_default = (rtype in ("", "default")) and (rfactor is None or float(rfactor) == 1.0)
+                if not is_trivial_default:
+                    raise ValueError(
+                        f"Unsupported active '{rk_name}'={dict(rs_val)!r} in {hf_dir}; "
+                        "`--mode dense` currently supports standard unscaled RoPE only."
+                    )
+        sw_val = cfg.get("sliding_window")
+        if sw_val is not None and int(sw_val) > 0 and cfg.get("use_sliding_window", True) is not False:
+            raise ValueError(
+                f"Unsupported active sliding_window={sw_val} in {hf_dir}; "
+                "`--mode dense` currently supports full causal attention only."
+            )
+        ltypes = cfg.get("layer_types")
+        if isinstance(ltypes, (list, tuple)) and any("sliding" in str(lt).lower() for lt in ltypes):
+            raise ValueError(
+                f"Unsupported sliding-window layer_types in {hf_dir}; "
+                "`--mode dense` currently supports full causal attention only."
+            )
+
+    lm_head_key = _resolve_lm_head_key(st, weight_prefix)
+    tie_emb = bool(cfg.get("tie_word_embeddings", lm_head_key is None))
+    has_qk_norm = (
+        True
+        if is_muse
+        else (
+            (f"{weight_prefix}layers.0.self_attn.q_norm.weight" in st)
+            and (f"{weight_prefix}layers.0.self_attn.k_norm.weight" in st)
+        )
+    )
+    has_qkv_bias = f"{weight_prefix}layers.0.self_attn.q_proj.bias" in st
+    hidden_act = str(cfg.get("hidden_activation", cfg.get("hidden_act", "silu"))).lower()
+
+    emb_key = f"{weight_prefix}embed_tokens.weight"
+    if emb_key not in st:
+        raise ValueError(f"Missing required tensor '{emb_key}' in {hf_dir}")
     if not tie_emb:
-        if "lm_head.weight" not in st:
+        if lm_head_key is None:
             raise ValueError(
                 f"Untied checkpoint (tie_word_embeddings=false) in {hf_dir} is missing required 'lm_head.weight'."
             )
-        lh_shape = tuple(st.logical_shape("lm_head.weight"))
+        lh_shape = tuple(st.logical_shape(lm_head_key))
         if lh_shape != (vocab_size, hidden_size):
             raise ValueError(
-                f"Invalid 'lm_head.weight' shape {lh_shape} in {hf_dir}; expected ({vocab_size}, {hidden_size})."
+                f"Invalid '{lm_head_key}' shape {lh_shape} in {hf_dir}; expected ({vocab_size}, {hidden_size})."
             )
 
     if hidden_size % 128 != 0 or intermediate_size % 128 != 0 or (n_head * head_dim) % 128 != 0:
@@ -411,6 +544,19 @@ def parse_hf_dense_config(hf_dir: Path, st: SafetensorsIndex) -> DenseModelMeta:
         has_qk_norm=has_qk_norm,
         has_qkv_bias=has_qkv_bias,
         hidden_act=hidden_act,
+        weight_prefix=weight_prefix,
+        has_attn_gate=has_attn_gate,
+        has_post_attn_norm=has_post_attn_norm,
+        has_post_ffn_norm=has_post_ffn_norm,
+        centered_layer_norms=centered_layer_norms,
+        synth_qk_scale=synth_qk_scale,
+        post_rms_eps=post_rms_eps,
+        has_embed_norm=has_embed_norm,
+        output_multiplier=output_multiplier,
+        final_logit_softcap=final_logit_softcap,
+        sliding_window=sliding_window,
+        layer_rope_theta=layer_rope_theta,
+        swa_pattern=swa_pattern,
     )
 
 
@@ -437,15 +583,39 @@ def build_dense_gguf_kvs(
         (f"{a}.attention.value_length", GGUF_TYPE_UINT32, meta.head_dim),
         (f"{a}.attention.layer_norm_rms_epsilon", GGUF_TYPE_FLOAT32, float(meta.rms_eps)),
         (f"{a}.rope.dimension_count", GGUF_TYPE_UINT32, meta.head_dim),
-        (f"{a}.rope.freq_base", GGUF_TYPE_FLOAT32, float(meta.rope_theta)),
-        # HF safetensors always store split-half NeoX RoPE; declare explicitly so llama/mistral work without Q/K permutation!
+    ]
+    if meta.is_muse_glimmer:
+        kvs.extend([
+            (f"{a}.attention.post_norm_rms_epsilon", GGUF_TYPE_FLOAT32, float(meta.effective_post_rms_eps)),
+            (f"{a}.attention.qk_scale_factor", GGUF_TYPE_FLOAT32, float(meta.synth_qk_scale)),
+            (f"{a}.attention.sliding_window", GGUF_TYPE_UINT32, int(meta.sliding_window)),
+            (f"{a}.attention.sliding_window_pattern", GGUF_TYPE_ARRAY, (GGUF_TYPE_INT32, list(meta.swa_pattern))),
+            (f"{a}.rope.freq_base", GGUF_TYPE_ARRAY, (GGUF_TYPE_FLOAT32, [float(x) for x in meta.layer_rope_theta])),
+            (f"{a}.has_embed_norm", GGUF_TYPE_UINT32, 1 if meta.has_embed_norm else 0),
+            (f"{a}.output_multiplier", GGUF_TYPE_FLOAT32, float(meta.output_multiplier)),
+            (f"{a}.final_logit_softcapping", GGUF_TYPE_FLOAT32, float(meta.final_logit_softcap)),
+        ])
+    else:
+        kvs.append((f"{a}.rope.freq_base", GGUF_TYPE_FLOAT32, float(meta.rope_theta)))
+    kvs.extend([
+        # HF safetensors always store split-half NeoX RoPE; declare explicitly so llama/mistral/muse work without Q/K permutation!
         (f"{a}.rope.is_neox", GGUF_TYPE_UINT32, 1),
         ("xq.format_version", GGUF_TYPE_STRING, "4.0"),
         ("xq.recipe", GGUF_TYPE_STRING, recipe_name),
         ("xq.effective_bpw", GGUF_TYPE_FLOAT32, float(effective_bpw)),
-    ]
-    default_pre = "qwen2" if a.startswith("qwen") else "llama-bpe"
-    kvs.extend(load_hf_tokenizer_kvs(hf_dir, vocab_size=meta.vocab_size, cfg=cfg_raw, default_pre=default_pre))
+    ])
+    tok_cfg_merged = dict(cfg_raw)
+    if isinstance(cfg_raw.get("text_config"), Mapping):
+        tok_cfg_merged.update(cfg_raw["text_config"])
+    default_pre = "qwen2" if a.startswith("qwen") else ("o200k" if meta.is_muse_glimmer else "llama-bpe")
+    tok_kvs = load_hf_tokenizer_kvs(hf_dir, vocab_size=meta.vocab_size, cfg=tok_cfg_merged, default_pre=default_pre)
+    tok_keys = {k for k, _, _ in tok_kvs}
+    if meta.is_muse_glimmer:
+        if "tokenizer.ggml.add_bos_token" not in tok_keys:
+            tok_kvs.append(("tokenizer.ggml.add_bos_token", GGUF_TYPE_BOOL, True))
+        if "tokenizer.ggml.add_space_prefix" not in tok_keys:
+            tok_kvs.append(("tokenizer.ggml.add_space_prefix", GGUF_TYPE_BOOL, False))
+    kvs.extend(tok_kvs)
     return kvs
 
 
@@ -579,20 +749,28 @@ def _quantize_hf_dense_data_free(
     t0 = time.time()
     fam = recipe.family.upper()
     if fam == "TXQ":
-        raise ValueError("Data-free CPU fallback currently supports VXQ and ATXQ recipes; use GPU mode for TXQ.")
-    base_id = xq_codecs.VXQ_BASE_ID if fam == "VXQ" else xq_codecs.ATXQ_BASE_ID
-    fam_id = 0 if fam == "VXQ" else 1
-    body_tier = recipe.default_tier
-    body_gguf = base_id + body_tier
+        raise ValueError("Data-free CPU fallback currently supports VXQ, ATXQ, and BXQ-MXFP8 recipes; use GPU mode for TXQ.")
+    is_mxfp8 = (fam == "MXFP8")
+    if is_mxfp8:
+        body_gguf = GGML_TYPE_MXFP8
+        body_tier = -1
+        fam_id = -1
+    else:
+        base_id = xq_codecs.VXQ_BASE_ID if fam == "VXQ" else xq_codecs.ATXQ_BASE_ID
+        fam_id = 0 if fam == "VXQ" else 1
+        body_tier = recipe.default_tier
+        body_gguf = base_id + body_tier
 
     if lmhead_mode == "vxq4f":
         lmh_gguf, lmh_fam, lmh_tier = 92, "VXQ", 12
     elif lmhead_mode == "atxq4f":
         lmh_gguf, lmh_fam, lmh_tier = 108, "ATXQ", 12
+    elif lmhead_mode == "mxfp8":
+        lmh_gguf, lmh_fam, lmh_tier = GGML_TYPE_MXFP8, "MXFP8", -1
     elif lmhead_mode in ("q8_0", "none"):
         lmh_gguf, lmh_fam, lmh_tier = GGML_TYPE_Q8_0, "Q8_0", -1
     else:
-        raise ValueError(f"Unsupported lmhead mode '{lmhead_mode}' in --data-free mode (use vxq4f|atxq4f|q8_0|none).")
+        raise ValueError(f"Unsupported lmhead mode '{lmhead_mode}' in --data-free mode (use vxq4f|atxq4f|mxfp8|q8_0|none).")
 
     gpu_backend: Optional[Any] = None
     if lib_path is not None:
@@ -682,17 +860,25 @@ def _quantize_hf_dense_data_free(
         if dt == GGML_TYPE_Q8_0:
             b, _ = quantize_q8_0(arr)
             return b
+        if dt == GGML_TYPE_MXFP8:
+            b, _ = quantize_ggml_mxfp8(arr)
+            return b
         raise ValueError(f"Unsupported std dtype {dt}")
 
-    emb_key = "model.embed_tokens.weight"
+    def read_layer_norm(hk: str) -> np.ndarray:
+        arr = st.read_f32(hk)
+        return (arr + np.float32(1.0)) if meta.centered_layer_norms else arr
+
+    pref = meta.weight_prefix
+    emb_key = f"{pref}embed_tokens.weight"
     emb_shape = st.logical_shape(emb_key)
     add_rec("token_embd.weight", emb_shape, embd_dtype, lambda k=emb_key, dt=embd_dtype: encode_std(st.read_f32(k), dt))
 
-    norm_key = "model.norm.weight"
+    norm_key = f"{pref}norm.weight"
     add_rec("output_norm.weight", st.logical_shape(norm_key), GGML_TYPE_F32, lambda k=norm_key: encode_std(st.read_f32(k), GGML_TYPE_F32))
 
-    if not meta.tie_word_embeddings and "lm_head.weight" in st:
-        lh_key = "lm_head.weight"
+    lh_key = _resolve_lm_head_key(st, pref)
+    if not meta.tie_word_embeddings and lh_key is not None:
         lh_shape = st.logical_shape(lh_key)
         if lmh_fam in ("VXQ", "ATXQ"):
             lf_id = 0 if lmh_fam == "VXQ" else 1
@@ -701,25 +887,48 @@ def _quantize_hf_dense_data_free(
             add_rec("output.weight", lh_shape, lmh_gguf, lambda k=lh_key, dt=lmh_gguf: encode_std(st.read_f32(k), dt))
 
     for l in range(meta.n_layers):
-        hp = f"model.layers.{l}."
+        hp = f"{pref}layers.{l}."
         gp = f"blk.{l}."
         add_rec(gp + "attn_norm.weight", st.logical_shape(hp + "input_layernorm.weight"), GGML_TYPE_F32,
-                lambda k=hp + "input_layernorm.weight": encode_std(st.read_f32(k), GGML_TYPE_F32))
-        add_rec(gp + "ffn_norm.weight", st.logical_shape(hp + "post_attention_layernorm.weight"), GGML_TYPE_F32,
-                lambda k=hp + "post_attention_layernorm.weight": encode_std(st.read_f32(k), GGML_TYPE_F32))
+                lambda k=hp + "input_layernorm.weight": encode_std(read_layer_norm(k), GGML_TYPE_F32))
+        if meta.has_post_attn_norm:
+            add_rec(gp + "post_attention_norm.weight", st.logical_shape(hp + "post_attention_layernorm.weight"), GGML_TYPE_F32,
+                    lambda k=hp + "post_attention_layernorm.weight": encode_std(read_layer_norm(k), GGML_TYPE_F32))
+            ffn_norm_hk = hp + "pre_feedforward_layernorm.weight"
+        else:
+            ffn_norm_hk = hp + "post_attention_layernorm.weight"
+        add_rec(gp + "ffn_norm.weight", st.logical_shape(ffn_norm_hk), GGML_TYPE_F32,
+                lambda k=ffn_norm_hk: encode_std(read_layer_norm(k), GGML_TYPE_F32))
+        if meta.has_post_ffn_norm:
+            add_rec(gp + "post_ffw_norm.weight", st.logical_shape(hp + "post_feedforward_layernorm.weight"), GGML_TYPE_F32,
+                    lambda k=hp + "post_feedforward_layernorm.weight": encode_std(read_layer_norm(k), GGML_TYPE_F32))
         if meta.has_qk_norm:
-            add_rec(gp + "attn_q_norm.weight", st.logical_shape(hp + "self_attn.q_norm.weight"), GGML_TYPE_F32,
-                    lambda k=hp + "self_attn.q_norm.weight": encode_std(st.read_f32(k), GGML_TYPE_F32))
-            add_rec(gp + "attn_k_norm.weight", st.logical_shape(hp + "self_attn.k_norm.weight"), GGML_TYPE_F32,
-                    lambda k=hp + "self_attn.k_norm.weight": encode_std(st.read_f32(k), GGML_TYPE_F32))
-        for g_proj, hf_proj in PROJ_SPECS:
+            if meta.synth_qk_scale > 0.0:
+                q_fill = np.full((meta.head_dim,), np.float32(meta.synth_qk_scale), dtype=np.float32)
+                k_fill = np.full((meta.head_dim,), np.float32(1.0), dtype=np.float32)
+                add_rec(gp + "attn_q_norm.weight", (meta.head_dim,), GGML_TYPE_F32, lambda a=q_fill: encode_std(a, GGML_TYPE_F32))
+                add_rec(gp + "attn_k_norm.weight", (meta.head_dim,), GGML_TYPE_F32, lambda a=k_fill: encode_std(a, GGML_TYPE_F32))
+            else:
+                add_rec(gp + "attn_q_norm.weight", st.logical_shape(hp + "self_attn.q_norm.weight"), GGML_TYPE_F32,
+                        lambda k=hp + "self_attn.q_norm.weight": encode_std(st.read_f32(k), GGML_TYPE_F32))
+                add_rec(gp + "attn_k_norm.weight", st.logical_shape(hp + "self_attn.k_norm.weight"), GGML_TYPE_F32,
+                        lambda k=hp + "self_attn.k_norm.weight": encode_std(st.read_f32(k), GGML_TYPE_F32))
+        for g_proj, hf_proj in meta.proj_specs:
             hk = hp + hf_proj
-            add_rec(
-                gp + g_proj + ".weight",
-                st.logical_shape(hk),
-                body_gguf,
-                lambda k=hk, ti=body_tier, fn=fam, fi=fam_id: encode_xq_2d(st.read_f32(k), ti, fn, fi),
-            )
+            if is_mxfp8:
+                add_rec(
+                    gp + g_proj + ".weight",
+                    st.logical_shape(hk),
+                    body_gguf,
+                    lambda k=hk: encode_std(st.read_f32(k), GGML_TYPE_MXFP8),
+                )
+            else:
+                add_rec(
+                    gp + g_proj + ".weight",
+                    st.logical_shape(hk),
+                    body_gguf,
+                    lambda k=hk, ti=body_tier, fn=fam, fi=fam_id: encode_xq_2d(st.read_f32(k), ti, fn, fi),
+                )
             # Optional attention bias (e.g. Qwen2):
             b_hk = hk.replace(".weight", ".bias")
             if b_hk in st:
@@ -781,6 +990,7 @@ def _quantize_hf_dense_gpu_v4(
     prox_lambda: float,
     fisher_profile_path: Optional[str | Path],
     save_ckpt_path: Optional[str | Path],
+    resume_layers: bool,
     verbose: bool,
 ) -> Dict[str, Any]:
     import torch
@@ -816,12 +1026,15 @@ def _quantize_hf_dense_gpu_v4(
     def rot_inv(X: Any, R: Any) -> Any:
         return (X.reshape(-1, 128) @ R).reshape(X.shape)
 
-    def rms_norm(x: Any, w: Any) -> Any:
+    def rms_norm(x: Any, w: Any = None, eps: Optional[float] = None) -> Any:
         xf = x.float()
-        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + meta.rms_eps)).to(x.dtype) * w.to(x.dtype)
+        e = meta.rms_eps if eps is None else float(eps)
+        y = (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + e)).to(x.dtype)
+        return y if w is None else (y * w.to(x.dtype))
 
-    def precompute_rope(seq_len: int, device: Any) -> Tuple[Any, Any]:
-        inv_freq = 1.0 / (meta.rope_theta ** (torch.arange(0, meta.head_dim, 2, device=device, dtype=torch.float32) / meta.head_dim))
+    def precompute_rope(seq_len: int, device: Any, theta: Optional[float] = None) -> Tuple[Any, Any]:
+        th = meta.rope_theta if theta is None else float(theta)
+        inv_freq = 1.0 / (th ** (torch.arange(0, meta.head_dim, 2, device=device, dtype=torch.float32) / meta.head_dim))
         t = torch.arange(seq_len, device=device, dtype=torch.float32)
         freqs = torch.outer(t, inv_freq)
         return freqs.cos()[None, None, :, :].to(torch.float16), freqs.sin()[None, None, :, :].to(torch.float16)
@@ -829,6 +1042,51 @@ def _quantize_hf_dense_gpu_v4(
     def apply_rope(x: Any, cos: Any, sin: Any) -> Any:
         h = x.shape[-1] // 2
         return torch.cat([x[..., :h] * cos - x[..., h:] * sin, x[..., h:] * cos + x[..., :h] * sin], dim=-1)
+
+    _swa_mask_cache: Dict[Tuple[int, int, str], Any] = {}
+
+    def get_swa_mask(seq_len: int, window: int, device: Any) -> Any:
+        key_m = (seq_len, window, str(device))
+        m = _swa_mask_cache.get(key_m)
+        if m is None:
+            idx = torch.arange(seq_len, device=device)
+            diff = idx[:, None] - idx[None, :]
+            allowed = (diff >= 0) & (diff < window)
+            m = torch.where(
+                allowed,
+                torch.zeros((seq_len, seq_len), device=device, dtype=torch.float16),
+                torch.full((seq_len, seq_len), float("-inf"), device=device, dtype=torch.float16),
+            )[None, None, :, :]
+            _swa_mask_cache[key_m] = m
+        return m
+
+    def layer_uses_rope(l_idx: int) -> bool:
+        if meta.layer_rope_theta:
+            return meta.layer_rope_theta[l_idx] > 0.0
+        return True
+
+    def layer_swa_win(l_idx: int) -> int:
+        if meta.swa_pattern:
+            return int(meta.swa_pattern[l_idx])
+        return 0
+
+    def sdpa_layer(q: Any, k: Any, v: Any, l_idx: int, seq_len: int, n_rep_v: int) -> Any:
+        kr = k.repeat_interleave(n_rep_v, dim=1)
+        vr = v.repeat_interleave(n_rep_v, dim=1)
+        win = layer_swa_win(l_idx)
+        if win > 0 and seq_len > win:
+            return F.scaled_dot_product_attention(q, kr, vr, attn_mask=get_swa_mask(seq_len, win, q.device))
+        return F.scaled_dot_product_attention(q, kr, vr, is_causal=True)
+
+    def apply_final_logits_transform(z: Any) -> Any:
+        if meta.output_multiplier != 1.0:
+            z = z * float(meta.output_multiplier)
+        if meta.final_logit_softcap > 0.0:
+            sc = float(meta.final_logit_softcap)
+            z = sc * torch.tanh(z / sc)
+        return z
+
+    post_eps = meta.effective_post_rms_eps
 
     def rev_cholesky(H_perm: Any, damp: float) -> Tuple[Any, Any]:
         dev_rc = H_perm.device
@@ -891,27 +1149,49 @@ def _quantize_hf_dense_gpu_v4(
         M_r, K_c = Q_int_rot.shape
         nb = K_c // 128
         dev = Q_int_rot.device
-        # Use FP32 for the O(M * K^2) Gram matrix accumulation (~4x faster on V100/Ampere), then solve in exact FP64!
-        Qi_f = Q_int_rot.float().view(M_r, nb, 128)
-        H_f = H_s_64.float()
-        WG = (W_rot_64.float() @ G_eff.float()).double().view(M_r, nb, 128)
-        rhs = torch.sum(Q_int_rot.double().view(M_r, nb, 128) * WG, dim=2)
-        G_sys = torch.empty((M_r, nb, nb), device=dev, dtype=torch.float64)
-        for b in range(nb):
-            c0 = b * 128
-            c1 = c0 + 128
-            Vb = (Qi_f[:, b, :] @ H_f[c0:c1, :]).view(M_r, nb, 128)
-            G_sys[:, :, b] = torch.sum(Vb * Qi_f, dim=2).double()
-        del Qi_f, H_f, WG
-        G_sys = 0.5 * (G_sys + G_sys.transpose(1, 2))
-        diag_mean = torch.diagonal(G_sys, dim1=1, dim2=2).mean(dim=1, keepdim=True).clamp(min=1e-10)
-        lam = ridge_rel * diag_mean
+        # Row-chunked exact FP64 Gram solve; when H_s_64 / G_eff are passed on CPU (`K_c > 8192`),
+        # stage G_f and H_f sequentially so peak VRAM stays <= ~2.6 GiB even on 30B K=19968 FFN down_proj!
+        row_chunk = 2048 if (nb > 80 and M_r > 2048) else (4096 if M_r > 4096 else M_r)
+        d_new_f16 = torch.empty((M_r, nb), device=dev, dtype=torch.float16)
         idx = torch.arange(nb, device=dev)
-        G_sys[:, idx, idx] += lam
-        d_init = d0.double()
-        d_new = torch.linalg.solve(G_sys, (rhs + lam * d_init).unsqueeze(-1)).squeeze(-1)
-        d_new = torch.where(d_init > 0.0, torch.clamp(d_new, d_init * 0.50, d_init * 1.50), torch.zeros_like(d_new))
-        d_new_f16 = torch.clamp(d_new, -65504.0, 65504.0).half()
+
+        # 1) Precompute exact per-row RHS `sum(Q_int_rot * (W_rot @ G_eff))` using only G_f on GPU:
+        G_f = G_eff.to(device=dev, dtype=torch.float32)
+        rhs_all = torch.empty((M_r, nb), device=dev, dtype=torch.float64)
+        for r0 in range(0, M_r, row_chunk):
+            r1 = min(M_r, r0 + row_chunk)
+            mr = r1 - r0
+            WG = (W_rot_64[r0:r1].to(device=dev, dtype=torch.float32) @ G_f).double().view(mr, nb, 128)
+            rhs_all[r0:r1] = torch.sum(Q_int_rot[r0:r1].double().view(mr, nb, 128) * WG, dim=2)
+            del WG
+        del G_f
+        if not H_s_64.is_cuda:
+            torch.cuda.empty_cache()
+
+        # 2) Build per-row Gram matrix `G_sys` and solve in exact FP64 using only H_f on GPU:
+        H_f = H_s_64.to(device=dev, dtype=torch.float32)
+        for r0 in range(0, M_r, row_chunk):
+            r1 = min(M_r, r0 + row_chunk)
+            mr = r1 - r0
+            Qi_f = Q_int_rot[r0:r1].float().view(mr, nb, 128)
+            G_sys = torch.empty((mr, nb, nb), device=dev, dtype=torch.float64)
+            for b in range(nb):
+                c0 = b * 128
+                c1 = c0 + 128
+                Vb = (Qi_f[:, b, :] @ H_f[c0:c1, :]).view(mr, nb, 128)
+                G_sys[:, :, b] = torch.sum(Vb * Qi_f, dim=2).double()
+                del Vb
+            del Qi_f
+            G_sys = 0.5 * (G_sys + G_sys.transpose(1, 2))
+            diag_mean = torch.diagonal(G_sys, dim1=1, dim2=2).mean(dim=1, keepdim=True).clamp(min=1e-10)
+            lam = ridge_rel * diag_mean
+            G_sys[:, idx, idx] += lam
+            d_init = d0[r0:r1].double()
+            d_new = torch.linalg.solve(G_sys, (rhs_all[r0:r1] + lam * d_init).unsqueeze(-1)).squeeze(-1)
+            d_new = torch.where(d_init > 0.0, torch.clamp(d_new, d_init * 0.50, d_init * 1.50), torch.zeros_like(d_new))
+            d_new_f16[r0:r1] = torch.clamp(d_new, -65504.0, 65504.0).half()
+            del G_sys, d_new
+        del H_f, rhs_all
         return d_new_f16.float(), d_new_f16
 
     def quantize_matrix_trellis_v4(
@@ -930,10 +1210,34 @@ def _quantize_hf_dense_gpu_v4(
         diag_h_cpu = torch.diagonal(H_cpu).clone()
         mean_d = float(diag_h_cpu.mean().item())
         damp = max(damp_rel * mean_d, 1e-8)
+        wide_k = (K_c > 8192)
+        if wide_k or (M_r * K_c > 64_000_000):
+            torch.cuda.empty_cache()
+        free_vram_b, _ = torch.cuda.mem_get_info(dev)
+        # On >=10.5 GiB free GPUs (e.g. solo 16GB V100 / 24-80GB), run K=19968 FP64 Cholesky/solve/BCD 100% on GPU (~15x faster!).
+        # Peak GPU memory for K=19968 is ~9.6 GiB (rev_cholesky + solve_triangular). Only spill to CPU when free VRAM < 10.5 GiB.
+        cpu_offload_wide_k = wide_k and (free_vram_b < int(10.5 * (1024 ** 3)))
 
         if asym_alpha > 0.0:
-            if K_c > 8192:
-                # Stream (W_rot @ (G - H)) on GPU in 4096-col chunks: ~100x faster than CPU FP64 GEMM, < 1 GiB extra VRAM!
+            if cpu_offload_wide_k or ((not wide_k) and (M_r * K_c > 64_000_000) and (free_vram_b < int(8.0 * (1024 ** 3)))):
+                # Stream (W_rot @ (G - H)) in 4096-col GPU chunks, then exact FP64 solve on CPU (0 GiB extra VRAM!):
+                WG_diff_cpu = torch.empty((M_r, K_c), dtype=torch.float64)
+                for c0 in range(0, K_c, 4096):
+                    c1 = min(K_c, c0 + 4096)
+                    dG_c = (G_cpu[:, c0:c1] - H_cpu[:, c0:c1]).to(dev)
+                    WG_diff_cpu[:, c0:c1] = (W_rot_64 @ dG_c).cpu()
+                    del dG_c
+                W_rot_cpu = W_rot_64.cpu()
+                del W_rot_64
+                torch.cuda.empty_cache()
+                H_asym_cpu = H_cpu.clone()
+                H_asym_cpu.diagonal().add_(max(max(damp_rel, 0.05) * mean_d, 1e-8))
+                dW_cpu = torch.linalg.solve(H_asym_cpu, WG_diff_cpu.T).T
+                del H_asym_cpu, WG_diff_cpu
+                W_star_cpu = W_rot_cpu + asym_alpha * dW_cpu
+                del dW_cpu
+            elif wide_k:
+                # Stream (W_rot @ (G - H)) in 4096-col GPU chunks, then fast 7.8-TFLOPS GPU FP64 solve (~5.3 GiB peak!):
                 WG_diff = torch.empty((M_r, K_c), device=dev, dtype=torch.float64)
                 for c0 in range(0, K_c, 4096):
                     c1 = min(K_c, c0 + 4096)
@@ -941,31 +1245,45 @@ def _quantize_hf_dense_gpu_v4(
                     WG_diff[:, c0:c1] = W_rot_64 @ dG_c
                     del dG_c
                 H_asym = H_cpu.to(dev)
+                H_asym.diagonal().add_(max(max(damp_rel, 0.05) * mean_d, 1e-8))
+                dW = torch.linalg.solve(H_asym, WG_diff.T).T
+                del H_asym, WG_diff
+                W_star_cpu = (W_rot_64 + asym_alpha * dW).cpu()
+                W_rot_cpu = W_rot_64.cpu()
+                del dW, W_rot_64
             else:
                 dG = G_64.to(dev) - H_s_64.to(dev)
                 WG_diff = W_rot_64 @ dG
                 del dG
                 H_asym = H_s_64.to(dev).clone()
-            H_asym.diagonal().add_(max(max(damp_rel, 0.05) * mean_d, 1e-8))
-            dW = torch.linalg.solve(H_asym, WG_diff.T).T
-            del H_asym, WG_diff
-            W_star_cpu = (W_rot_64 + asym_alpha * dW).cpu()
-            del dW
+                H_asym.diagonal().add_(max(max(damp_rel, 0.05) * mean_d, 1e-8))
+                dW = torch.linalg.solve(H_asym, WG_diff.T).T
+                del H_asym, WG_diff
+                W_star_cpu = (W_rot_64 + asym_alpha * dW).cpu()
+                W_rot_cpu = W_rot_64.cpu()
+                del dW, W_rot_64
         else:
-            W_star_cpu = W_rot_64.cpu()
-        W_rot_cpu = W_rot_64.cpu()
-        del W_rot_64
+            W_rot_cpu = W_rot_64.cpu()
+            W_star_cpu = W_rot_cpu
+            del W_rot_64
         torch.cuda.empty_cache()
 
         blk_imp = diag_h_cpu.view(nb, 128).mean(dim=1)
         blk_order = torch.argsort(blk_imp, descending=True).to(dev)
         col_perm_cpu = (blk_order.cpu()[:, None] * 128 + torch.arange(128)[None, :]).reshape(-1)
-        H_perm = H_cpu[col_perm_cpu][:, col_perm_cpu].to(dev).contiguous()
-        L_up, L_inv = rev_cholesky(H_perm, damp)
-        del H_perm
-        torch.cuda.empty_cache()
+        if cpu_offload_wide_k:
+            # Exact FP64 Reverse Cholesky on CPU RAM + 20 MB/block GPU slab streaming (low-VRAM fallback):
+            H_perm_cpu = H_cpu[col_perm_cpu][:, col_perm_cpu].contiguous()
+            L_up_ref, L_inv_ref = rev_cholesky(H_perm_cpu, damp)
+            del H_perm_cpu
+            L_blks = torch.stack([L_up_ref[128 * bi : 128 * bi + 128, 128 * bi : 128 * bi + 128] for bi in range(nb)], dim=0).to(dev)
+        else:
+            H_perm = H_cpu[col_perm_cpu][:, col_perm_cpu].to(dev).contiguous()
+            L_up_ref, L_inv_ref = rev_cholesky(H_perm, damp)
+            del H_perm
+            torch.cuda.empty_cache()
+            L_blks = torch.stack([L_up_ref[128 * bi : 128 * bi + 128, 128 * bi : 128 * bi + 128] for bi in range(nb)], dim=0)
 
-        L_blks = torch.stack([L_up[128 * bi : 128 * bi + 128, 128 * bi : 128 * bi + 128] for bi in range(nb)], dim=0)
         H_invs_p1 = torch.linalg.inv(torch.bmm(L_blks, L_blks.transpose(1, 2)))
         M4_p1, Gupd_p1, hdiag_p1 = build_step4_batch(H_invs_p1, sp_t)
         del L_blks, H_invs_p1
@@ -997,75 +1315,94 @@ def _quantize_hf_dense_gpu_v4(
             blocks_out[:, orig_b, :] = d_blk_b
             if c1 < K_c:
                 E_blk = W_cur[:, c0:c1] - d_Q_b[:, si_t].double()
-                L_b = L_up[c0:c1, c0:c1]
-                W_cur[:, c1:] -= (E_blk @ L_b) @ L_inv[c0:c1, c1:]
+                L_b = L_up_ref[c0:c1, c0:c1].to(dev) if cpu_offload_wide_k else L_up_ref[c0:c1, c0:c1]
+                L_inv_s = L_inv_ref[c0:c1, c1:].to(dev) if cpu_offload_wide_k else L_inv_ref[c0:c1, c1:]
+                W_cur[:, c1:] -= (E_blk @ L_b) @ L_inv_s
+                del E_blk, L_b, L_inv_s
+            del W_blk_step
 
-        del L_up, L_inv, W_cur, M4_p1, Gupd_p1, hdiag_p1
+        del L_up_ref, L_inv_ref, W_cur, M4_p1, Gupd_p1, hdiag_p1
         torch.cuda.empty_cache()
 
-        W_rot_64 = W_rot_cpu.to(dev)
-        H_s_re = H_cpu.to(dev)
-        G_eff = (H_cpu + asym_alpha * (G_cpu - H_cpu)).to(dev)
-        d_healed_f32, d_healed_f16 = heal_block_scales_gpu(Q_int_out, W_rot_64, H_s_re, G_eff, d_scales)
+        # Pass CPU Hessians for wide_k so heal_block_scales_gpu stages G_f then H_f sequentially (<= ~2.6 GiB peak!):
+        G_eff_cpu = H_cpu + asym_alpha * (G_cpu - H_cpu)
+        d_healed_f32, d_healed_f16 = heal_block_scales_gpu(
+            Q_int_out, W_rot_cpu, H_cpu if wide_k else H_cpu.float().to(dev),
+            G_eff_cpu if wide_k else G_eff_cpu.float().to(dev), d_scales,
+        )
         blocks_out[:, :, :2] = d_healed_f16.view(torch.uint8).reshape(M_r, nb, 2)
+        torch.cuda.empty_cache()
 
         if bcd_sweeps > 0:
-            del G_eff, W_rot_64
-            torch.cuda.empty_cache()
-            W_star = W_star_cpu.to(dev)
-            H_bcd = H_s_re
-            H_bcd.diagonal().add_(damp)
-            H_bb_all = torch.stack([H_bcd[128 * b : 128 * b + 128, 128 * b : 128 * b + 128] for b in range(nb)], dim=0)
+            # Row-chunked exact BCD (`<= 4096` rows/slab): keeps H_bcd on GPU when solo (`~5.8 GiB` peak, ~0.15s!),
+            # falls back to CPU H_bcd slab streaming only under low-VRAM (`cpu_offload_wide_k`).
+            H_bcd_ref = H_cpu.clone() if cpu_offload_wide_k else H_cpu.to(dev)
+            H_bcd_ref.diagonal().add_(damp)
+            H_bb_all = torch.stack([H_bcd_ref[128 * b : 128 * b + 128, 128 * b : 128 * b + 128] for b in range(nb)], dim=0).to(dev)
             H_bb_invs = torch.linalg.inv(H_bb_all)
             M4_b, Gupd_b, hdiag_b = build_step4_batch(H_bb_invs, sp_t)
+            bcd_row_chunk = 4096 if M_r > 4096 else M_r
             for _sw in range(bcd_sweeps):
-                Q_cur = (Q_int_out.view(M_r, nb, 128) * d_healed_f32[:, :, None]).view(M_r, K_c).double()
-                RH = (W_star - Q_cur) @ H_bcd
-                for bi in range(nb):
-                    orig_b = int(blk_order[bi].item())
-                    c0 = 128 * orig_b
-                    c1 = c0 + 128
-                    H_bb = H_bb_all[orig_b]
-                    Q_old_b = Q_cur[:, c0:c1].clone()
-                    W_tgt_b = Q_old_b + RH[:, c0:c1] @ H_bb_invs[orig_b]
-                    W_blk_step = W_tgt_b[:, sp_t].float().contiguous()
-                    sc_init_b = d_healed_f32[:, orig_b].contiguous()
-                    torch.cuda.synchronize(dev)
-                    rc = libxq.xq_forge_v4_block128_cuda_device(
-                        W_blk_step.data_ptr(), M4_b[orig_b].data_ptr(), Gupd_b[orig_b].data_ptr(), hdiag_b[orig_b].data_ptr(),
-                        sc_init_b.data_ptr(), M_r, tier_idx, 3, lookahead,
-                        d_Qint_b.data_ptr(), d_sc_b.data_ptr(), d_Q_b.data_ptr(), d_blk_b.data_ptr(),
-                    )
-                    if rc != 0:
-                        raise RuntimeError(f"xq_forge_v4_block128_cuda_device BCD failed rc={rc}")
-                    Q_cand_b = d_Q_b[:, si_t].double()
-                    E_old = W_tgt_b - Q_old_b
-                    E_new = W_tgt_b - Q_cand_b
-                    err_old = ((E_old @ H_bb) * E_old).sum(dim=1)
-                    err_new = ((E_new @ H_bb) * E_new).sum(dim=1)
-                    imp = err_new < err_old
-                    if bool(imp.any().item()):
-                        Q_new_b = torch.where(imp[:, None], Q_cand_b, Q_old_b)
-                        dQ = Q_new_b - Q_old_b
-                        Q_cur[:, c0:c1] = Q_new_b
-                        RH -= dQ @ H_bcd[c0:c1, :]
-                        Q_int_out[:, c0:c1] = torch.where(imp[:, None], d_Qint_b[:, si_t], Q_int_out[:, c0:c1])
-                        d_healed_f32[:, orig_b] = torch.where(imp, d_sc_b, d_healed_f32[:, orig_b])
-                        blocks_out[:, orig_b, :] = torch.where(imp[:, None], d_blk_b, blocks_out[:, orig_b, :])
-                del Q_cur, RH
-                H_bcd.diagonal().sub_(damp)
-                W_rot_64 = W_rot_cpu.to(dev)
-                G_eff = (H_cpu + asym_alpha * (G_cpu - H_cpu)).to(dev)
-                d_healed_f32, d_healed_f16 = heal_block_scales_gpu(Q_int_out, W_rot_64, H_bcd, G_eff, d_healed_f32)
+                for r0 in range(0, M_r, bcd_row_chunk):
+                    r1 = min(M_r, r0 + bcd_row_chunk)
+                    mr = r1 - r0
+                    W_star_s = W_star_cpu[r0:r1].to(dev)
+                    Q_cur = (Q_int_out[r0:r1].view(mr, nb, 128) * d_healed_f32[r0:r1, :, None]).view(mr, K_c).double()
+                    if cpu_offload_wide_k:
+                        RH = ((W_star_s - Q_cur).cpu() @ H_bcd_ref).to(dev)
+                    else:
+                        RH = (W_star_s - Q_cur) @ H_bcd_ref
+                    del W_star_s
+                    for bi in range(nb):
+                        orig_b = int(blk_order[bi].item())
+                        c0 = 128 * orig_b
+                        c1 = c0 + 128
+                        H_bb = H_bb_all[orig_b]
+                        Q_old_b = Q_cur[:, c0:c1].clone()
+                        W_tgt_b = Q_old_b + RH[:, c0:c1] @ H_bb_invs[orig_b]
+                        W_blk_step = W_tgt_b[:, sp_t].float().contiguous()
+                        sc_init_b = d_healed_f32[r0:r1, orig_b].contiguous()
+                        torch.cuda.synchronize(dev)
+                        rc = libxq.xq_forge_v4_block128_cuda_device(
+                            W_blk_step.data_ptr(), M4_b[orig_b].data_ptr(), Gupd_b[orig_b].data_ptr(), hdiag_b[orig_b].data_ptr(),
+                            sc_init_b.data_ptr(), mr, tier_idx, 3, lookahead,
+                            d_Qint_b[:mr].data_ptr(), d_sc_b[:mr].data_ptr(), d_Q_b[:mr].data_ptr(), d_blk_b[:mr].data_ptr(),
+                        )
+                        if rc != 0:
+                            raise RuntimeError(f"xq_forge_v4_block128_cuda_device BCD failed rc={rc}")
+                        Q_cand_b = d_Q_b[:mr, si_t].double()
+                        E_old = W_tgt_b - Q_old_b
+                        E_new = W_tgt_b - Q_cand_b
+                        err_old = ((E_old @ H_bb) * E_old).sum(dim=1)
+                        err_new = ((E_new @ H_bb) * E_new).sum(dim=1)
+                        imp = err_new < err_old
+                        if bool(imp.any().item()):
+                            Q_new_b = torch.where(imp[:, None], Q_cand_b, Q_old_b)
+                            dQ = Q_new_b - Q_old_b
+                            Q_cur[:, c0:c1] = Q_new_b
+                            H_row_slab = H_bcd_ref[c0:c1, :].to(dev) if cpu_offload_wide_k else H_bcd_ref[c0:c1, :]
+                            RH -= dQ @ H_row_slab
+                            del Q_new_b, dQ, H_row_slab
+                            Q_int_out[r0:r1, c0:c1] = torch.where(imp[:, None], d_Qint_b[:mr, si_t], Q_int_out[r0:r1, c0:c1])
+                            d_healed_f32[r0:r1, orig_b] = torch.where(imp, d_sc_b[:mr], d_healed_f32[r0:r1, orig_b])
+                            blocks_out[r0:r1, orig_b, :] = torch.where(imp[:, None], d_blk_b[:mr], blocks_out[r0:r1, orig_b, :])
+                        del Q_old_b, W_tgt_b, W_blk_step, sc_init_b, Q_cand_b, E_old, E_new, err_old, err_new, imp
+                    del Q_cur, RH
+                torch.cuda.empty_cache()
+                del H_bcd_ref
+                torch.cuda.empty_cache()
+                d_healed_f32, d_healed_f16 = heal_block_scales_gpu(
+                    Q_int_out, W_rot_cpu, H_cpu if wide_k else H_cpu.float().to(dev),
+                    G_eff_cpu if wide_k else G_eff_cpu.float().to(dev), d_healed_f32,
+                )
                 blocks_out[:, :, :2] = d_healed_f16.view(torch.uint8).reshape(M_r, nb, 2)
-                del G_eff, W_rot_64
+                torch.cuda.empty_cache()
                 if _sw + 1 < bcd_sweeps:
-                    H_bcd.diagonal().add_(damp)
-            del H_bcd, H_bb_all, H_bb_invs, M4_b, Gupd_b, hdiag_b, W_star
-        else:
-            del H_s_re, G_eff, W_rot_64
+                    H_bcd_ref = H_cpu.clone() if cpu_offload_wide_k else H_cpu.to(dev)
+                    H_bcd_ref.diagonal().add_(damp)
+            del H_bb_all, H_bb_invs, M4_b, Gupd_b, hdiag_b
 
-        del d_Qint_b, d_sc_b, d_Q_b, d_blk_b, W_rot_cpu, W_star_cpu, H_cpu, G_cpu
+        del G_eff_cpu, d_Qint_b, d_sc_b, d_Q_b, d_blk_b, W_rot_cpu, W_star_cpu, H_cpu, G_cpu
         W_hat = rot_inv((Q_int_out.view(M_r, nb, 128) * d_healed_f32[:, :, None]).view(M_r, K_c), R128_32).half()
         res = {
             "tier_idx": int(tier_idx),
@@ -1271,21 +1608,37 @@ def _quantize_hf_dense_gpu_v4(
 
     # 1. Load HF Dense state dict into CPU RAM (FP16 weights, F32 norms/biases):
     if verbose:
-        print(f"=== [XQ-Forge v4.0] Loading {hf_root.name} ({meta.n_layers}L, H={meta.hidden_size}, FFN={meta.intermediate_size}, recipe={recipe.name}) ===", flush=True)
+        print(f"=== [XQ-Forge v4.0] Loading {hf_root.name} ({meta.arch_gguf}, {meta.n_layers}L, H={meta.hidden_size}, FFN={meta.intermediate_size}, recipe={recipe.name}) ===", flush=True)
 
+    pref = meta.weight_prefix
     sd: Dict[str, Any] = {}
-    sd["token_embd.weight"] = torch.from_numpy(st.read_f32("model.embed_tokens.weight")).half()
-    sd["output_norm.weight"] = torch.from_numpy(st.read_f32("model.norm.weight")).float()
-    if not meta.tie_word_embeddings and "lm_head.weight" in st:
-        sd["output.weight"] = torch.from_numpy(st.read_f32("lm_head.weight")).half()
+    sd["token_embd.weight"] = torch.from_numpy(st.read_f32(f"{pref}embed_tokens.weight")).half()
+    sd["output_norm.weight"] = torch.from_numpy(st.read_f32(f"{pref}norm.weight")).float()
+    lh_key = _resolve_lm_head_key(st, pref)
+    if not meta.tie_word_embeddings and lh_key is not None:
+        sd["output.weight"] = torch.from_numpy(st.read_f32(lh_key)).half()
     for l in range(meta.n_layers):
-        hp, gp = f"model.layers.{l}.", f"blk.{l}."
-        sd[gp + "attn_norm.weight"] = torch.from_numpy(st.read_f32(hp + "input_layernorm.weight")).float()
-        sd[gp + "ffn_norm.weight"] = torch.from_numpy(st.read_f32(hp + "post_attention_layernorm.weight")).float()
+        hp, gp = f"{pref}layers.{l}.", f"blk.{l}."
+        an_arr = st.read_f32(hp + "input_layernorm.weight")
+        sd[gp + "attn_norm.weight"] = torch.from_numpy(an_arr + 1.0 if meta.centered_layer_norms else an_arr).float()
+        if meta.has_post_attn_norm:
+            pan_arr = st.read_f32(hp + "post_attention_layernorm.weight")
+            sd[gp + "post_attention_norm.weight"] = torch.from_numpy(pan_arr + 1.0 if meta.centered_layer_norms else pan_arr).float()
+            fn_arr = st.read_f32(hp + "pre_feedforward_layernorm.weight")
+        else:
+            fn_arr = st.read_f32(hp + "post_attention_layernorm.weight")
+        sd[gp + "ffn_norm.weight"] = torch.from_numpy(fn_arr + 1.0 if meta.centered_layer_norms else fn_arr).float()
+        if meta.has_post_ffn_norm:
+            pfn_arr = st.read_f32(hp + "post_feedforward_layernorm.weight")
+            sd[gp + "post_ffw_norm.weight"] = torch.from_numpy(pfn_arr + 1.0 if meta.centered_layer_norms else pfn_arr).float()
         if meta.has_qk_norm:
-            sd[gp + "attn_q_norm.weight"] = torch.from_numpy(st.read_f32(hp + "self_attn.q_norm.weight")).float()
-            sd[gp + "attn_k_norm.weight"] = torch.from_numpy(st.read_f32(hp + "self_attn.k_norm.weight")).float()
-        for g_proj, hf_proj in PROJ_SPECS:
+            if meta.synth_qk_scale > 0.0:
+                sd[gp + "attn_q_norm.weight"] = torch.full((meta.head_dim,), float(meta.synth_qk_scale), dtype=torch.float32)
+                sd[gp + "attn_k_norm.weight"] = torch.ones((meta.head_dim,), dtype=torch.float32)
+            else:
+                sd[gp + "attn_q_norm.weight"] = torch.from_numpy(st.read_f32(hp + "self_attn.q_norm.weight")).float()
+                sd[gp + "attn_k_norm.weight"] = torch.from_numpy(st.read_f32(hp + "self_attn.k_norm.weight")).float()
+        for g_proj, hf_proj in meta.proj_specs:
             sd[gp + g_proj + ".weight"] = torch.from_numpy(st.read_f32(hp + hf_proj)).half()
             b_hk = (hp + hf_proj).replace(".weight", ".bias")
             if b_hk in st:
@@ -1296,7 +1649,7 @@ def _quantize_hf_dense_gpu_v4(
     tier_map: Dict[str, int] = {}
     q_dim = meta.n_head * meta.head_dim
     kv_dim = meta.n_head_kv * meta.head_dim
-    proj_shapes = {
+    proj_shapes: Dict[str, Tuple[int, int]] = {
         "attn_q": (q_dim, meta.hidden_size),
         "attn_k": (kv_dim, meta.hidden_size),
         "attn_v": (kv_dim, meta.hidden_size),
@@ -1305,6 +1658,8 @@ def _quantize_hf_dense_gpu_v4(
         "ffn_up": (meta.intermediate_size, meta.hidden_size),
         "ffn_down": (meta.hidden_size, meta.intermediate_size),
     }
+    if meta.has_attn_gate:
+        proj_shapes["attn_gate"] = (q_dim, meta.hidden_size)
 
     fisher_source = "none"
     if recipe.mixed:
@@ -1321,7 +1676,7 @@ def _quantize_hf_dense_gpu_v4(
             missing_keys = [
                 f"blk.{l}.{pn}"
                 for l in range(meta.n_layers)
-                for pn, _ in PROJ_SPECS
+                for pn, _ in meta.proj_specs
                 if f"blk.{l}.{pn}" not in fprof["txq_curve"]
             ]
             if missing_keys:
@@ -1347,7 +1702,10 @@ def _quantize_hf_dense_gpu_v4(
                 H_pf = torch.empty((n_prof, T_pf, meta.hidden_size), dtype=torch.float16)
                 for ci in range(n_prof):
                     ids = torch.from_numpy(calib_chunks[ci : ci + 1, :T_pf]).to(dev0)
-                    H_pf[ci] = F.embedding(ids, emb0)[0].cpu()
+                    em = F.embedding(ids, emb0)[0]
+                    if meta.has_embed_norm:
+                        em = rms_norm(em, None, meta.rms_eps)
+                    H_pf[ci] = em.cpu()
                 del emb0
                 torch.cuda.empty_cache()
 
@@ -1355,12 +1713,15 @@ def _quantize_hf_dense_gpu_v4(
                 for l in range(meta.n_layers):
                     p = f"blk.{l}."
                     an = sd[p + "attn_norm.weight"].to(dev0)
+                    pan = sd[p + "post_attention_norm.weight"].to(dev0) if meta.has_post_attn_norm else None
                     fn = sd[p + "ffn_norm.weight"].to(dev0)
+                    pfn = sd[p + "post_ffw_norm.weight"].to(dev0) if meta.has_post_ffn_norm else None
                     qn = sd[p + "attn_q_norm.weight"].to(dev0) if meta.has_qk_norm else None
                     kn = sd[p + "attn_k_norm.weight"].to(dev0) if meta.has_qk_norm else None
                     wq = sd[p + "attn_q.weight"].to(dev0)
                     wk = sd[p + "attn_k.weight"].to(dev0)
                     wv = sd[p + "attn_v.weight"].to(dev0)
+                    wgt = sd[p + "attn_gate.weight"].to(dev0) if meta.has_attn_gate else None
                     wo = sd[p + "attn_output.weight"].to(dev0)
                     bq = sd[p + "attn_q.bias"].to(dev0, dtype=torch.float16) if (p + "attn_q.bias") in sd else None
                     bk = sd[p + "attn_k.bias"].to(dev0, dtype=torch.float16) if (p + "attn_k.bias") in sd else None
@@ -1369,6 +1730,7 @@ def _quantize_hf_dense_gpu_v4(
                     wg = sd[p + "ffn_gate.weight"].to(dev0)
                     wu = sd[p + "ffn_up.weight"].to(dev0)
                     wd = sd[p + "ffn_down.weight"].to(dev0)
+                    use_rope_l = layer_uses_rope(l)
 
                     acc_ai = torch.zeros(meta.hidden_size, device=dev0, dtype=torch.float64)
                     acc_ao = torch.zeros(q_dim, device=dev0, dtype=torch.float64)
@@ -1386,26 +1748,36 @@ def _quantize_hf_dense_gpu_v4(
                         if qn is not None:
                             q = rms_norm(q, qn)
                             k = rms_norm(k, kn)
-                        q = apply_rope(q.transpose(1, 2), cos_p, sin_p)
-                        k = apply_rope(k.transpose(1, 2), cos_p, sin_p)
-                        at = F.scaled_dot_product_attention(
-                            q, k.repeat_interleave(n_rep, dim=1), v.repeat_interleave(n_rep, dim=1), is_causal=True
-                        ).transpose(1, 2).contiguous().view(b, T_pf, q_dim)
+                        q, k = q.transpose(1, 2), k.transpose(1, 2)
+                        if use_rope_l:
+                            q = apply_rope(q, cos_p, sin_p)
+                            k = apply_rope(k, cos_p, sin_p)
+                        at = sdpa_layer(q, k, v, l, T_pf, n_rep).transpose(1, 2).contiguous().view(b, T_pf, q_dim)
+                        if wgt is not None:
+                            at = at * torch.sigmoid(F.linear(xn, wgt).float()).to(at.dtype)
                         acc_ao += at.reshape(-1, q_dim).double().pow(2).sum(dim=0) * inv_tok
-                        hm = ht + F.linear(at, wo, bo)
+                        ap = F.linear(at, wo, bo)
+                        if pan is not None:
+                            ap = rms_norm(ap, pan, post_eps)
+                        hm = ht + ap
                         fnt = rms_norm(hm, fn)
                         acc_fi += fnt.reshape(-1, meta.hidden_size).double().pow(2).sum(dim=0) * inv_tok
                         mid = F.silu(F.linear(fnt, wg)) * F.linear(fnt, wu)
                         acc_fd += mid.reshape(-1, meta.intermediate_size).double().pow(2).sum(dim=0) * inv_tok
-                        H_pf[ci : ci + b] = (hm + F.linear(mid, wd)).cpu()
+                        fp_out = F.linear(mid, wd)
+                        if pfn is not None:
+                            fp_out = rms_norm(fp_out, pfn, post_eps)
+                        H_pf[ci : ci + b] = (hm + fp_out).cpu()
                     x_e2[p + "attn_q"] = acc_ai.float().cpu()
                     x_e2[p + "attn_k"] = acc_ai.float().cpu()
                     x_e2[p + "attn_v"] = acc_ai.float().cpu()
+                    if meta.has_attn_gate:
+                        x_e2[p + "attn_gate"] = acc_ai.float().cpu()
                     x_e2[p + "attn_output"] = acc_ao.float().cpu()
                     x_e2[p + "ffn_gate"] = acc_fi.float().cpu()
                     x_e2[p + "ffn_up"] = acc_fi.float().cpu()
                     x_e2[p + "ffn_down"] = acc_fd.float().cpu()
-                    del an, fn, qn, kn, wq, wk, wv, wo, bq, bk, bv, bo, wg, wu, wd
+                    del an, pan, fn, pfn, qn, kn, wq, wk, wv, wgt, wo, bq, bk, bv, bo, wg, wu, wd
                 del H_pf
                 torch.cuda.empty_cache()
 
@@ -1413,14 +1785,16 @@ def _quantize_hf_dense_gpu_v4(
             # Empirical SQNR ladder (dB) matching measured XQ v4.0 Gaussian/LLM curves:
             KS_SQNR_DB = {3: 8.40, 4: 11.40, 5: 14.40, 6: 17.40, 7: 20.40, 8: 23.40}
             ROLE_MULT = {
-                "attn_q": 1.35, "attn_k": 1.65, "attn_v": 2.10, "attn_output": 1.50,
+                "attn_q": 1.35, "attn_k": 1.65, "attn_v": 2.10, "attn_gate": 1.45, "attn_output": 1.50,
                 "ffn_gate": 1.00, "ffn_up": 1.00, "ffn_down": 1.45,
             }
             curve_gen: Dict[str, Dict[int, Dict[str, Any]]] = {}
             for l in range(meta.n_layers):
-                # U-shaped layer prior (first 2 & last 2 layers are highest sensitivity):
+                # U-shaped layer prior (first 2 & last 2 layers are highest sensitivity; global NoPE layers also boosted):
                 l_mult = 2.40 if (l == 0 or l == meta.n_layers - 1) else (1.50 if (l == 1 or l == meta.n_layers - 2) else 1.00)
-                for pn, _ in PROJ_SPECS:
+                if meta.is_muse_glimmer and layer_swa_win(l) == 0:
+                    l_mult *= 1.15
+                for pn, _ in meta.proj_specs:
                     key = f"blk.{l}.{pn}"
                     W = sd[key + ".weight"].float()
                     M_r, K_c = W.shape
@@ -1450,7 +1824,7 @@ def _quantize_hf_dense_gpu_v4(
             cand_t = [t for t in ALL_T if recipe.min_tier <= t[0] <= recipe.max_tier]
             tensor_cands: Dict[str, List[LayerCandidate]] = {}
             for l in range(meta.n_layers):
-                for pn, _ in PROJ_SPECS:
+                for pn, _ in meta.proj_specs:
                     key = f"blk.{l}.{pn}"
                     M_r, K_c = proj_shapes[pn]
                     tensor_cands[key] = [
@@ -1461,7 +1835,7 @@ def _quantize_hf_dense_gpu_v4(
                         )
                         for ti, ks, bpw, bb in cand_t
                     ]
-            fused_groups = build_144_engine_fused_groups(meta.n_layers)
+            fused_groups = build_144_engine_fused_groups(meta.n_layers, has_attn_gate=meta.has_attn_gate)
             tot_el = sum(meta.n_layers * m * k for m, k in proj_shapes.values())
             max_bytes = int(round(tot_el * eff_target_bpw / 8.0))
             sel, used_b, tot_l = allocate_fused_group_budget(tensor_cands, fused_groups, max_bytes)
@@ -1502,7 +1876,7 @@ def _quantize_hf_dense_gpu_v4(
                     flush=True,
                 )
     else:
-        tier_map = {f"blk.{l}.{pn}": recipe.default_tier for l in range(meta.n_layers) for pn, _ in PROJ_SPECS}
+        tier_map = {f"blk.{l}.{pn}": recipe.default_tier for l in range(meta.n_layers) for pn, _ in meta.proj_specs}
 
     # 3. Layer-Sequential Asymmetric GPTAQ + Beam-32 LA-6 + Fixed-RH Monotonic BCD:
     R128_0 = build_r128(dev0, torch.float32)
@@ -1525,7 +1899,10 @@ def _quantize_hf_dense_gpu_v4(
         H_t = torch.empty((N_ch, T, meta.hidden_size), dtype=torch.float16)
         for ci in range(N_ch):
             ids = torch.from_numpy(calib_chunks[ci : ci + 1]).to(dev0)
-            H_t[ci] = F.embedding(ids, emb0)[0].cpu()
+            em = F.embedding(ids, emb0)[0]
+            if meta.has_embed_norm:
+                em = rms_norm(em, None, meta.rms_eps)
+            H_t[ci] = em.cpu()
         H_s = H_t.clone()
         del emb0
         torch.cuda.empty_cache()
@@ -1541,18 +1918,78 @@ def _quantize_hf_dense_gpu_v4(
             return quantize_matrix_txq_v4(W_t, Hs, Gs, tv, R128_0, dev0, fout_vec=fv)
 
         quant_layers: List[Dict[str, Dict[str, Any]]] = []
+        layer_dir: Optional[Path] = None
+        start_layer = 0
+        if resume_layers and save_ckpt_path:
+            layer_dir = Path(str(save_ckpt_path) + ".layers")
+            resume_sig = {
+                "version": 1,
+                "model_name": meta.model_name,
+                "n_layers": int(meta.n_layers),
+                "recipe": recipe.name,
+                "fam": fam,
+                "eff_target_bpw": round(float(eff_target_bpw), 6),
+                "lmhead_mode": lmhead_mode,
+                "asym_alpha": float(asym_alpha),
+                "damp_rel": float(damp_rel),
+                "bcd_sweeps": int(bcd_sweeps),
+                "lookahead": int(lookahead),
+                "calib_shape": tuple(int(x) for x in calib_chunks.shape),
+                "calib_crc": int(np.sum(calib_chunks[: min(4, N_ch), : min(32, T)].astype(np.int64))),
+                "tier_map": dict(tier_map),
+            }
+
+            def _atomic_torch_save(obj: Any, dst: Path) -> None:
+                tmp = dst.with_name(dst.name + ".tmp")
+                torch.save(obj, str(tmp))
+                os.replace(str(tmp), str(dst))
+
+            meta_p = layer_dir / "meta.pt"
+            state_p = layer_dir / "state.pt"
+            if meta_p.is_file() and state_p.is_file():
+                saved_sig = torch.load(str(meta_p), map_location="cpu", weights_only=False)
+                if saved_sig != resume_sig:
+                    raise ValueError(
+                        f"Resume checkpoint signature mismatch in '{layer_dir}'. "
+                        "Remove the stale '.layers' directory or pass a new --save-ckpt path."
+                    )
+                st_ckpt = torch.load(str(state_p), map_location="cpu", weights_only=False)
+                next_l = int(st_ckpt["next_layer"])
+                if not (0 <= next_l <= meta.n_layers):
+                    raise ValueError(f"Corrupt resume state next_layer={next_l} in '{state_p}'")
+                for prev_l in range(next_l):
+                    lp = layer_dir / f"layer_{prev_l:03d}.pt"
+                    if not lp.is_file():
+                        raise FileNotFoundError(f"Missing resumed layer checkpoint: {lp}")
+                    quant_layers.append(torch.load(str(lp), map_location="cpu", weights_only=False))
+                H_t = st_ckpt["H_t"]
+                H_s = st_ckpt["H_s"]
+                start_layer = next_l
+                if verbose:
+                    print(
+                        f"  [XQ-Forge v4.0 Resume] Restored {start_layer}/{meta.n_layers} layers from {layer_dir}",
+                        flush=True,
+                    )
+            else:
+                layer_dir.mkdir(parents=True, exist_ok=True)
+                _atomic_torch_save(resume_sig, meta_p)
+
         t_q0 = time.time()
-        for l in range(meta.n_layers):
+        for l in range(start_layer, meta.n_layers):
             t_l = time.time()
             p = f"blk.{l}."
+            use_rope_l = layer_uses_rope(l)
             L_orig = {
                 "attn_norm": sd[p + "attn_norm.weight"].to(dev0),
+                "post_attn_norm": sd[p + "post_attention_norm.weight"].to(dev0) if meta.has_post_attn_norm else None,
                 "ffn_norm": sd[p + "ffn_norm.weight"].to(dev0),
+                "post_ffn_norm": sd[p + "post_ffw_norm.weight"].to(dev0) if meta.has_post_ffn_norm else None,
                 "q_norm": sd[p + "attn_q_norm.weight"].to(dev0) if meta.has_qk_norm else None,
                 "k_norm": sd[p + "attn_k_norm.weight"].to(dev0) if meta.has_qk_norm else None,
                 "attn_q": sd[p + "attn_q.weight"].to(dev0),
                 "attn_k": sd[p + "attn_k.weight"].to(dev0),
                 "attn_v": sd[p + "attn_v.weight"].to(dev0),
+                "attn_gate": sd[p + "attn_gate.weight"].to(dev0) if meta.has_attn_gate else None,
                 "attn_output": sd[p + "attn_output.weight"].to(dev0),
                 "attn_q_bias": sd[p + "attn_q.bias"].to(dev0, dtype=torch.float16) if (p + "attn_q.bias") in sd else None,
                 "attn_k_bias": sd[p + "attn_k.bias"].to(dev0, dtype=torch.float16) if (p + "attn_k.bias") in sd else None,
@@ -1575,25 +2012,29 @@ def _quantize_hf_dense_gpu_v4(
             q_projs: Dict[str, Dict[str, Any]] = {}
             if fam in ("vxq", "atxq") and dual_gpu:
                 H_ai_1, G_ai_1 = H_ai.to(dev1), G_ai.to(dev1)
-                def _run_kv() -> Tuple[Dict[str, Any], Dict[str, Any]]:
-                    return (
-                        q_one(p + "attn_k", sd[p + "attn_k.weight"], H_ai_1, G_ai_1, dev1),
-                        q_one(p + "attn_v", sd[p + "attn_v.weight"], H_ai_1, G_ai_1, dev1),
-                    )
+                def _run_kv_and_gate() -> Tuple[Dict[str, Any], Dict[str, Any], Optional[Dict[str, Any]]]:
+                    qk_r = q_one(p + "attn_k", sd[p + "attn_k.weight"], H_ai_1, G_ai_1, dev1)
+                    qv_r = q_one(p + "attn_v", sd[p + "attn_v.weight"], H_ai_1, G_ai_1, dev1)
+                    qg_r = q_one(p + "attn_gate", sd[p + "attn_gate.weight"], H_ai_1, G_ai_1, dev1) if meta.has_attn_gate else None
+                    return qk_r, qv_r, qg_r
                 with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
                     fq = ex.submit(q_one, p + "attn_q", L_orig["attn_q"], H_ai, G_ai, dev0)
-                    fkv = ex.submit(_run_kv)
+                    fkv = ex.submit(_run_kv_and_gate)
                     q_projs["attn_q"] = fq.result()
-                    q_projs["attn_k"], q_projs["attn_v"] = fkv.result()
+                    q_projs["attn_k"], q_projs["attn_v"], qg_res = fkv.result()
+                    if qg_res is not None:
+                        q_projs["attn_gate"] = qg_res
                 del H_ai_1, G_ai_1
             else:
-                for pn in ("attn_q", "attn_k", "attn_v"):
+                q_names = ("attn_q", "attn_k", "attn_v", "attn_gate") if meta.has_attn_gate else ("attn_q", "attn_k", "attn_v")
+                for pn in q_names:
                     q_projs[pn] = q_one(p + pn, L_orig[pn], H_ai, G_ai, dev0)
             del H_ai, G_ai
 
             wq_s = q_projs["attn_q"]["W_hat_fp16"].to(dev0)
             wk_s = q_projs["attn_k"]["W_hat_fp16"].to(dev0)
             wv_s = q_projs["attn_v"]["W_hat_fp16"].to(dev0)
+            wgt_s = q_projs["attn_gate"]["W_hat_fp16"].to(dev0) if meta.has_attn_gate else None
 
             H_ao = torch.zeros((q_dim, q_dim), device=dev0, dtype=torch.float64)
             G_ao = torch.zeros((q_dim, q_dim), device=dev0, dtype=torch.float64)
@@ -1606,10 +2047,12 @@ def _quantize_hf_dense_gpu_v4(
                 if L_orig["q_norm"] is not None:
                     qt = rms_norm(qt, L_orig["q_norm"])
                     kt = rms_norm(kt, L_orig["k_norm"])
-                qt, kt = apply_rope(qt.transpose(1, 2), cos0, sin0), apply_rope(kt.transpose(1, 2), cos0, sin0)
-                at_t = F.scaled_dot_product_attention(
-                    qt, kt.repeat_interleave(n_rep, dim=1), vt.repeat_interleave(n_rep, dim=1), is_causal=True
-                ).transpose(1, 2).contiguous().view(-1, q_dim)
+                qt, kt = qt.transpose(1, 2), kt.transpose(1, 2)
+                if use_rope_l:
+                    qt, kt = apply_rope(qt, cos0, sin0), apply_rope(kt, cos0, sin0)
+                at_t = sdpa_layer(qt, kt, vt, l, T, n_rep).transpose(1, 2).contiguous().view(-1, q_dim)
+                if L_orig["attn_gate"] is not None:
+                    at_t = at_t * torch.sigmoid(F.linear(xnt.reshape(-1, meta.hidden_size), L_orig["attn_gate"]).float()).to(at_t.dtype)
 
                 xns = rms_norm(H_s[ci : ci + b].to(dev0), L_orig["attn_norm"])
                 qs = F.linear(xns, wq_s, L_orig["attn_q_bias"]).view(b, T, meta.n_head, meta.head_dim)
@@ -1618,10 +2061,12 @@ def _quantize_hf_dense_gpu_v4(
                 if L_orig["q_norm"] is not None:
                     qs = rms_norm(qs, L_orig["q_norm"])
                     ks = rms_norm(ks, L_orig["k_norm"])
-                qs, ks = apply_rope(qs.transpose(1, 2), cos0, sin0), apply_rope(ks.transpose(1, 2), cos0, sin0)
-                at_s = F.scaled_dot_product_attention(
-                    qs, ks.repeat_interleave(n_rep, dim=1), vs.repeat_interleave(n_rep, dim=1), is_causal=True
-                ).transpose(1, 2).contiguous().view(-1, q_dim)
+                qs, ks = qs.transpose(1, 2), ks.transpose(1, 2)
+                if use_rope_l:
+                    qs, ks = apply_rope(qs, cos0, sin0), apply_rope(ks, cos0, sin0)
+                at_s = sdpa_layer(qs, ks, vs, l, T, n_rep).transpose(1, 2).contiguous().view(-1, q_dim)
+                if wgt_s is not None:
+                    at_s = at_s * torch.sigmoid(F.linear(xns.reshape(-1, meta.hidden_size), wgt_s).float()).to(at_s.dtype)
 
                 at_tr = rot_fwd(at_t.float(), R128_0).double()
                 at_sr = rot_fwd(at_s.float(), R128_0).double()
@@ -1646,33 +2091,44 @@ def _quantize_hf_dense_gpu_v4(
                 vt = F.linear(xnt, L_orig["attn_v"], L_orig["attn_v_bias"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                 if L_orig["q_norm"] is not None:
                     qt, kt = rms_norm(qt, L_orig["q_norm"]), rms_norm(kt, L_orig["k_norm"])
-                qt, kt = apply_rope(qt.transpose(1, 2), cos0, sin0), apply_rope(kt.transpose(1, 2), cos0, sin0)
-                ht_m = ht + F.linear(
-                    F.scaled_dot_product_attention(qt, kt.repeat_interleave(n_rep, dim=1), vt.repeat_interleave(n_rep, dim=1), is_causal=True)
-                    .transpose(1, 2).contiguous().view(b, T, q_dim),
-                    L_orig["attn_output"],
-                    L_orig["attn_output_bias"],
-                )
+                qt, kt = qt.transpose(1, 2), kt.transpose(1, 2)
+                if use_rope_l:
+                    qt, kt = apply_rope(qt, cos0, sin0), apply_rope(kt, cos0, sin0)
+                at_tm = sdpa_layer(qt, kt, vt, l, T, n_rep).transpose(1, 2).contiguous().view(b, T, q_dim)
+                if L_orig["attn_gate"] is not None:
+                    at_tm = at_tm * torch.sigmoid(F.linear(xnt, L_orig["attn_gate"]).float()).to(at_tm.dtype)
+                ap_t = F.linear(at_tm, L_orig["attn_output"], L_orig["attn_output_bias"])
+                if L_orig["post_attn_norm"] is not None:
+                    ap_t = rms_norm(ap_t, L_orig["post_attn_norm"], post_eps)
+                ht_m = ht + ap_t
+
                 xns = rms_norm(hs, L_orig["attn_norm"])
                 qs = F.linear(xns, wq_s, L_orig["attn_q_bias"]).view(b, T, meta.n_head, meta.head_dim)
                 ks = F.linear(xns, wk_s, L_orig["attn_k_bias"]).view(b, T, meta.n_head_kv, meta.head_dim)
                 vs = F.linear(xns, wv_s, L_orig["attn_v_bias"]).view(b, T, meta.n_head_kv, meta.head_dim).transpose(1, 2)
                 if L_orig["q_norm"] is not None:
                     qs, ks = rms_norm(qs, L_orig["q_norm"]), rms_norm(ks, L_orig["k_norm"])
-                qs, ks = apply_rope(qs.transpose(1, 2), cos0, sin0), apply_rope(ks.transpose(1, 2), cos0, sin0)
-                hs_m = hs + F.linear(
-                    F.scaled_dot_product_attention(qs, ks.repeat_interleave(n_rep, dim=1), vs.repeat_interleave(n_rep, dim=1), is_causal=True)
-                    .transpose(1, 2).contiguous().view(b, T, q_dim),
-                    wo_s,
-                    L_orig["attn_output_bias"],
-                )
+                qs, ks = qs.transpose(1, 2), ks.transpose(1, 2)
+                if use_rope_l:
+                    qs, ks = apply_rope(qs, cos0, sin0), apply_rope(ks, cos0, sin0)
+                at_sm = sdpa_layer(qs, ks, vs, l, T, n_rep).transpose(1, 2).contiguous().view(b, T, q_dim)
+                if wgt_s is not None:
+                    at_sm = at_sm * torch.sigmoid(F.linear(xns, wgt_s).float()).to(at_sm.dtype)
+                ap_s = F.linear(at_sm, wo_s, L_orig["attn_output_bias"])
+                if L_orig["post_attn_norm"] is not None:
+                    ap_s = rms_norm(ap_s, L_orig["post_attn_norm"], post_eps)
+                hs_m = hs + ap_s
+
                 H_t_mid[ci : ci + b] = ht_m.cpu()
                 H_s_mid[ci : ci + b] = hs_m.cpu()
                 fnt = rot_fwd(rms_norm(ht_m, L_orig["ffn_norm"]).reshape(-1, meta.hidden_size).float(), R128_0).double()
                 fns = rot_fwd(rms_norm(hs_m, L_orig["ffn_norm"]).reshape(-1, meta.hidden_size).float(), R128_0).double()
                 H_fi += (fns.T @ fns) * inv_N
                 G_fi += (fnt.T @ fns) * inv_N
-            del wq_s, wk_s, wv_s, wo_s
+            del wq_s, wk_s, wv_s, wgt_s, wo_s
+            for _ak in ("attn_q", "attn_k", "attn_v", "attn_gate", "attn_output", "attn_norm", "post_attn_norm", "q_norm", "k_norm", "attn_q_bias", "attn_k_bias", "attn_v_bias", "attn_output_bias"):
+                L_orig[_ak] = None
+            torch.cuda.empty_cache()
 
             if fam in ("vxq", "atxq") and dual_gpu:
                 H_fi_1, G_fi_1 = H_fi.to(dev1), G_fi.to(dev1)
@@ -1689,24 +2145,64 @@ def _quantize_hf_dense_gpu_v4(
             wup_s = q_projs["ffn_up"]["W_hat_fp16"].to(dev0)
             del H_fi, G_fi
 
-            H_fd = torch.zeros((meta.intermediate_size, meta.intermediate_size), device=dev0, dtype=torch.float64)
-            G_fd = torch.zeros((meta.intermediate_size, meta.intermediate_size), device=dev0, dtype=torch.float64)
-            for ci in range(0, N_ch, BS):
-                b = min(BS, N_ch - ci)
-                fnt = rms_norm(H_t_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
-                fns = rms_norm(H_s_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
-                mt = rot_fwd((F.silu(F.linear(fnt, L_orig["ffn_gate"])) * F.linear(fnt, L_orig["ffn_up"])).reshape(-1, meta.intermediate_size).float(), R128_0).double()
-                ms = rot_fwd((F.silu(F.linear(fns, wgate_s)) * F.linear(fns, wup_s)).reshape(-1, meta.intermediate_size).float(), R128_0).double()
-                H_fd += (ms.T @ ms) * inv_N
-                G_fd += (mt.T @ ms) * inv_N
-
             if meta.intermediate_size > 8192:
-                H_fd_c, G_fd_c = H_fd.cpu(), G_fd.cpu()
-                del H_fd, G_fd
+                # Wide FFN down_proj Hessians (`K=19968`, 3.19 GiB each):
+                # When >= 9.0 GiB VRAM is free (e.g. solo 16GB V100), accumulate exact FP64 H_fd/G_fd directly on GPU
+                # (1 single D2H copy instead of 32x = 102 GB PCIe copies!), then temporarily free ffn_gate/up weights
+                # so ffn_down enters quantize_matrix_trellis_v4 with ~15 GiB free for 100% GPU FP64 Cholesky/BCD!
+                torch.cuda.empty_cache()
+                free_fd_b, _ = torch.cuda.mem_get_info(dev0)
+                if free_fd_b >= int(9.0 * (1024 ** 3)):
+                    H_fd_g = torch.zeros((meta.intermediate_size, meta.intermediate_size), device=dev0, dtype=torch.float64)
+                    G_fd_g = torch.zeros((meta.intermediate_size, meta.intermediate_size), device=dev0, dtype=torch.float64)
+                    for ci in range(0, N_ch, BS):
+                        b = min(BS, N_ch - ci)
+                        fnt = rms_norm(H_t_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
+                        fns = rms_norm(H_s_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
+                        mt_d = rot_fwd((F.silu(F.linear(fnt, L_orig["ffn_gate"])) * F.linear(fnt, L_orig["ffn_up"])).reshape(-1, meta.intermediate_size).float(), R128_0).double()
+                        ms_d = rot_fwd((F.silu(F.linear(fns, wgate_s)) * F.linear(fns, wup_s)).reshape(-1, meta.intermediate_size).float(), R128_0).double()
+                        H_fd_g.addmm_(ms_d.T, ms_d, beta=1.0, alpha=inv_N)
+                        G_fd_g.addmm_(mt_d.T, ms_d, beta=1.0, alpha=inv_N)
+                        del fnt, fns, mt_d, ms_d
+                    H_fd_c = H_fd_g.cpu()
+                    del H_fd_g
+                    G_fd_c = G_fd_g.cpu()
+                    del G_fd_g
+                else:
+                    H_fd_c = torch.zeros((meta.intermediate_size, meta.intermediate_size), dtype=torch.float64)
+                    G_fd_c = torch.zeros((meta.intermediate_size, meta.intermediate_size), dtype=torch.float64)
+                    for ci in range(0, N_ch, BS):
+                        b = min(BS, N_ch - ci)
+                        fnt = rms_norm(H_t_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
+                        fns = rms_norm(H_s_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
+                        mt = rot_fwd((F.silu(F.linear(fnt, L_orig["ffn_gate"])) * F.linear(fnt, L_orig["ffn_up"])).reshape(-1, meta.intermediate_size).float(), R128_0)
+                        ms = rot_fwd((F.silu(F.linear(fns, wgate_s)) * F.linear(fns, wup_s)).reshape(-1, meta.intermediate_size).float(), R128_0)
+                        H_fd_c += (ms.T @ ms).cpu().double() * inv_N
+                        G_fd_c += (mt.T @ ms).cpu().double() * inv_N
+                        del fnt, fns, mt, ms
+                # Temporarily release ffn_gate/up GPU copies (~1.1 GB) while quantizing wide-K ffn_down:
+                L_orig["ffn_gate"] = None
+                L_orig["ffn_up"] = None
+                del wgate_s, wup_s
                 torch.cuda.empty_cache()
                 q_projs["ffn_down"] = q_one(p + "ffn_down", L_orig["ffn_down"], H_fd_c, G_fd_c, dev0)
                 del H_fd_c, G_fd_c
+                torch.cuda.empty_cache()
+                L_orig["ffn_gate"] = sd[p + "ffn_gate.weight"].to(dev0)
+                L_orig["ffn_up"] = sd[p + "ffn_up.weight"].to(dev0)
+                wgate_s = q_projs["ffn_gate"]["W_hat_fp16"].to(dev0)
+                wup_s = q_projs["ffn_up"]["W_hat_fp16"].to(dev0)
             else:
+                H_fd = torch.zeros((meta.intermediate_size, meta.intermediate_size), device=dev0, dtype=torch.float64)
+                G_fd = torch.zeros((meta.intermediate_size, meta.intermediate_size), device=dev0, dtype=torch.float64)
+                for ci in range(0, N_ch, BS):
+                    b = min(BS, N_ch - ci)
+                    fnt = rms_norm(H_t_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
+                    fns = rms_norm(H_s_mid[ci : ci + b].to(dev0), L_orig["ffn_norm"])
+                    mt = rot_fwd((F.silu(F.linear(fnt, L_orig["ffn_gate"])) * F.linear(fnt, L_orig["ffn_up"])).reshape(-1, meta.intermediate_size).float(), R128_0).double()
+                    ms = rot_fwd((F.silu(F.linear(fns, wgate_s)) * F.linear(fns, wup_s)).reshape(-1, meta.intermediate_size).float(), R128_0).double()
+                    H_fd += (ms.T @ ms) * inv_N
+                    G_fd += (mt.T @ ms) * inv_N
                 q_projs["ffn_down"] = q_one(p + "ffn_down", L_orig["ffn_down"], H_fd, G_fd, dev0)
                 del H_fd, G_fd
             torch.cuda.empty_cache()
@@ -1718,15 +2214,23 @@ def _quantize_hf_dense_gpu_v4(
                 hs_m = H_s_mid[ci : ci + b].to(dev0)
                 fnt = rms_norm(ht_m, L_orig["ffn_norm"])
                 fns = rms_norm(hs_m, L_orig["ffn_norm"])
-                H_t[ci : ci + b] = (ht_m + F.linear(F.silu(F.linear(fnt, L_orig["ffn_gate"])) * F.linear(fnt, L_orig["ffn_up"]), L_orig["ffn_down"])).cpu()
-                H_s[ci : ci + b] = (hs_m + F.linear(F.silu(F.linear(fns, wgate_s)) * F.linear(fns, wup_s), wdown_s)).cpu()
+                ft_o = F.linear(F.silu(F.linear(fnt, L_orig["ffn_gate"])) * F.linear(fnt, L_orig["ffn_up"]), L_orig["ffn_down"])
+                fs_o = F.linear(F.silu(F.linear(fns, wgate_s)) * F.linear(fns, wup_s), wdown_s)
+                if L_orig["post_ffn_norm"] is not None:
+                    ft_o = rms_norm(ft_o, L_orig["post_ffn_norm"], post_eps)
+                    fs_o = rms_norm(fs_o, L_orig["post_ffn_norm"], post_eps)
+                H_t[ci : ci + b] = (ht_m + ft_o).cpu()
+                H_s[ci : ci + b] = (hs_m + fs_o).cpu()
 
             for pn in q_projs:
                 del q_projs[pn]["W_hat_fp16"]
             quant_layers.append(q_projs)
+            if layer_dir is not None:
+                _atomic_torch_save(q_projs, layer_dir / f"layer_{l:03d}.pt")
+                _atomic_torch_save({"next_layer": l + 1, "H_t": H_t, "H_s": H_s}, layer_dir / "state.pt")
             del wgate_s, wup_s, wdown_s, H_t_mid, H_s_mid, L_orig
             torch.cuda.empty_cache()
-            if verbose and ((l + 1) % 4 == 0 or l == 0 or l == meta.n_layers - 1):
+            if verbose:
                 print(
                     f"  [Layer {l + 1:2d}/{meta.n_layers} {fam.upper()}] {time.time() - t_l:.1f}s "
                     f"(elapsed {time.time() - t_q0:.1f}s)",
@@ -1795,7 +2299,7 @@ def _quantize_hf_dense_gpu_v4(
                 hp = rms_norm(H_t[ci].to(dev0), out_n)[:-1]
                 for s0 in range(0, T - 1, 256):
                     s1 = min(T - 1, s0 + 256)
-                    z = F.linear(hp[s0:s1], w_lm_t).float()
+                    z = apply_final_logits_transform(F.linear(hp[s0:s1], w_lm_t).float())
                     probs = torch.softmax(z, dim=-1)
                     pv, pi = torch.topk(probs, k=64, dim=-1)
                     tr_idx[ci, s0:s1] = pi.to(torch.int32).cpu()
@@ -1850,19 +2354,29 @@ def _quantize_hf_dense_gpu_v4(
         class _Blk(nn.Module):
             def __init__(self, l_idx: int) -> None:
                 super().__init__()
+                self.l_idx = l_idx
                 p = f"blk.{l_idx}."
                 self.register_buffer("an0", sd[p + "attn_norm.weight"].float().clone())
                 self.register_buffer("fn0", sd[p + "ffn_norm.weight"].float().clone())
                 self.an_g = nn.Parameter(torch.ones_like(self.an0))
                 self.fn_g = nn.Parameter(torch.ones_like(self.fn0))
+                self.has_pan = meta.has_post_attn_norm
+                if self.has_pan:
+                    self.register_buffer("pan0", sd[p + "post_attention_norm.weight"].float().clone())
+                    self.pan_g = nn.Parameter(torch.ones_like(self.pan0))
+                self.has_pfn = meta.has_post_ffn_norm
+                if self.has_pfn:
+                    self.register_buffer("pfn0", sd[p + "post_ffw_norm.weight"].float().clone())
+                    self.pfn_g = nn.Parameter(torch.ones_like(self.pfn0))
                 self.has_qk = meta.has_qk_norm
                 if self.has_qk:
                     self.register_buffer("qn0", sd[p + "attn_q_norm.weight"].float().clone())
                     self.register_buffer("kn0", sd[p + "attn_k_norm.weight"].float().clone())
                     self.qn_g = nn.Parameter(torch.ones_like(self.qn0))
                     self.kn_g = nn.Parameter(torch.ones_like(self.kn0))
+                self.has_agate = meta.has_attn_gate
                 sk = "row_scale" if fam == "txq" else "blk_scales"
-                for pn, _ in PROJ_SPECS:
+                for pn, _ in meta.proj_specs:
                     b_t = sd.get(p + pn + ".bias")
                     setattr(self, pn, _FrozenLin(quant_layers[l_idx][pn]["Q_int_rot"], quant_layers[l_idx][pn][sk], fam, bias=b_t))
 
@@ -1875,13 +2389,21 @@ def _quantize_hf_dense_gpu_v4(
                 if self.has_qk:
                     q = rms_norm(q, self.qn0 * torch.clamp(self.qn_g, 0.5, 1.5))
                     k = rms_norm(k, self.kn0 * torch.clamp(self.kn_g, 0.5, 1.5))
-                q, k = apply_rope(q.transpose(1, 2), cos, sin), apply_rope(k.transpose(1, 2), cos, sin)
-                at = F.scaled_dot_product_attention(
-                    q, k.repeat_interleave(n_rep, dim=1), v.repeat_interleave(n_rep, dim=1), is_causal=True
-                ).transpose(1, 2).contiguous().view(B_b, T_t, q_dim)
-                h = h + self.attn_output(at, R16)
+                q, k = q.transpose(1, 2), k.transpose(1, 2)
+                if layer_uses_rope(self.l_idx):
+                    q, k = apply_rope(q, cos, sin), apply_rope(k, cos, sin)
+                at = sdpa_layer(q, k, v, self.l_idx, T_t, n_rep).transpose(1, 2).contiguous().view(B_b, T_t, q_dim)
+                if self.has_agate:
+                    at = at * torch.sigmoid(self.attn_gate(xn, R16).float()).to(at.dtype)
+                ap = self.attn_output(at, R16)
+                if self.has_pan:
+                    ap = rms_norm(ap, self.pan0 * torch.clamp(self.pan_g, 0.5, 1.5), post_eps)
+                h = h + ap
                 fn = rms_norm(h, self.fn0 * torch.clamp(self.fn_g, 0.5, 1.5))
-                return h + self.ffn_down(F.silu(self.ffn_gate(fn, R16)) * self.ffn_up(fn, R16), R16)
+                fp_out = self.ffn_down(F.silu(self.ffn_gate(fn, R16)) * self.ffn_up(fn, R16), R16)
+                if self.has_pfn:
+                    fp_out = rms_norm(fp_out, self.pfn0 * torch.clamp(self.pfn_g, 0.5, 1.5), post_eps)
+                return h + fp_out
 
         class _Student(nn.Module):
             def __init__(self) -> None:
@@ -1907,12 +2429,14 @@ def _quantize_hf_dense_gpu_v4(
                 self.blocks = nn.ModuleList([_Blk(l).to(dev0 if l < split else end_dev) for l in range(meta.n_layers)])
 
             def lm_logits(self, hs: Any) -> Any:
-                if self.lm_xq is not None:
-                    return self.lm_xq(hs, self.R1).float()
-                return F.linear(hs, self.lm_raw).float()
+                z = self.lm_xq(hs, self.R1).float() if self.lm_xq is not None else F.linear(hs, self.lm_raw).float()
+                return apply_final_logits_transform(z)
 
             def forward(self, x_ids: Any) -> Any:
-                h = F.embedding(x_ids, self.emb).detach().requires_grad_(True)
+                h0 = F.embedding(x_ids, self.emb)
+                if meta.has_embed_norm:
+                    h0 = rms_norm(h0, None, meta.rms_eps)
+                h = h0.detach().requires_grad_(True)
                 for l_i, blk in enumerate(self.blocks):
                     if dual_gpu and l_i == split:
                         h = h.to(self.end_dev)
@@ -1993,11 +2517,15 @@ def _quantize_hf_dense_gpu_v4(
             for l_i, blk in enumerate(student.blocks):
                 p = f"blk.{l_i}."
                 healed_norms[p + "attn_norm.weight"] = (blk.an0 * torch.clamp(blk.an_g, 0.5, 1.5)).detach().cpu().float().numpy()
+                if blk.has_pan:
+                    healed_norms[p + "post_attention_norm.weight"] = (blk.pan0 * torch.clamp(blk.pan_g, 0.5, 1.5)).detach().cpu().float().numpy()
                 healed_norms[p + "ffn_norm.weight"] = (blk.fn0 * torch.clamp(blk.fn_g, 0.5, 1.5)).detach().cpu().float().numpy()
+                if blk.has_pfn:
+                    healed_norms[p + "post_ffw_norm.weight"] = (blk.pfn0 * torch.clamp(blk.pfn_g, 0.5, 1.5)).detach().cpu().float().numpy()
                 if blk.has_qk:
                     healed_norms[p + "attn_q_norm.weight"] = (blk.qn0 * torch.clamp(blk.qn_g, 0.5, 1.5)).detach().cpu().float().numpy()
                     healed_norms[p + "attn_k_norm.weight"] = (blk.kn0 * torch.clamp(blk.kn_g, 0.5, 1.5)).detach().cpu().float().numpy()
-                for pn, _ in PROJ_SPECS:
+                for pn, _ in meta.proj_specs:
                     mod = getattr(blk, pn)
                     se = mod.eff_scale().detach().cpu()
                     if fam == "txq":
@@ -2056,14 +2584,20 @@ def _quantize_hf_dense_gpu_v4(
     base_id = xq_codecs.VXQ_BASE_ID if fam == "vxq" else xq_codecs.ATXQ_BASE_ID
     for l in range(meta.n_layers):
         p = f"blk.{l}."
-        for nk in ("attn_norm.weight", "ffn_norm.weight"):
+        norm_keys = ["attn_norm.weight"]
+        if meta.has_post_attn_norm:
+            norm_keys.append("post_attention_norm.weight")
+        norm_keys.append("ffn_norm.weight")
+        if meta.has_post_ffn_norm:
+            norm_keys.append("post_ffw_norm.weight")
+        for nk in norm_keys:
             arr_n = healed_norms.get(p + nk, sd[p + nk].float().numpy())
             add_t(p + nk, tuple(arr_n.shape), GGML_TYPE_F32, lambda a=arr_n: std_bytes(a, GGML_TYPE_F32))
         if meta.has_qk_norm:
             for nk in ("attn_q_norm.weight", "attn_k_norm.weight"):
                 arr_n = healed_norms.get(p + nk, sd[p + nk].float().numpy())
                 add_t(p + nk, tuple(arr_n.shape), GGML_TYPE_F32, lambda a=arr_n: std_bytes(a, GGML_TYPE_F32))
-        for pn, _ in PROJ_SPECS:
+        for pn, _ in meta.proj_specs:
             tname = p + pn + ".weight"
             qrec = quant_layers[l][pn]
             shape_w = proj_shapes[pn]
@@ -2089,6 +2623,8 @@ def _quantize_hf_dense_gpu_v4(
     kvs = build_dense_gguf_kvs(hf_root, meta, recipe_name=recipe.name, effective_bpw=eff_bpw, cfg_raw=cfg_raw)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     total_size = write_gguf_shard_streaming(out_path, kvs, records, lambda rec: payloads[str(rec["name"])]())
+    if layer_dir is not None and layer_dir.is_dir():
+        shutil.rmtree(layer_dir, ignore_errors=True)
     tier_counts: Dict[str, int] = {}
     for r in records:
         tn = ggml_type_name(int(r["ggml_type"]))
@@ -2232,6 +2768,7 @@ def quantize_hf_dense_model(
     prox_lambda: float = 5e-3,
     fisher_profile_path: Optional[str | Path] = None,
     save_ckpt_path: Optional[str | Path] = None,
+    resume_layers: bool = False,
     auto_build_lib: bool = True,
     beam: int = 32,
     force: bool = False,
@@ -2264,34 +2801,43 @@ def quantize_hf_dense_model(
     emb_dt = emb_map[ek]
 
     lmh_mode = rec.default_lmhead if lmhead.strip().lower() == "auto" else lmhead.strip().lower()
-    if lmh_mode not in ("vxq4f", "atxq4f", "txq4", "q8_0", "none"):
-        raise ValueError(f"Unknown lmhead mode '{lmh_mode}' (expected auto|vxq4f|atxq4f|txq4|q8_0|none)")
+    if lmh_mode not in ("vxq4f", "atxq4f", "txq4", "mxfp8", "q8_0", "none"):
+        raise ValueError(f"Unknown lmhead mode '{lmh_mode}' (expected auto|vxq4f|atxq4f|txq4|mxfp8|q8_0|none)")
 
-    if data_free:
+    # `bxq_mxfp8` is a pure block-32 microscaling codec (`id=70`) with no trellis calibration pass;
+    # run directly through the zero-PyTorch streaming encoder unless conflicting GPU-only flags were supplied.
+    effective_data_free = bool(data_free or rec.family == "mxfp8")
+
+    if effective_data_free:
         if rec.mixed or target_bpw is not None:
             raise ValueError(
                 f"Recipe '{rec.name}' / --target-bpw requires calibrated mixed-precision GPU mode "
-                "(cannot be combined with --data-free; use a uniform recipe such as v4_a2, vxq_t4f, atxq_t4f, or atxq_t2)."
+                "(cannot be combined with --data-free or bxq_mxfp8; use a uniform recipe such as v4_a2, vxq_t4f, atxq_t4f, or atxq_t2)."
             )
         if rec.family == "txq":
             raise ValueError("TXQ recipes require calibrated GPU mode (cannot be combined with --data-free).")
         if e2e_heal_steps > 0:
-            raise ValueError("--e2e-heal-steps requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
+            raise ValueError("--e2e-heal-steps requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free or bxq_mxfp8).")
         if ckpt_path is not None:
-            raise ValueError("--save-ckpt requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
+            raise ValueError("--save-ckpt requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free or bxq_mxfp8).")
+        if resume_layers:
+            raise ValueError("--resume requires calibrated PyTorch + CUDA GPU mode with --save-ckpt.")
         if lmh_mode == "txq4":
-            raise ValueError("--lmhead txq4 requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free).")
+            raise ValueError("--lmhead txq4 requires calibrated PyTorch + CUDA GPU mode (cannot be combined with --data-free or bxq_mxfp8).")
         if calib_tokens_npz or calib_text_file or fisher_profile_path:
-            raise ValueError("Calibration/Fisher arguments cannot be combined with --data-free.")
-    elif fisher_profile_path:
-        fp_chk = Path(fisher_profile_path).expanduser()
-        if not fp_chk.is_file():
-            raise FileNotFoundError(f"Specified --fisher-profile does not exist: {fisher_profile_path}")
+            raise ValueError("Calibration/Fisher arguments cannot be combined with --data-free or bxq_mxfp8.")
+    else:
+        if resume_layers and ckpt_path is None:
+            raise ValueError("--resume requires --save-ckpt <path>.")
+        if fisher_profile_path:
+            fp_chk = Path(fisher_profile_path).expanduser()
+            if not fp_chk.is_file():
+                raise FileNotFoundError(f"Specified --fisher-profile does not exist: {fisher_profile_path}")
 
     with SafetensorsIndex(hf_root) as st:
         meta = parse_hf_dense_config(hf_root, st)
 
-        if not data_free:
+        if not effective_data_free:
             try:
                 import torch
                 has_cuda = bool(torch.cuda.is_available())
@@ -2323,13 +2869,15 @@ def quantize_hf_dense_model(
                 libxq=libxq, gpu_ids=gpus, calib_chunks=calib,
                 asym_alpha=asym_alpha, damp_rel=damp_rel, bcd_sweeps=bcd_sweeps,
                 lookahead=lookahead, e2e_heal_steps=e2e_heal_steps, prox_lambda=prox_lambda,
-                fisher_profile_path=fisher_profile_path, save_ckpt_path=ckpt_path, verbose=verbose,
+                fisher_profile_path=fisher_profile_path, save_ckpt_path=ckpt_path,
+                resume_layers=resume_layers, verbose=verbose,
             )
         else:
+            needs_trellis_lib = (rec.family != "mxfp8") or (lmh_mode in ("vxq4f", "atxq4f"))
             resolved_df_lib: Optional[str | Path] = lib_path
-            if resolved_df_lib is None and gpus_explicit:
+            if resolved_df_lib is None and gpus_explicit and needs_trellis_lib:
                 resolved_df_lib = _find_existing_libxq_path(None)
-            if resolved_df_lib is None and gpus_explicit:
+            if resolved_df_lib is None and gpus_explicit and needs_trellis_lib:
                 raise RuntimeError(
                     f"--gpus {','.join(str(g) for g in gpus)} was explicitly requested in --data-free mode, "
                     "but no compiled native CUDA encoder library (libxq_enc.so / xq_enc.dll) was found. "
@@ -2338,7 +2886,7 @@ def quantize_hf_dense_model(
             manifest = _quantize_hf_dense_data_free(
                 hf_root, out_path, meta, cfg_raw, st, rec,
                 lmhead_mode=lmh_mode, embd_dtype=emb_dt, libxq=None,
-                gpu_ids=gpus, gpus_explicit=gpus_explicit, lib_path=resolved_df_lib,
+                gpu_ids=gpus, gpus_explicit=(gpus_explicit and needs_trellis_lib), lib_path=resolved_df_lib,
                 beam=beam, verbose=verbose,
             )
 
@@ -2357,6 +2905,10 @@ def quantize_hf_moe_streaming(
     target_bpw: Optional[float] = None,
     target_gb: Optional[float] = None,
     dense_q8: bool = False,
+    dense_tier: Optional[str] = None,
+    head_tier: Optional[str] = None,
+    embd_tier: Optional[str] = None,
+    skip_ple_table: bool = False,
     allow_q8_upgrade: bool = False,
     sensitivity_json: Optional[str | Path] = None,
     lib_path: Optional[str | Path] = None,
@@ -2367,7 +2919,7 @@ def quantize_hf_moe_streaming(
     force: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
-    """1-layer streaming MoE / Gemma-4 HF Safetensors -> native XQ v4.0 (VXQ/ATXQ) or VTQ 1.1 GGUF v3 converter."""
+    """1-layer streaming MoE / Gemma-4 HF Safetensors -> native XQ v4.0 (VXQ/ATXQ/BXQ) or VTQ 1.1 GGUF v3 converter."""
     from convert_hf_to_vtq import convert_hf_checkpoint_to_vtq  # noqa: E402
 
     hf_lex = _lexical_abs(hf_dir)
@@ -2389,15 +2941,24 @@ def quantize_hf_moe_streaming(
         )
 
     resolved_lib: Optional[str | Path] = lib_path
+    tier_up = tier.strip().upper()
+    extra_tiers = [t.strip().upper() for t in (dense_tier, head_tier, embd_tier) if t]
     uses_xq_native = (
         (auto_mixed_bpw and family.strip().lower() in ("vxq", "atxq"))
-        or (not auto_mixed_bpw and tier.strip().upper().startswith(("VXQ", "ATXQ")))
+        or (not auto_mixed_bpw and tier_up.startswith(("VXQ", "ATXQ")))
+        or any(t.startswith(("VXQ", "ATXQ")) for t in extra_tiers)
     )
+    uses_vtq_native = (
+        (auto_mixed_bpw and family.strip().lower() == "vtq")
+        or (not auto_mixed_bpw and (tier_up.startswith("VTQ") or tier_up.endswith("BPW") or tier_up in ("T2", "T2P5", "T3", "T3P5", "T4", "T5")))
+        or any(t.startswith("VTQ") for t in extra_tiers)
+    )
+    needs_native_gpu_lib = uses_xq_native or uses_vtq_native
     if resolved_lib is None and uses_xq_native:
         found = _find_existing_libxq_path(None)
         if found is not None:
             resolved_lib = found
-    if resolved_lib is None and gpus_explicit:
+    if resolved_lib is None and gpus_explicit and needs_native_gpu_lib:
         raise RuntimeError(
             f"--gpus {','.join(str(g) for g in gpus)} was explicitly requested in --mode moe-stream, "
             "but no compiled native CUDA encoder library (libxq_enc.so / libvtq_enc.so) was found. "
@@ -2411,6 +2972,10 @@ def quantize_hf_moe_streaming(
         tier=tier,
         family=family,
         dense_q8=dense_q8,
+        dense_tier=dense_tier,
+        head_tier=head_tier,
+        embd_tier=embd_tier,
+        skip_ple_table=skip_ple_table,
         auto_mixed_bpw=auto_mixed_bpw,
         target_bpw=target_bpw,
         target_gb=target_gb,
@@ -2418,7 +2983,7 @@ def quantize_hf_moe_streaming(
         sensitivity_json=sensitivity_json,
         lib_path=resolved_lib,
         gpu_ids=gpus,
-        required_gpu_api=("xq" if uses_xq_native else "vtq") if gpus_explicit else None,
+        required_gpu_api=("xq" if uses_xq_native else ("vtq" if uses_vtq_native else None)) if gpus_explicit else None,
         max_shard_gb=max_shard_gb,
         model_prefix=model_prefix,
         force=force,

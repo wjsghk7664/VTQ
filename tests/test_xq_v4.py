@@ -311,7 +311,13 @@ class TestXqV4(unittest.TestCase):
         self.assertEqual(rec_g4.kv_mode, "xq3")
         self.assertTrue(rec_g4.fits_full_vram)
         self.assertIn("--mode moe-stream --arch gemma4", rec_g4.quantize_cmd)
-        self.assertEqual(len(MODEL_PRESETS), 9)
+
+        # Muse-Glimmer-1.5-30B preset & RTX 5090 BXQ-MXFP8 1-click quantize command:
+        rec_mg_5090 = recommend_recipe("rtx 5090", model_preset="muse-glimmer-30b", ctx=32768)
+        self.assertEqual(rec_mg_5090.recipe_id, "bxq_mxfp8")
+        self.assertIn("--recipe bxq_mxfp8 --data-free", rec_mg_5090.quantize_cmd)
+        self.assertTrue(rec_mg_5090.fits_full_vram)
+        self.assertEqual(len(MODEL_PRESETS), 10)
 
     def test_quantize_dense_data_free_gguf_roundtrip(self) -> None:
         import json
@@ -626,6 +632,218 @@ class TestXqV4(unittest.TestCase):
                 )
                 p_a = read_gguf_file(out_atxq / man_a["shards"][0])
                 self.assertIn(p_a["tensors"]["blk.0.ffn_down_exps.weight"]["ggml_type"], range(96, 109))
+            finally:
+                if old_beam is None:
+                    os.environ.pop("XQ_CPU_BEAM", None)
+                else:
+                    os.environ["XQ_CPU_BEAM"] = old_beam
+
+    def test_muse_glimmer_dense_config_allocator_and_quantize(self) -> None:
+        import json
+        import sys
+        import tempfile
+        from pathlib import Path
+        from xq.forge import quantize_hf_dense_model
+
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from vtq_hf_common import read_gguf_file, read_gguf_tensor_bytes, write_safetensors
+
+        # 1) Engine-fused groups with attn_gate (208 groups on 52L, 16 groups on 4L):
+        groups4 = build_144_engine_fused_groups(4, has_attn_gate=True)
+        self.assertEqual(len(groups4), 16)
+        self.assertEqual(
+            groups4[0],
+            ("L0.qkv", ("blk.0.attn_q", "blk.0.attn_k", "blk.0.attn_v", "blk.0.attn_gate")),
+        )
+        self.assertEqual(len(build_144_engine_fused_groups(52, has_attn_gate=True)), 208)
+
+        # 2) Synthetic 4-layer Muse-Glimmer (3 SWA-2048 + 1 Full NoPE, centered norms, attn_gate, softcap):
+        rng = np.random.default_rng(4008)
+        H, FFN, V, L = 128, 128, 16, 4
+        with tempfile.TemporaryDirectory() as td:
+            hf_dir = Path(td) / "tiny_muse_glimmer"
+            hf_dir.mkdir()
+            cfg = {
+                "architectures": ["MuseGlimmerForConditionalGeneration"],
+                "model_type": "muse_glimmer",
+                "text_config": {
+                    "model_type": "muse_glimmer_text",
+                    "hidden_size": H,
+                    "intermediate_size": FFN,
+                    "num_hidden_layers": L,
+                    "num_attention_heads": 1,
+                    "num_key_value_heads": 1,
+                    "head_dim": 128,
+                    "vocab_size": V,
+                    "max_position_embeddings": 8192,
+                    "rms_norm_eps": 1e-5,
+                    "post_norm_eps": 1e-8,
+                    "qk_scale_factor": 3.87,
+                    "output_multiplier": 0.19611613513818404,
+                    "final_logit_softcapping": 20.0,
+                    "sliding_window": 2048,
+                    "layer_types": ["sliding_attention", "sliding_attention", "sliding_attention", "full_attention"],
+                    "rope_parameters": {"rope_theta": 500000.0},
+                    "tie_word_embeddings": False,
+                },
+            }
+            (hf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            pref = "model.language_model."
+            tensors = {
+                pref + "embed_tokens.weight": rng.standard_normal((V, H)).astype(np.float32),
+                pref + "norm.weight": np.full((H,), 0.25, dtype=np.float32),  # uncentered!
+                "lm_head.weight": rng.standard_normal((V, H)).astype(np.float32),
+            }
+            for l in range(L):
+                p = f"{pref}layers.{l}."
+                tensors[p + "input_layernorm.weight"] = np.full((H,), 0.25, dtype=np.float32)  # centered -> 1.25
+                tensors[p + "post_attention_layernorm.weight"] = np.full((H,), -0.10, dtype=np.float32)  # -> 0.90
+                tensors[p + "pre_feedforward_layernorm.weight"] = np.full((H,), 0.50, dtype=np.float32)  # -> 1.50
+                tensors[p + "post_feedforward_layernorm.weight"] = np.full((H,), 0.0, dtype=np.float32)  # -> 1.00
+                tensors[p + "self_attn.q_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.k_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.v_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.gate_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "self_attn.o_proj.weight"] = rng.standard_normal((H, H)).astype(np.float32)
+                tensors[p + "mlp.gate_proj.weight"] = rng.standard_normal((FFN, H)).astype(np.float32)
+                tensors[p + "mlp.up_proj.weight"] = rng.standard_normal((FFN, H)).astype(np.float32)
+                tensors[p + "mlp.down_proj.weight"] = rng.standard_normal((H, FFN)).astype(np.float32)
+            write_safetensors(hf_dir / "model.safetensors", tensors)
+
+            # A) BXQ-MXFP8 (id=70, pure CPU 0-GPU)
+            out_mx8 = Path(td) / "muse_bxq_mxfp8.gguf"
+            quantize_hf_dense_model(hf_dir, out_mx8, recipe="bxq_mxfp8", data_free=True, verbose=False)
+            p_mx8 = read_gguf_file(out_mx8)
+            self.assertEqual(p_mx8["kvs"]["general.architecture"], "muse_glimmer")
+            self.assertEqual(p_mx8["kvs"]["muse_glimmer.has_embed_norm"], 1)
+            self.assertEqual(list(p_mx8["kvs"]["muse_glimmer.attention.sliding_window_pattern"]), [2048, 2048, 2048, 0])
+            self.assertEqual(list(p_mx8["kvs"]["muse_glimmer.rope.freq_base"]), [500000.0, 500000.0, 500000.0, 0.0])
+            self.assertAlmostEqual(float(p_mx8["kvs"]["muse_glimmer.final_logit_softcapping"]), 20.0, places=4)
+            self.assertEqual(p_mx8["tensors"]["blk.0.attn_gate.weight"]["ggml_type"], 70)  # MXFP8
+            self.assertEqual(p_mx8["tensors"]["blk.3.ffn_down.weight"]["ggml_type"], 70)   # MXFP8
+            self.assertEqual(p_mx8["tensors"]["output.weight"]["ggml_type"], 8)            # Q8_0
+
+            # Verify centered norm +1.0 baking vs uncentered output_norm + synthesized qk_scale=3.87:
+            in_norm = np.frombuffer(read_gguf_tensor_bytes(p_mx8, "blk.0.attn_norm.weight"), dtype="<f4")
+            out_norm = np.frombuffer(read_gguf_tensor_bytes(p_mx8, "output_norm.weight"), dtype="<f4")
+            q_norm = np.frombuffer(read_gguf_tensor_bytes(p_mx8, "blk.0.attn_q_norm.weight"), dtype="<f4")
+            k_norm = np.frombuffer(read_gguf_tensor_bytes(p_mx8, "blk.0.attn_k_norm.weight"), dtype="<f4")
+            self.assertAlmostEqual(float(in_norm[0]), 1.25, places=5)
+            self.assertAlmostEqual(float(out_norm[0]), 0.25, places=5)
+            self.assertAlmostEqual(float(q_norm[0]), 3.87, places=4)
+            self.assertAlmostEqual(float(k_norm[0]), 1.00, places=5)
+
+            # B) ATXQ_T4F (id=108)
+            out_atxq = Path(td) / "muse_atxq_t4f.gguf"
+            quantize_hf_dense_model(hf_dir, out_atxq, recipe="atxq_t4f", data_free=True, beam=4, verbose=False)
+            p_at = read_gguf_file(out_atxq)
+            self.assertEqual(p_at["tensors"]["blk.0.attn_gate.weight"]["ggml_type"], 108)  # ATXQ_T4F
+            self.assertEqual(p_at["tensors"]["blk.0.ffn_gate.weight"]["ggml_type"], 108)   # ATXQ_T4F
+
+    def test_qwen4exp_indexer_split_skip_ple_and_bxq_tiers(self) -> None:
+        import json
+        import os
+        import sys
+        import tempfile
+        from pathlib import Path
+        from xq.forge import quantize_hf_moe_streaming
+
+        tools_dir = str(Path(__file__).resolve().parents[1] / "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        from vtq_hf_common import read_gguf_file, write_safetensors
+
+        rng = np.random.default_rng(4009)
+        H, E, E_FF, V = 128, 2, 128, 16
+        with tempfile.TemporaryDirectory() as td:
+            hf_dir = Path(td) / "tiny_qwen4exp"
+            hf_dir.mkdir()
+            cfg = {
+                "architectures": ["Qwen4MoeForConditionalGeneration"],
+                "model_type": "qwen4_moe",
+                "text_config": {
+                    "model_type": "qwen4_moe",
+                    "hidden_size": H,
+                    "num_hidden_layers": 1,
+                    "num_attention_heads": 1,
+                    "num_key_value_heads": 1,
+                    "head_dim": 128,
+                    "vocab_size": V,
+                    "num_experts": E,
+                    "num_experts_per_tok": 1,
+                    "moe_intermediate_size": E_FF,
+                    "shared_expert_intermediate_size": E_FF,
+                    "full_attention_interval": 1,
+                    "layer_types": ["full_attention"],
+                    "indexer_num_heads": 2,
+                    "indexer_kv_heads": 1,
+                    "indexer_head_dim": 64,
+                    "indexer_budget": 1024,
+                    "indexer_compress_ratio": 4,
+                    "hc_lowrank": 64,
+                    "ple_layer_ids": [1],  # 1-based -> layer 0
+                },
+            }
+            (hf_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            pref = "model.language_model."
+            lp = pref + "layers.0."
+            tensors = {
+                pref + "embed_tokens.weight": rng.standard_normal((V, H)).astype(np.float32),
+                "lm_head.weight": rng.standard_normal((V, H)).astype(np.float32),
+                pref + "norm.weight": np.ones((H,), dtype=np.float32),
+                pref + "embed_tokens_per_layer.weight": rng.standard_normal((V, 64)).astype(np.float32),
+                lp + "ple.conv1d.weight": rng.standard_normal((64, 1, 4)).astype(np.float32),
+                lp + "ple.key_proj.weight": rng.standard_normal((H, 64)).astype(np.float32),
+                lp + "ple.value_proj.weight": rng.standard_normal((H, 64)).astype(np.float32),
+                lp + "ple.norm_conv.weight": np.ones((64,), dtype=np.float32),
+                lp + "ple.norm_key.weight": np.ones((H,), dtype=np.float32),
+                lp + "ple.norm_query.weight": np.ones((H,), dtype=np.float32),
+                lp + "self_attn.q_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                lp + "self_attn.k_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                lp + "self_attn.v_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                lp + "self_attn.o_proj.weight": rng.standard_normal((H, H)).astype(np.float32),
+                # Real Qwen4-35B-A3B fused index_qk_proj: (2*64 + 1*64 = 192, H=128) -> splits to (128,128) + (64,128):
+                lp + "self_attn.indexer.index_qk_proj.weight": rng.standard_normal((192, H)).astype(np.float32),
+                lp + "mlp.gate.weight": rng.standard_normal((E, H)).astype(np.float32),
+                lp + "mlp.shared_expert.gate_proj.weight": rng.standard_normal((E_FF, H)).astype(np.float32),
+                lp + "mlp.shared_expert.up_proj.weight": rng.standard_normal((E_FF, H)).astype(np.float32),
+                lp + "mlp.shared_expert.down_proj.weight": rng.standard_normal((H, E_FF)).astype(np.float32),
+                lp + "mlp.experts.gate_up_proj": rng.standard_normal((E, 2 * E_FF, H)).astype(np.float32),
+                lp + "mlp.experts.down_proj": rng.standard_normal((E, H, E_FF)).astype(np.float32),
+            }
+            write_safetensors(hf_dir / "model.safetensors", tensors)
+
+            # A) Pure BXQ microscale hybrid (MXFP4 routed + NVFP4 dense + Q8_0 head, skip_ple_table=True):
+            out_bxq = Path(td) / "out_q4_bxq"
+            man_b = quantize_hf_moe_streaming(
+                hf_dir, out_bxq, arch="qwen4exp", tier="MXFP4",
+                dense_tier="NVFP4", head_tier="Q8_0", skip_ple_table=True, verbose=False,
+            )
+            p_b = read_gguf_file(out_bxq / man_b["shards"][0])
+            self.assertNotIn("per_layer_token_embd.weight", p_b["tensors"])
+            self.assertIn("blk.0.indexer.q_proj.weight", p_b["tensors"])
+            self.assertIn("blk.0.indexer.k_proj.weight", p_b["tensors"])
+            self.assertEqual(p_b["tensors"]["blk.0.indexer.q_proj.weight"]["dims"], [128, 128])
+            self.assertEqual(p_b["tensors"]["blk.0.indexer.k_proj.weight"]["dims"], [128, 64])
+            self.assertEqual(p_b["tensors"]["blk.0.ffn_down_exps.weight"]["ggml_type"], 39)  # MXFP4
+            self.assertEqual(p_b["tensors"]["blk.0.attn_q.weight"]["ggml_type"], 40)         # GGML_NVFP4
+            self.assertEqual(p_b["tensors"]["output.weight"]["ggml_type"], 8)                # Q8_0
+
+            # B) Blackwell hybrid ATXQ_T2P5 routed + NVFP4 dense + Q8_0 head:
+            old_beam = os.environ.get("XQ_CPU_BEAM")
+            os.environ["XQ_CPU_BEAM"] = "4"
+            try:
+                out_hyb = Path(td) / "out_q4_atxq_nvfp4"
+                man_h = quantize_hf_moe_streaming(
+                    hf_dir, out_hyb, arch="qwen4exp", tier="ATXQ_T2P5",
+                    dense_tier="NVFP4", head_tier="Q8_0", skip_ple_table=True, verbose=False,
+                )
+                p_h = read_gguf_file(out_hyb / man_h["shards"][0])
+                self.assertEqual(p_h["tensors"]["blk.0.ffn_down_exps.weight"]["ggml_type"], 100)  # ATXQ_T2P5
+                self.assertEqual(p_h["tensors"]["blk.0.attn_q.weight"]["ggml_type"], 40)          # GGML_NVFP4
+                self.assertEqual(p_h["tensors"]["output.weight"]["ggml_type"], 8)                 # Q8_0
             finally:
                 if old_beam is None:
                     os.environ.pop("XQ_CPU_BEAM", None)

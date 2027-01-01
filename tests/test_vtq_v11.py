@@ -328,9 +328,16 @@ class TestDirectHFConvertersAll5Families(unittest.TestCase):
             self.assertEqual(ts["blk.0.ffn_gate_inp.weight"]["ggml_type"], vma.GGML_TYPE_F32)
             self.assertIn("blk.1.indexer.q_proj.weight", ts)
             self.assertIn("blk.0.ple_key.weight", ts)
-            # Check `-exp(A_log)` transform on `blk.0.ssm_a`:
+            # Check `-exp(A_log)` + GDN V-head de-interleaving (`reshape(ssm_groups=2, 2).T` -> `[0, 2, 1, 3]`) on `blk.0.ssm_a`:
             ssm_a_got = np.frombuffer(read_gguf_tensor_bytes(parsed, "blk.0.ssm_a"), dtype="<f4")
-            np.testing.assert_allclose(ssm_a_got, -np.exp(a_log_l0), rtol=1e-6)
+            expected_perm = np.array([0, 2, 1, 3], dtype=np.int64)
+            np.testing.assert_allclose(ssm_a_got, (-np.exp(a_log_l0))[expected_perm], rtol=1e-6)
+            # Check zero-centered RMSNorm `+1.0` offset on Qwen4 norms (`np.ones` -> `2.0`):
+            hc_norm_got = np.frombuffer(read_gguf_tensor_bytes(parsed, "blk.0.hc_attn_norm.weight"), dtype="<f4")
+            np.testing.assert_allclose(hc_norm_got, np.full_like(hc_norm_got, 2.0), rtol=1e-6)
+            # `ssm_norm.weight` is 1-centered (no +1.0 offset):
+            ssm_norm_got = np.frombuffer(read_gguf_tensor_bytes(parsed, "blk.0.ssm_norm.weight"), dtype="<f4")
+            np.testing.assert_allclose(ssm_norm_got, np.ones_like(ssm_norm_got), rtol=1e-6)
             # Verify dequantization of emitted VTQ_T5 tensor matches source closely:
             raw_dn = read_gguf_tensor_bytes(parsed, "blk.0.ffn_down_exps.weight")
             dec_dn = vtq_codec.decode_canonical_vtq(raw_dn, E * D, FF, vma.GGML_TYPE_VTQ_T5)

@@ -264,7 +264,7 @@ def _cmd_quantize(argv: list[str]) -> int:
     qp.add_argument("--mode", choices=("dense", "moe-stream"), default="dense", help="Quantization pipeline mode")
     qp.add_argument("--recipe", default="v4_b2", choices=sorted(DENSE_RECIPES.keys()), help="Dense XQ-Forge v4.0 recipe (default: v4_b2)")
     qp.add_argument("--target-bpw", type=float, default=None, help="Target body BPW for mixed recipes (e.g. 2.25 for v4_b2, 2.125 for v4_c2)")
-    qp.add_argument("--lmhead", default="auto", choices=("auto", "vxq4f", "atxq4f", "txq4", "q8_0", "none"), help="LMHead quantization mode")
+    qp.add_argument("--lmhead", default="auto", choices=("auto", "vxq4f", "atxq4f", "txq4", "mxfp8", "q8_0", "none"), help="LMHead quantization mode")
     qp.add_argument("--embd-dtype", default="q8_0", choices=("q8_0", "f16", "bf16", "f32"), help="Token embedding GGUF dtype (default: q8_0)")
     qp.add_argument("--lib", default="", help="Path to libxq_enc.so / xq_enc.dll (or libvtq_enc.so in moe-stream)")
     qp.add_argument("--gpus", default=None, help="Comma-separated CUDA GPU IDs (e.g. '0' or '0,1' for dual-GPU)")
@@ -281,15 +281,21 @@ def _cmd_quantize(argv: list[str]) -> int:
     qp.add_argument("--prox-lambda", type=float, default=5e-3, help="E2E healing proximal L2 anchor (default: 5e-3)")
     qp.add_argument("--fisher-profile", default="", help="Optional precomputed Fisher profile .pt")
     qp.add_argument("--save-ckpt", default="", help="Optional path to save quantized PyTorch checkpoint")
+    qp.add_argument("--resume", action="store_true", help="Enable atomic per-layer checkpointing & resume under <save-ckpt>.layers/")
     qp.add_argument("--no-auto-build-lib", action="store_true", help="Disable auto-compiling libxq_enc.so when --lib is omitted")
     qp.add_argument("--beam", type=int, default=32, help="Beam width for CPU pure-NumPy data-free fallback")
     # MoE streaming flags:
     qp.add_argument("--arch", default="auto", help="MoE architecture adapter (moe-stream mode)")
-    qp.add_argument("--tier", default="VXQ_T2", help="Fixed tier in moe-stream mode (e.g. VXQ_T2, ATXQ_T4F, VTQ_T4)")
+    qp.add_argument("--tier", default="VXQ_T2", help="Fixed tier in moe-stream mode (e.g. VXQ_T2, ATXQ_T4F, MXFP4, NVFP4, MXFP8, VTQ_T4)")
     qp.add_argument("--family", default="vxq", choices=("vxq", "atxq", "vtq"), help="Trellis family for --auto-mixed-bpw in moe-stream mode")
     qp.add_argument("--auto-mixed-bpw", action="store_true", help="Enable sensitivity-aware mixed allocator in moe-stream mode")
     qp.add_argument("--target-gb", type=float, default=None, help="Target total GB in moe-stream --auto-mixed-bpw mode")
     qp.add_argument("--dense-q8", action="store_true", help="Keep non-MoE dense layers at Q8_0 in moe-stream mode")
+    qp.add_argument("--dense-tier", default="", help="Optional tier override for non-MoE dense/attn/shared layers in moe-stream mode (e.g. NVFP4, ATXQ_T4F, Q8_0)")
+    qp.add_argument("--head-tier", default="", help="Optional tier override for output.weight in moe-stream mode (e.g. Q8_0, NVFP4, ATXQ_T4F)")
+    qp.add_argument("--embd-tier", default="", help="Optional tier override for token_embd.weight in moe-stream mode (e.g. BF16, Q8_0, NVFP4, MXFP4)")
+    qp.add_argument("--skip-ple-table", action="store_true", help="Omit 20.5B PLE table from shard-1 (pair with shared PLE sidecar shard)")
+    qp.add_argument("--sensitivity-json", default="", help="Optional calibration sensitivity JSON for moe-stream --auto-mixed-bpw")
     qp.add_argument("--force", action="store_true", help="Overwrite existing output file/directory")
     qp.add_argument("--list-recipes", action="store_true", help="Print all built-in dense XQ-Forge v4.0 recipes")
     qa = qp.parse_args(argv)
@@ -316,6 +322,11 @@ def _cmd_quantize(argv: list[str]) -> int:
             target_bpw=qa.target_bpw,
             target_gb=qa.target_gb,
             dense_q8=bool(qa.dense_q8),
+            dense_tier=qa.dense_tier or None,
+            head_tier=qa.head_tier or None,
+            embd_tier=qa.embd_tier or None,
+            skip_ple_table=bool(qa.skip_ple_table),
+            sensitivity_json=qa.sensitivity_json or None,
             lib_path=qa.lib or None,
             gpus=gpu_ids,
             gpus_explicit=gpus_explicit,
@@ -346,6 +357,7 @@ def _cmd_quantize(argv: list[str]) -> int:
         prox_lambda=qa.prox_lambda,
         fisher_profile_path=qa.fisher_profile or None,
         save_ckpt_path=qa.save_ckpt or None,
+        resume_layers=bool(qa.resume),
         auto_build_lib=not bool(qa.no_auto_build_lib),
         beam=qa.beam,
         force=bool(qa.force),

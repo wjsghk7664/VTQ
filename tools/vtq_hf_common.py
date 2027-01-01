@@ -40,10 +40,14 @@ if str(_PY_DIR) not in sys.path:
 import vtq_codec  # noqa: E402
 from vtq_mixed_alloc import (  # noqa: E402
     ATXQ_ALL_TIER_IDS,
+    BXQ_MICROSCALE_TIER_IDS,
     GGML_TYPE_BF16,
     GGML_TYPE_F16,
     GGML_TYPE_F32,
+    GGML_TYPE_GGML_NVFP4,
     GGML_TYPE_I32,
+    GGML_TYPE_MXFP4,
+    GGML_TYPE_MXFP8,
     GGML_TYPE_Q8_0,
     GGML_TYPE_VTQ_T2,
     GGML_TYPE_VTQ_T2P5,
@@ -243,6 +247,135 @@ def quantize_q8_0(arr_f32: np.ndarray) -> tuple[bytes, float]:
     err = float(np.sum((xb.astype(np.float64) - rec.astype(np.float64)) ** 2))
     sqnr = (10.0 * math.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
     return out.tobytes(), sqnr
+
+
+_UE4M3_POS_LUT = _FP8_E4M3FN_LUT[:127].copy()  # valid non-NaN positive E4M3FN values [0..448]
+
+
+def _quantize_e2m1_nibbles(vals: np.ndarray) -> np.ndarray:
+    """IEEE round-to-nearest-even FP32 -> 4-bit E2M1 codes (matches CUDAXceed `quant/nvfp4.h`)."""
+    sign = (vals < 0.0).astype(np.uint8) << np.uint8(3)
+    ax = np.abs(vals)
+    mag = np.zeros(ax.shape, dtype=np.uint8)
+    mag = np.where(ax > 0.25, 1, mag)
+    mag = np.where(ax >= 0.75, 2, mag)
+    mag = np.where(ax > 1.25, 3, mag)
+    mag = np.where(ax >= 1.75, 4, mag)
+    mag = np.where(ax > 2.50, 5, mag)
+    mag = np.where(ax >= 3.50, 6, mag)
+    mag = np.where(ax > 5.00, 7, mag)
+    return (sign | mag).astype(np.uint8)
+
+
+def _quantize_e4m3fn_u8(vals: np.ndarray) -> np.ndarray:
+    """Vectorized FP32 -> signed E4M3FN byte (`[-448..448]`, nearest lookup against `_UE4M3_POS_LUT`)."""
+    sign = (vals < 0.0).astype(np.uint8) << np.uint8(7)
+    ax = np.clip(np.abs(vals), 0.0, 448.0).astype(np.float32)
+    idx = np.clip(np.searchsorted(_UE4M3_POS_LUT, ax, side="left"), 0, 126)
+    idx_lo = np.maximum(idx - 1, 0)
+    choose_lo = np.abs(_UE4M3_POS_LUT[idx_lo] - ax) <= np.abs(_UE4M3_POS_LUT[idx] - ax)
+    mag = np.where(choose_lo, idx_lo, idx).astype(np.uint8)
+    return (sign | mag).astype(np.uint8)
+
+
+def quantize_ggml_mxfp4(arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Quantize `[..., K]` (`K % 32 == 0`) to canonical GGUF `MXFP4` (`id=39`, 17 B / 32 elems, SplitHalf32)."""
+    x_in = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    if x_in.size == 0:
+        return b"", 99.0
+    if x_in.shape[-1] % 32 != 0:
+        raise ValueError(f"MXFP4 requires inner dim divisible by 32, got shape {x_in.shape}")
+    x = x_in.reshape(-1, 32)
+    amax = np.max(np.abs(x), axis=-1)
+    target = np.maximum(amax / 6.0, 1e-38).astype(np.float32)
+    u = target.view(np.uint32)
+    exp = ((u >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) + (
+        ((u & np.uint32(0x7FFFFF)) != 0).astype(np.int32)
+    )
+    exp = np.where(amax > 0.0, np.clip(exp, 1, 254), 0).astype(np.uint8)
+    scales = np.where(exp > 0, (exp.astype(np.uint32) << np.uint32(23)).view(np.float32), 0.0).astype(np.float32)
+    inv = np.where(scales > 0.0, 1.0 / np.maximum(scales, 1e-38), 0.0).astype(np.float32)
+    q = _quantize_e2m1_nibbles(x * inv[:, None])
+    packed = (q[:, :16] & np.uint8(0x0F)) | ((q[:, 16:] & np.uint8(0x0F)) << np.uint8(4))
+    nb = x.shape[0]
+    out = np.empty((nb, 17), dtype=np.uint8)
+    out[:, 0] = exp
+    out[:, 1:] = packed
+    rec = _E2M1_LUT[q] * scales[:, None]
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * math.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return out.tobytes(), sqnr
+
+
+def quantize_ggml_nvfp4(arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Quantize `[..., K]` (`K % 64 == 0`) to canonical GGUF `GGML_NVFP4` (`id=40`, 36 B / 64 elems, SplitHalf16)."""
+    x_in = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    if x_in.size == 0:
+        return b"", 99.0
+    if x_in.shape[-1] % 64 != 0:
+        raise ValueError(f"GGML_NVFP4 requires inner dim divisible by 64, got shape {x_in.shape}")
+    x = x_in.reshape(-1, 4, 16)
+    amax = np.max(np.abs(x), axis=-1)
+    target = amax / 6.0
+    idx = np.clip(np.searchsorted(_UE4M3_POS_LUT, target, side="left"), 0, 126).astype(np.uint8)
+    idx = np.where(amax > 0.0, np.maximum(idx, 1), 0).astype(np.uint8)
+    scales = _UE4M3_POS_LUT[idx]
+    inv = np.where(scales > 0.0, 1.0 / np.maximum(scales, 1e-30), 0.0).astype(np.float32)
+    q = _quantize_e2m1_nibbles(x * inv[..., None])
+    packed = (q[:, :, :8] & np.uint8(0x0F)) | ((q[:, :, 8:] & np.uint8(0x0F)) << np.uint8(4))
+    nb = x.shape[0]
+    out = np.empty((nb, 36), dtype=np.uint8)
+    out[:, :4] = idx
+    out[:, 4:] = packed.reshape(nb, 32)
+    rec = _E2M1_LUT[q] * scales[..., None]
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * math.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return out.tobytes(), sqnr
+
+
+def quantize_ggml_mxfp8(arr_f32: np.ndarray) -> tuple[bytes, float]:
+    """Quantize `[..., K]` (`K % 32 == 0`) to canonical GGUF `MXFP8` (`id=70`, 33 B / 32 elems: `[1B UE8M0][32B E4M3FN]`)."""
+    x_in = np.ascontiguousarray(arr_f32, dtype=np.float32)
+    if x_in.size == 0:
+        return b"", 99.0
+    if x_in.shape[-1] % 32 != 0:
+        raise ValueError(f"MXFP8 requires inner dim divisible by 32, got shape {x_in.shape}")
+    x = x_in.reshape(-1, 32)
+    amax = np.max(np.abs(x), axis=-1)
+    target = np.maximum(amax / 448.0, 1e-38).astype(np.float32)
+    u = target.view(np.uint32)
+    exp = ((u >> np.uint32(23)) & np.uint32(0xFF)).astype(np.int32) + (
+        ((u & np.uint32(0x7FFFFF)) != 0).astype(np.int32)
+    )
+    exp = np.where(amax > 0.0, np.clip(exp, 1, 254), 0).astype(np.uint8)
+    scales = np.where(exp > 0, (exp.astype(np.uint32) << np.uint32(23)).view(np.float32), 0.0).astype(np.float32)
+    inv = np.where(scales > 0.0, 1.0 / np.maximum(scales, 1e-38), 0.0).astype(np.float32)
+    qs = _quantize_e4m3fn_u8(x * inv[:, None])
+    nb = x.shape[0]
+    out = np.empty((nb, 33), dtype=np.uint8)
+    out[:, 0] = exp
+    out[:, 1:] = qs
+    rec = _FP8_E4M3FN_LUT[qs] * scales[:, None]
+    sig = float(np.sum(x.astype(np.float64) ** 2))
+    err = float(np.sum((x.astype(np.float64) - rec.astype(np.float64)) ** 2))
+    sqnr = (10.0 * math.log10(sig / err)) if (sig > 1e-30 and err > 1e-30) else 99.0
+    return out.tobytes(), sqnr
+
+
+def absorb_constant_rms_norm(
+    weight: np.ndarray, norm_w: np.ndarray, eps: float = 1e-6
+) -> tuple[np.ndarray, np.ndarray]:
+    """Constant-RMS norm absorption: `(x * nw) @ W^T == (x * c) @ (W * nw/c)^T` where `c = rms(nw)`."""
+    w = np.asarray(weight, dtype=np.float32)
+    nw = np.asarray(norm_w, dtype=np.float32)
+    if w.shape[-1] != nw.shape[0]:
+        raise ValueError(f"Norm absorption shape mismatch: W.shape={w.shape}, norm_w.shape={nw.shape}")
+    c = float(np.sqrt(np.mean(nw * nw, dtype=np.float64) + eps))
+    if c <= 0.0 or not np.isfinite(c):
+        return w.copy(), nw.copy()
+    return (w * (nw / c).astype(np.float32)), np.full_like(nw, c, dtype=np.float32)
 
 
 # =============================================================================
@@ -942,7 +1075,16 @@ def load_hf_tokenizer_kvs(
     tekken_p = root / "tekken.json"
     tok_json_p = root / "tokenizer.json"
     tok_cfg_p = root / "tokenizer_config.json"
+    tok_compat_dir = root / "tokenizer-compat"
+    if not tok_json_p.is_file() and (tok_compat_dir / "tokenizer.json").is_file():
+        tok_json_p = tok_compat_dir / "tokenizer.json"
     tok_cfg: dict[str, Any] = json.loads(tok_cfg_p.read_text(encoding="utf-8")) if tok_cfg_p.is_file() else {}
+    if (tok_compat_dir / "tokenizer_config.json").is_file():
+        compat_cfg = json.loads((tok_compat_dir / "tokenizer_config.json").read_text(encoding="utf-8"))
+        if isinstance(compat_cfg, dict):
+            merged_tc = dict(tok_cfg)
+            merged_tc.update(compat_cfg)
+            tok_cfg = merged_tc
 
     if tekken_p.is_file():
         tk = json.loads(tekken_p.read_text(encoding="utf-8"))
@@ -995,22 +1137,35 @@ def load_hf_tokenizer_kvs(
         scores = [0.0] * vocab_size
         token_types = [1] * vocab_size
 
+        tok_to_id: dict[str, int] = {}
         if isinstance(raw_vocab, dict):
             for tok_str, tid in raw_vocab.items():
                 i = int(tid)
                 if 0 <= i < vocab_size:
                     tokens[i] = str(tok_str)
+                    tok_to_id[str(tok_str)] = i
         elif isinstance(raw_vocab, list):
             for i, pair in enumerate(raw_vocab):
                 if i < vocab_size and isinstance(pair, list) and len(pair) >= 2:
                     tokens[i] = str(pair[0])
                     scores[i] = float(pair[1])
+                    tok_to_id[str(pair[0])] = i
 
         for at in tj.get("added_tokens", []):
             i = int(at["id"])
             if 0 <= i < vocab_size:
-                tokens[i] = str(at["content"])
+                c_str = str(at["content"])
+                tokens[i] = c_str
                 token_types[i] = 3 if at.get("special", False) else 4
+                tok_to_id[c_str] = i
+
+        def _tok_name_to_id(tcfg_obj: Mapping[str, Any], name_key: str) -> int:
+            raw_v = tcfg_obj.get(name_key)
+            if isinstance(raw_v, dict):
+                raw_v = raw_v.get("content")
+            if isinstance(raw_v, str) and raw_v in tok_to_id:
+                return int(tok_to_id[raw_v])
+            return -1
 
         ggml_model = "llama" if mtype.lower() == "unigram" else "gpt2"
         kvs.append(("tokenizer.ggml.model", GGUF_TYPE_STRING, ggml_model))
@@ -1028,10 +1183,18 @@ def load_hf_tokenizer_kvs(
             ]
             kvs.append(("tokenizer.ggml.merges", GGUF_TYPE_ARRAY, (GGUF_TYPE_STRING, merges)))
 
-        bos_id = _extract_tok_id(cfg, "bos_token_id", _extract_tok_id(tok_cfg, "bos_token_id", -1))
-        eos_id = _extract_tok_id(cfg, "eos_token_id", _extract_tok_id(tok_cfg, "eos_token_id", -1))
-        pad_id = _extract_tok_id(cfg, "pad_token_id", _extract_tok_id(tok_cfg, "pad_token_id", -1))
-        unk_id = _extract_tok_id(cfg, "unk_token_id", _extract_tok_id(tok_cfg, "unk_token_id", -1))
+        bos_id = _extract_tok_id(tok_cfg, "bos_token_id", _tok_name_to_id(tok_cfg, "bos_token"))
+        if bos_id < 0:
+            bos_id = _extract_tok_id(cfg, "bos_token_id", -1)
+        eos_id = _extract_tok_id(tok_cfg, "eos_token_id", _tok_name_to_id(tok_cfg, "eos_token"))
+        if eos_id < 0:
+            eos_id = _extract_tok_id(cfg, "eos_token_id", -1)
+        pad_id = _extract_tok_id(tok_cfg, "pad_token_id", _tok_name_to_id(tok_cfg, "pad_token"))
+        if pad_id < 0:
+            pad_id = _extract_tok_id(cfg, "pad_token_id", -1)
+        unk_id = _extract_tok_id(tok_cfg, "unk_token_id", _tok_name_to_id(tok_cfg, "unk_token"))
+        if unk_id < 0:
+            unk_id = _extract_tok_id(cfg, "unk_token_id", -1)
         if bos_id >= 0:
             kvs.append(("tokenizer.ggml.bos_token_id", GGUF_TYPE_UINT32, bos_id))
         if eos_id >= 0:
@@ -1044,7 +1207,14 @@ def load_hf_tokenizer_kvs(
             kvs.append(("tokenizer.ggml.add_bos_token", GGUF_TYPE_BOOL, bool(tok_cfg["add_bos_token"])))
         if "add_eos_token" in tok_cfg:
             kvs.append(("tokenizer.ggml.add_eos_token", GGUF_TYPE_BOOL, bool(tok_cfg["add_eos_token"])))
+        if "clean_up_tokenization_spaces" in tok_cfg:
+            kvs.append(("tokenizer.ggml.clean_spaces", GGUF_TYPE_BOOL, bool(tok_cfg["clean_up_tokenization_spaces"])))
         chat_tpl = tok_cfg.get("chat_template")
+        if not (isinstance(chat_tpl, str) and chat_tpl):
+            for ct_p in (tok_compat_dir / "chat_template.jinja", root / "chat_template.jinja"):
+                if ct_p.is_file():
+                    chat_tpl = ct_p.read_text(encoding="utf-8")
+                    break
         if isinstance(chat_tpl, str) and chat_tpl:
             kvs.append(("tokenizer.chat_template", GGUF_TYPE_STRING, chat_tpl))
         return kvs
@@ -1193,12 +1363,19 @@ class VTQEncoderBackend:
             if self._set_cuda_device is not None:
                 self._set_cuda_device(gid)
             out = np.empty(n_blocks * bb, dtype=np.uint8)
-            rc = self._lib.xq_encode_trellis_cuda(
-                x2d.ctypes.data, m_rows, k_cols, tier_idx, family_id,
-                xq_codecs.SCALE_BLK128_F16, None, 128, out.ctypes.data,
-            )
-            if rc != 0:
-                raise RuntimeError(f"xq_encode_trellis_cuda failed with rc={rc}")
+            # Chunk rows so GPU peak buffer stays <= ~256 MiB even on 3D MoE tensors (`256*512 x 2048`)!
+            max_chunk_rows = max(1, (64 * 1024 * 1024) // max(1, k_cols * 4))
+            row_stride_out = (k_cols // 128) * bb
+            for r0 in range(0, m_rows, max_chunk_rows):
+                r1 = min(m_rows, r0 + max_chunk_rows)
+                sub_x = np.ascontiguousarray(x2d[r0:r1], dtype=np.float32)
+                sub_out = out[r0 * row_stride_out : r1 * row_stride_out]
+                rc = self._lib.xq_encode_trellis_cuda(
+                    sub_x.ctypes.data, r1 - r0, k_cols, tier_idx, family_id,
+                    xq_codecs.SCALE_BLK128_F16, None, 128, sub_out.ctypes.data,
+                )
+                if rc != 0:
+                    raise RuntimeError(f"xq_encode_trellis_cuda failed with rc={rc}")
             # Estimate SQNR cleanly on a small row sample (or exact for small tensors):
             sample_m = min(m_rows, 8)
             sample_blob = out[: sample_m * (k_cols // 128) * bb].tobytes()
@@ -1288,7 +1465,7 @@ class VTQEncoderBackend:
         return self.encode_vtq_f32(dequant_mxfp4_to_f32(p, s), vtq_type)
 
     def encode_tensor(self, arr: np.ndarray, ggml_type: int) -> tuple[bytes, float]:
-        """Encode array into target GGUF dtype (`F32`, `F16`, `BF16`, `I32`, `Q8_0`, `VTQ`, `VXQ`, `ATXQ`)."""
+        """Encode array into target GGUF dtype (`F32`, `F16`, `BF16`, `I32`, `Q8_0`, `MXFP4`, `GGML_NVFP4`, `MXFP8`, `VTQ`, `VXQ`, `ATXQ`)."""
         if ggml_type == GGML_TYPE_I32:
             return np.ascontiguousarray(arr, dtype="<i4").tobytes(), 99.0
         if ggml_type == GGML_TYPE_F32:
@@ -1299,6 +1476,12 @@ class VTQEncoderBackend:
             return f32_to_bf16_u16(arr).astype("<u2").tobytes(), 55.0
         if ggml_type == GGML_TYPE_Q8_0:
             return quantize_q8_0(arr)
+        if ggml_type == GGML_TYPE_MXFP4:
+            return quantize_ggml_mxfp4(arr)
+        if ggml_type == GGML_TYPE_GGML_NVFP4:
+            return quantize_ggml_nvfp4(arr)
+        if ggml_type == GGML_TYPE_MXFP8:
+            return quantize_ggml_mxfp8(arr)
         if ggml_type in STREAM_TRELLIS_TIER_IDS:
             return self.encode_vtq_f32(arr, ggml_type)
         raise ValueError(f"Unsupported target ggml_type={ggml_type} ({ggml_type_name(ggml_type)})")

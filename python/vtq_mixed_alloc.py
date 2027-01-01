@@ -56,12 +56,15 @@ GGML_TYPE_F16 = 1
 GGML_TYPE_Q8_0 = 8
 GGML_TYPE_I32 = 26
 GGML_TYPE_BF16 = 30
+GGML_TYPE_MXFP4 = 39
+GGML_TYPE_GGML_NVFP4 = 40
 GGML_TYPE_VTQ_T2 = 64
 GGML_TYPE_VTQ_T2P5 = 65
 GGML_TYPE_VTQ_T3 = 66
 GGML_TYPE_VTQ_T3P5 = 67
 GGML_TYPE_VTQ_T4 = 68
 GGML_TYPE_VTQ_T5 = 69
+GGML_TYPE_MXFP8 = 70
 
 # XQ v4.0 native GGUF custom tensor type IDs (`include/xq/xq_common.h` & CUDAXceed `ggml_types.h`):
 GGML_TYPE_VXQ_T0P5 = 80
@@ -129,7 +132,9 @@ ATXQ_STREAM_TIER_IDS: tuple[int, ...] = (
 VXQ_ALL_TIER_IDS: tuple[int, ...] = tuple(range(GGML_TYPE_VXQ_T0P5, GGML_TYPE_VXQ_T4F + 1))
 ATXQ_ALL_TIER_IDS: tuple[int, ...] = tuple(range(GGML_TYPE_ATXQ_T0P5, GGML_TYPE_ATXQ_T4F + 1))
 TXQ_ALL_TIER_IDS: tuple[int, ...] = tuple(range(GGML_TYPE_TXQ_T1P5, GGML_TYPE_TXQ_T4 + 1))
+BXQ_MICROSCALE_TIER_IDS: tuple[int, ...] = (GGML_TYPE_MXFP4, GGML_TYPE_GGML_NVFP4, GGML_TYPE_MXFP8)
 STREAM_TRELLIS_TIER_IDS: tuple[int, ...] = VTQ_TIER_IDS + VXQ_ALL_TIER_IDS + ATXQ_ALL_TIER_IDS
+STREAM_QUANT_TIER_IDS: tuple[int, ...] = STREAM_TRELLIS_TIER_IDS + BXQ_MICROSCALE_TIER_IDS
 
 # (name, block_elems, block_bytes, bpw, empirical_wx_sqnr_db)
 # Empirical WX SQNR matches README/FORMAT heavy-tailed LLM MoE reference curve.
@@ -172,6 +177,9 @@ TIER_META: dict[int, tuple[str, int, int, float, float]] = {
     GGML_TYPE_TXQ_T3:    ("TXQ_T3",    256, 96,  3.008,  17.40),
     GGML_TYPE_TXQ_T3P5:  ("TXQ_T3P5",  256, 112, 3.508,  20.40),
     GGML_TYPE_TXQ_T4:    ("TXQ_T4",    256, 128, 4.008,  23.40),
+    GGML_TYPE_MXFP4:     ("MXFP4",      32, 17,  4.250,  18.50),
+    GGML_TYPE_GGML_NVFP4:("GGML_NVFP4", 64, 36,  4.500,  21.40),
+    GGML_TYPE_MXFP8:     ("MXFP8",      32, 33,  8.250,  34.50),
     GGML_TYPE_Q8_0:      ("Q8_0",       32, 34,  8.500,  40.19),
     GGML_TYPE_BF16:      ("BF16",        1,  2, 16.000,  55.00),
     GGML_TYPE_F16:       ("F16",         1,  2, 16.000,  68.00),
@@ -214,6 +222,13 @@ TIER_NAME_TO_ID.update({
     "txq_t3.0": GGML_TYPE_TXQ_T3,
     "txq_t3.5": GGML_TYPE_TXQ_T3P5,
     "txq_t4.0": GGML_TYPE_TXQ_T4,
+    "mxfp4": GGML_TYPE_MXFP4,
+    "bxq_mxfp4": GGML_TYPE_MXFP4,
+    "nvfp4": GGML_TYPE_GGML_NVFP4,
+    "ggml_nvfp4": GGML_TYPE_GGML_NVFP4,
+    "bxq_nvfp4": GGML_TYPE_GGML_NVFP4,
+    "mxfp8": GGML_TYPE_MXFP8,
+    "bxq_mxfp8": GGML_TYPE_MXFP8,
     "q8_0": GGML_TYPE_Q8_0,
     "bf16": GGML_TYPE_BF16,
     "f16": GGML_TYPE_F16,

@@ -121,6 +121,7 @@ MODEL_PRESETS: Dict[str, ModelPreset] = {
     "qwen3-8b": ModelPreset("qwen3-8b", "Qwen3-8B (Dense 36L)", 8.19, 8.19, 36, 8, 128, False, 0, 0, 128, 8, 1.24),
     "qwen3-14b": ModelPreset("qwen3-14b", "Qwen3-14B (Dense 40L)", 14.77, 14.77, 40, 8, 128, False, 0, 0, 128, 8, 1.56),
     "qwen3-32b": ModelPreset("qwen3-32b", "Qwen3-32B (Dense 64L)", 32.76, 32.76, 64, 8, 128, False, 0, 0, 128, 8, 1.56),
+    "muse-glimmer-30b": ModelPreset("muse-glimmer-30b", "Muse-Glimmer-1.5-30B (39 SWA-2048 + 13 NoPE, GQA 32:2)", 27.86, 27.86, 52, 2, 128, False, 39, 2048, 128, 2, 2.69),
     "gemma4-12b": ModelPreset("gemma4-12b", "Gemma-4-12B-IT (40 SWA D=256 + 8 Global D=512)", 11.91, 11.91, 48, 8, 256, False, 40, 512, 512, 4, 1.00, "gemma4"),
     "gemma4-31b": ModelPreset("gemma4-31b", "Gemma-4-31B-IT (50 SWA D=256 + 10 Global D=512)", 30.70, 30.70, 60, 8, 256, False, 50, 1024, 512, 4, 1.40, "gemma4"),
     "llama3-8b": ModelPreset("llama3-8b", "Llama-3-8B (Dense 32L)", 8.03, 8.03, 32, 8, 128, False, 0, 0, 128, 8, 1.05),
@@ -484,22 +485,27 @@ def recommend_recipe(
         else:
             r_cmd = f"vx dense run {shard_path} {dev_flag} --ctx {ctx} {kv_flag}"
     else:
-        mode_arg = (
-            f"--recipe {recipe_id}"
-            if recipe_id in ("v4_a2", "v4_b2", "v4_b2_atxq", "v4_c2", "vxq_t4f", "atxq_t4f", "atxq_t2", "txq_t2")
-            else ("--recipe atxq_t4f" if recipe_id == "hxq_t4f" else "")
-        )
-        if mode_arg:
+        if recipe_id == "bxq_mxfp8":
             out_file = f"model_{recipe_id}.gguf"
-            q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o {out_file} {mode_arg}"
+            q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o {out_file} --recipe bxq_mxfp8 --data-free"
             r_cmd = f"vx dense run {out_file} {dev_flag} --ctx {ctx} {kv_flag}"
         else:
-            out_file = f"model_{recipe_id}_atxq_t4f.gguf"
-            q_cmd = (
-                f"# Hardware-native {recipe_id.upper()} checkpoint "
-                f"(or sub-4b fallback: python -m xq quantize <HF_MODEL_DIR> -o {out_file} --recipe atxq_t4f)"
+            mode_arg = (
+                f"--recipe {recipe_id}"
+                if recipe_id in ("v4_a2", "v4_b2", "v4_b2_atxq", "v4_c2", "vxq_t4f", "atxq_t4f", "atxq_t2", "txq_t2")
+                else ("--recipe atxq_t4f" if recipe_id == "hxq_t4f" else "")
             )
-            r_cmd = f"vx dense run {out_file} {dev_flag} --ctx {ctx} {kv_flag}"
+            if mode_arg:
+                out_file = f"model_{recipe_id}.gguf"
+                q_cmd = f"python -m xq quantize <HF_MODEL_DIR> -o {out_file} {mode_arg}"
+                r_cmd = f"vx dense run {out_file} {dev_flag} --ctx {ctx} {kv_flag}"
+            else:
+                out_file = f"model_{recipe_id}_atxq_t4f.gguf"
+                q_cmd = (
+                    f"# Hardware-native {recipe_id.upper()} checkpoint "
+                    f"(or sub-4b fallback: python -m xq quantize <HF_MODEL_DIR> -o {out_file} --recipe atxq_t4f)"
+                )
+                r_cmd = f"vx dense run {out_file} {dev_flag} --ctx {ctx} {kv_flag}"
 
     return Recommendation(
         gpu=gpu,

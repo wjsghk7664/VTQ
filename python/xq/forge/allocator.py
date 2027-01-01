@@ -52,23 +52,29 @@ def make_fisher_row_weights(
     return np.clip(w_t, float(clip_lo), float(clip_hi)).astype(np.float32)
 
 
-def build_144_engine_fused_groups(n_layers: int) -> List[Tuple[str, Tuple[str, ...]]]:
+def build_144_engine_fused_groups(
+    n_layers: int, *, has_attn_gate: bool = False
+) -> List[Tuple[str, Tuple[str, ...]]]:
     """
-    Build the exact 4-per-layer (`4 * n_layers`, e.g., 144 groups for 36-layer models) engine-fused
-    mixed-precision group schedule:
-      - `L{l}.qkv`:  (`blk.{l}.attn_q`, `blk.{l}.attn_k`, `blk.{l}.attn_v`)  [fused QKV dispatch]
-      - `L{l}.wo`:   (`blk.{l}.attn_output`,)                                [independent Wo projection]
-      - `L{l}.gu`:   (`blk.{l}.ffn_gate`, `blk.{l}.ffn_up`)                  [fused Gate+Up dispatch]
-      - `L{l}.down`: (`blk.{l}.ffn_down`,)                                   [independent Down projection]
-    Doubles mixed-precision allocation granularity (72 -> 144 independent groups on 36-layer models)
-    while preserving 100% fused QKV & Gate+Up GPU kernel launches at +0 extra launches!
+    Build the exact 4-per-layer (`4 * n_layers`, e.g., 144 groups on 36L models, 208 groups on 52L Muse-Glimmer)
+    engine-fused mixed-precision group schedule:
+      - `L{l}.qkv`:  (`blk.{l}.attn_q`, `blk.{l}.attn_k`, `blk.{l}.attn_v`[, `blk.{l}.attn_gate`]) [fused QKV(G) dispatch]
+      - `L{l}.wo`:   (`blk.{l}.attn_output`,)                                                     [independent Wo projection]
+      - `L{l}.gu`:   (`blk.{l}.ffn_gate`, `blk.{l}.ffn_up`)                                       [fused Gate+Up dispatch]
+      - `L{l}.down`: (`blk.{l}.ffn_down`,)                                                        [independent Down projection]
+    Preserves 100% fused QKV(G) & Gate+Up GPU kernel launches at +0 extra launches!
     """
     if n_layers <= 0:
         raise ValueError(f"n_layers must be positive, got {n_layers}")
     groups: List[Tuple[str, Tuple[str, ...]]] = []
     for l in range(int(n_layers)):
         p = f"blk.{l}."
-        groups.append((f"L{l}.qkv", (p + "attn_q", p + "attn_k", p + "attn_v")))
+        qkv_members: Tuple[str, ...] = (
+            (p + "attn_q", p + "attn_k", p + "attn_v", p + "attn_gate")
+            if has_attn_gate
+            else (p + "attn_q", p + "attn_k", p + "attn_v")
+        )
+        groups.append((f"L{l}.qkv", qkv_members))
         groups.append((f"L{l}.wo", (p + "attn_output",)))
         groups.append((f"L{l}.gu", (p + "ffn_gate", p + "ffn_up")))
         groups.append((f"L{l}.down", (p + "ffn_down",)))
